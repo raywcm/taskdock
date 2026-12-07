@@ -8,7 +8,7 @@ import tempfile
 import time
 
 from integration import Harness, drain
-from monitor_control_regression import FIXTURE
+from native_session_regression import FIXTURE
 from screen_regression import Terminal
 from ui_regression import wait_view
 
@@ -32,21 +32,18 @@ def main():
             h.cli('settings', 'set', 'language', 'en')
             ref = h.create('idle-work', sys.executable, '-c', FIXTURE, 'idle')
             runtime = h.show(ref)['runtime']
-            for mode in ['attach', 'read-only', 'list', 'monitor']:
+            for mode in ['attach', 'read-only', 'list']:
                 args = ['attach', ref]
                 if mode == 'read-only':
                     args += ['-r']
-                elif mode in ['list', 'monitor']:
+                elif mode == 'list':
                     args = []
                 pid, fd = h.spawn_tty(*args)
                 terminal = Terminal()
                 if mode in ['attach', 'read-only']:
-                    wait_view(fd, terminal, lambda text: '[idle-work] 0:' in terminal.display[-1])
+                    wait_view(fd, terminal, lambda text: 'TaskDock · idle-work [' in text)
                 else:
                     wait_view(fd, terminal, lambda text: 'Memory' in text and 'idle-work' in text)
-                    if mode == 'monitor':
-                        os.write(fd, b'v')
-                        wait_view(fd, terminal, lambda text: 'Control' in text and 'READY-idle' in text)
                 drain(fd, .15)
                 before, start = cpu(pid), time.monotonic()
                 while time.monotonic() - start < 2:
@@ -56,9 +53,6 @@ def main():
                 # A generous ceiling catches a hot core without relying on a
                 # runner-specific sub-percent idle reading (including race builds).
                 assert percent < 35, (mode, 'idle busy loop', percent)
-                if mode == 'monitor':
-                    os.write(fd, b'\x1b[24~')
-                    wait_view(fd, terminal, lambda text: 'Memory' in text and 'Control' not in text)
                 os.write(fd, b'\x1b[24~' if mode in ['attach', 'read-only'] else b'q')
                 assert h.join(pid) == 0
                 assert h.show(ref)['runtime'] == runtime

@@ -27,17 +27,10 @@ def received(h, ref):
 
 
 def check_fragmented_paste(h, ref):
-    for route in ('status', 'native', 'monitor'):
-        if route == 'monitor':
-            pid, fd = h.spawn_tty()
-            term = Terminal()
-            wait_view(fd, term, lambda text: 'hotkey-work' in text and 'Memory' in text)
-            os.write(fd, b'v')
-            wait_view(fd, term, lambda text: 'hotkey-work' in text and 'Control' in text)
-        else:
-            options = ('--no-status',) if route == 'native' else ()
-            pid, fd = h.spawn_tty('attach', ref, *options)
-            wait_output(fd, b'hotkey-work [')
+    for route in ('default', 'no-status'):
+        options = ('--no-status',) if route == 'no-status' else ()
+        pid, fd = h.spawn_tty('attach', ref, *options)
+        wait_output(fd, b'hotkey-work [')
         before = received(h, ref)
         first = b'\x1b['
         middle = b'200~' + '两行\n文本'.encode() + b'\x11\x06\x1b[B\x1b[24~\x1b]11;unfinished\x1b[99\x1b[20'
@@ -47,9 +40,6 @@ def check_fragmented_paste(h, ref):
         until(lambda: received(h, ref) == before + first + middle)
         time.sleep(.55)
         os.write(fd, b'1~\x11')
-        if route == 'monitor':
-            wait_view(fd, term, lambda text: 'Memory' in text and 'Control' not in text)
-            os.write(fd, b'q')
         assert h.join(pid) == 0
         assert received(h, ref) == before + first + middle + b'1~', route
 
@@ -110,7 +100,7 @@ def main():
                 # Wait for fresh bytes, after the new client enabled raw mode.
                 terminal.feed(wait_output(fd, b'hotkey-work ['))
                 os.write(fd, key)
-                wait_view(fd, terminal, lambda text: 'Running' in text and 'hotkey-work' in text and 'Enter v' in text)
+                wait_view(fd, terminal, lambda text: 'Running' in text and 'hotkey-work' in text and 'Enter n' in text)
                 assert h.show(ref)['runtime'] == original
             os.write(fd, b'q'); assert h.join(pid) == 0
 

@@ -117,6 +117,7 @@ func writeAll(w io.Writer, p []byte) error {
 // Control payloads are UTF-8 JSON. Input and Output payloads are opaque bytes.
 type HelloMessage struct {
 	Preview      bool       `json:"preview,omitempty"`
+	Snapshot     bool       `json:"snapshot,omitempty"`
 	TaskID       task.ID    `json:"task_id"`
 	InstanceID   task.ID    `json:"instance_id"`
 	Mode         string     `json:"mode"` // "attach" or "control"
@@ -141,6 +142,7 @@ const (
 	OutputByteQueueCapability = "output-byte-queue-v1"
 	GuardedInputCapability    = "guarded-input-v1"
 	IdleInputCapability       = "idle-input-v1"
+	SnapshotCapability        = "snapshot-v1"
 	AttachExclusive           = "exclusive"
 	AttachTakeover            = "takeover"
 	AttachReadOnly            = "readonly"

@@ -1,42 +1,15 @@
 #!/usr/bin/env python3
-"""Real terminal background replies: automatic palettes and monitor input isolation."""
-import json,os,pathlib,sys,tempfile,time
+"""Real terminal background replies: automatic palettes and app OSC 11 passthrough."""
+import json,os,pathlib,sys,tempfile
 from integration import ENV,Harness,until,wait_output
 from screen_regression import Terminal
 from ui_regression import wait_view
-from monitor_control_regression import FIXTURE,received
-from monitor_dialog_regression import resize
+from native_session_regression import FIXTURE,received
 
 
 def reply(mode):
     value = b'ffff' if mode == 'light' else b'0000'
     return b'\x1b]11;rgb:' + b'/'.join([value] * 3) + b'\a'
-
-
-def check_status_theme(h, foreground, background, detected=None):
-    pid, fd = h.spawn_tty('attach', 'theme-work')
-    term = Terminal()
-    if detected:
-        term.feed(wait_output(fd, b'\x1b]11;?'))
-        os.write(fd, reply(detected))
-    def ready(_):
-        line = term.display[-1]
-        if 'theme-work' not in line or 'RSS' not in line:
-            return False
-        cell = term.current.buffer[term.rows-1][line.index('theme-work')]
-        return (cell.fg, cell.bg) == (foreground, background)
-    wait_view(fd, term, ready)
-    assert term.display[-1].startswith('[theme-work] 0:')
-    assert term.current.buffer[term.rows-1][0].bold
-    def full_row():
-        row = term.current.buffer[term.rows-1]
-        return all(row[x].bg == background and not row[x].reverse for x in range(term.columns))
-    assert full_row()
-    assert all(term.current.buffer[term.rows-2][x].bg == 'default' for x in range(term.columns))
-    resize(pid, fd, term, term.rows, 14)
-    wait_view(fd, term, lambda _: term.display[-1].rstrip() == '[theme-work]' and full_row())
-    os.write(fd, b'\x1b[24~')
-    assert h.join(pid) == 0
 
 
 def appearance(h):
@@ -45,7 +18,7 @@ def appearance(h):
 
 
 def check_app_background_query(h):
-    # Both the manager and the attached app can request OSC 11 on the same tty.
+    # Pure native attach passes app OSC 11 queries and replies straight through.
     query = b'\x1b]11;?'
     app = r"""
 import os, tty
@@ -63,8 +36,8 @@ os.write(1, b'APP-COLOR:' + data.hex().encode())
     ref = h.create('palette-query', sys.executable, '-c', app)
     until(lambda: b'WAITING' in h.cli('logs', ref).stdout)
     pid, fd = h.spawn_tty('attach', ref)
-    wait_output(fd, query)
-    os.write(fd, reply('dark') + b'?')
+    wait_output(fd, b'WAITING')
+    os.write(fd, b'?')
     wait_output(fd, query)
     data = reply('light')
     os.write(fd, data)
@@ -74,13 +47,12 @@ os.write(1, b'APP-COLOR:' + data.hex().encode())
 
 def check_palettes(h):
     palettes = [
-        # Theme, mode, manager foreground/background, status foreground/background.
-        ('classic', 'light', '006c70', 'f6f8fc', 'blue', 'white'),
-        ('classic', 'dark', '70e1c8', '141a26', 'white', 'blue'),
-        ('terminal', 'light', 'blue', 'default', '2f517f', 'dce6f3'),
-        ('terminal', 'dark', 'brightcyan', 'default', 'dce6f3', '263b58'),
+        ('classic', 'light', '006c70', 'f6f8fc'),
+        ('classic', 'dark', '70e1c8', '141a26'),
+        ('terminal', 'light', 'blue', 'default'),
+        ('terminal', 'dark', 'brightcyan', 'default'),
     ]
-    for theme, mode, accent, background, status_fg, status_bg in palettes:
+    for theme, mode, accent, background in palettes:
         h.cli('settings', 'set', 'theme', theme)
         opposite = 'dark' if mode == 'light' else 'light'
         for preference, detected in [('auto', mode), (mode, opposite)]:
@@ -99,7 +71,6 @@ def check_palettes(h):
             assert cell.reverse == (theme == 'classic') and ('›' in line) == (theme == 'terminal')
             os.write(fd, b'q')
             assert h.join(pid) == 0
-            check_status_theme(h, status_fg, status_bg, detected if preference == 'auto' else None)
 
 
 def test_terminal_theme(h):
@@ -148,15 +119,9 @@ def test_terminal_theme(h):
     assert selected('> ').fg == 'default', 'search prompt has a fixed foreground'
     os.write(fd, b'\x1b')
     wait_view(fd, term, lambda view: '› ● theme-work' in view)
-    os.write(fd, b'v')
-    wait_view(fd, term, lambda view: '› ● theme-work' in view and 'READY-theme' in view)
-    assert selected('› ● theme-work').fg == 'blue'
-    os.write(fd, b'\x1b[24~')
-    wait_view(fd, term, lambda view: 'Memory' in view)
     os.write(fd, b'q')
     assert h.join(pid) == 0
 
-    check_status_theme(h, '2f517f', 'dce6f3')
     h.create('second', '/bin/sh', '-c', 'read hold')
     ENV['NO_COLOR'] = '1'
     pid, fd = h.spawn_tty()
@@ -167,7 +132,6 @@ def test_terminal_theme(h):
     assert selected('second').fg == selected('second').bg == 'default' and not selected('second').reverse
     os.write(fd, b'q')
     assert h.join(pid) == 0
-    check_status_theme(h, 'default', 'default')
 
 
 def main():
@@ -182,30 +146,11 @@ def main():
             h.cli('settings', 'set', 'language', 'en')
             ref = h.create('theme-work', sys.executable, '-c', FIXTURE, 'theme')
             check_palettes(h)
-            ENV.pop('COLORTERM')
-            for mode, ink, paper in [('light', 'blue', 'afd7ff'), ('dark', 'white', 'blue')]:
-                h.cli('settings', 'set', 'color-mode', mode)
-                check_status_theme(h, ink, paper)
-            ENV['COLORTERM'] = 'truecolor'
             assert not received(h, ref), 'manager background replies reached the application'
             check_app_background_query(h)
-            pid, fd = h.spawn_tty()
-            term = Terminal()
-            wait_view(fd, term, lambda view: 'theme-work' in view)
-            os.write(fd, b'v')
-            wait_view(fd, term, lambda view: 'READY-theme' in view and 'Control' in view)
-            data = reply('light')
-            os.write(fd, data[:7])
-            time.sleep(.12)
-            os.write(fd, data[7:] + b'safe-input')
-            until(lambda: received(h, ref) == b'safe-input')
-            os.write(fd, b'\x1b[24~')
-            wait_view(fd, term, lambda view: 'Memory' in view and 'Control' not in view)
-            os.write(fd, b'q')
-            assert h.join(pid) == 0
             test_terminal_theme(h)
-            print('PASS Classic and Terminal on light/dark backgrounds, automatic/manual palettes and status rows, '
-                  'independent edits and restart, isolated terminal replies, transparent dialogs and monochrome selection')
+            print('PASS Classic and Terminal on light/dark backgrounds, automatic/manual palettes, '
+                  'independent edits, direct OSC 11 app passthrough, transparent dialogs and monochrome selection')
         finally:
             h.cleanup()
             ENV.clear()

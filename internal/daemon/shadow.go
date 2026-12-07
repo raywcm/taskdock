@@ -1,0 +1,321 @@
+package daemon
+
+import (
+	"bytes"
+	"fmt"
+	"sort"
+	"sync"
+	"sync/atomic"
+
+	uv "github.com/charmbracelet/ultraviolet"
+	"github.com/charmbracelet/x/ansi"
+	"github.com/charmbracelet/x/vt"
+	"github.com/raywcm/taskdock/internal/task"
+	"github.com/raywcm/taskdock/internal/vtscreen"
+)
+
+// trackedPrivateModes lists DEC private modes restored across reconnects or
+// overflow resyncs. Screen buffer modes (47/1047/1049) and cursor visibility
+// (25) are handled explicitly alongside the screen snapshot.
+var trackedPrivateModes = map[int]bool{
+	1:    true, // DECCKM application cursor keys
+	6:    true, // DECOM origin mode
+	7:    true, // DECAWM autowrap
+	9:    true, // X10 mouse
+	1000: true, // normal mouse tracking
+	1001: true, // hilite mouse tracking
+	1002: true, // button-event mouse tracking
+	1003: true, // any-event mouse tracking
+	1004: true, // focus events
+	1005: true, // UTF-8 mouse
+	1006: true, // SGR mouse
+	1015: true, // URXVT mouse
+	1016: true, // SGR-Pixels mouse
+	2004: true, // bracketed paste
+}
+
+// shadowScreen observes PTY output passively inside the broker daemon.
+// It never intercepts or alters live passthrough bytes and never sends replies
+// back to the PTY; it exists solely to synthesize reconnect and overflow-resync
+// snapshots.
+type shadowScreen struct {
+	mu           sync.Mutex
+	e            *vt.Emulator
+	parser       *ansi.Parser
+	drainDone    chan struct{}
+	closing      atomic.Bool
+	hasOutput    bool
+	altScreen    bool
+	cursorHidden bool
+	cursorStyle  int // -1 = unset
+	keypadApp    bool
+	insertMode   bool
+	modes        map[int]bool
+	pen          uv.Style
+}
+
+func newShadowScreen(size task.Size) *shadowScreen {
+	cols := min(512, max(1, int(size.Cols)))
+	rows := min(256, max(1, int(size.Rows)))
+	e := vtscreen.New(cols, rows)
+	s := &shadowScreen{
+		e:           e,
+		drainDone:   make(chan struct{}),
+		cursorStyle: -1,
+		modes:       make(map[int]bool),
+	}
+	s.parser = s.newModeParser()
+	// Discard emulator replies passively so x/vt's internal reply pipe never
+	// blocks while keeping the real terminal as the sole responder.
+	go func() {
+		defer close(s.drainDone)
+		buf := make([]byte, 4096)
+		for {
+			_, err := e.Read(buf)
+			if err != nil || s.closing.Load() {
+				return
+			}
+		}
+	}()
+	return s
+}
+
+func (s *shadowScreen) newModeParser() *ansi.Parser {
+	p := ansi.NewParser()
+	p.SetDataSize(1)
+	p.SetHandler(ansi.Handler{
+		HandleEsc: func(cmd ansi.Cmd) {
+			if cmd.Prefix() != 0 || cmd.Intermediate() != 0 {
+				return
+			}
+			switch cmd.Final() {
+			case '=':
+				s.keypadApp = true
+			case '>':
+				s.keypadApp = false
+			case 'c':
+				s.resetModes()
+			}
+		},
+		HandleCsi: func(cmd ansi.Cmd, params ansi.Params) {
+			if cmd == 'm' {
+				uv.ReadStyle(params, &s.pen)
+				return
+			}
+			if cmd.Intermediate() == ' ' && cmd.Prefix() == 0 && cmd.Final() == 'q' {
+				value, _, _ := params.Param(0, 0)
+				if value >= 0 && value <= 6 {
+					s.cursorStyle = value
+				}
+				return
+			}
+			if cmd.Intermediate() != 0 || (cmd.Final() != 'h' && cmd.Final() != 'l') {
+				return
+			}
+			set := cmd.Final() == 'h'
+			params.ForEach(0, func(_ int, mode int, more bool) {
+				if more {
+					return
+				}
+				if cmd.Prefix() == 0 && mode == 4 {
+					s.insertMode = set
+					return
+				}
+				if cmd.Prefix() != '?' {
+					return
+				}
+				switch mode {
+				case 47, 1047, 1049:
+					s.altScreen = set
+					return
+				case 25:
+					s.cursorHidden = !set
+					return
+				}
+				if !trackedPrivateModes[mode] {
+					return
+				}
+				if set && (mode == 9 || (mode >= 1000 && mode <= 1003)) {
+					for _, other := range []int{9, 1000, 1001, 1002, 1003} {
+						delete(s.modes, other)
+					}
+				}
+				s.modes[mode] = set
+			})
+		},
+	})
+	return p
+}
+
+func (s *shadowScreen) resetModes() {
+	s.altScreen = false
+	s.cursorHidden = false
+	s.cursorStyle = -1
+	s.keypadApp = false
+	s.insertMode = false
+	s.pen = uv.Style{}
+	clear(s.modes)
+}
+
+func (s *shadowScreen) Write(p []byte) {
+	if len(p) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closing.Load() {
+		return
+	}
+	s.hasOutput = true
+	for _, b := range p {
+		s.parser.Advance(b)
+	}
+	_, _ = s.e.Write(p)
+}
+
+func (s *shadowScreen) Resize(size task.Size) {
+	if size.Validate() != nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cols := min(512, max(1, int(size.Cols)))
+	rows := min(256, max(1, int(size.Rows)))
+	if s.e.Width() == cols && s.e.Height() == rows {
+		return
+	}
+	s.e.Resize(cols, rows)
+}
+
+// AttachSnapshot renders the current terminal screen and active modes for a
+// newly attached native client. On the main screen it avoids clearing the
+// caller's outer scrollback so the attach banner and history remain intact.
+func (s *shadowScreen) AttachSnapshot() []byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.hasOutput {
+		return nil
+	}
+	return s.renderLocked(false)
+}
+
+// ResyncSnapshot renders a full-screen synchronization sequence after a slow
+// client's output queue overflowed and skipped intermediate bytes.
+func (s *shadowScreen) ResyncSnapshot() []byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.hasOutput {
+		return nil
+	}
+	return s.renderLocked(true)
+}
+
+func (s *shadowScreen) renderLocked(fullReset bool) []byte {
+	var b bytes.Buffer
+	height := s.e.Height()
+	pos := s.e.CursorPosition()
+	curY := min(max(0, pos.Y), max(0, height-1))
+	curX := min(max(0, pos.X), max(0, s.e.Width()-1))
+
+	if s.altScreen {
+		b.WriteString("\x1b[?1049h\x1b[?25l\x1b[0m\x1b[r\x1b[H\x1b[2J")
+		for y := 0; y < height; y++ {
+			if row, ok := vtscreen.RenderRowTrimmed(s.e, y); ok {
+				fmt.Fprintf(&b, "\x1b[%d;1H%s", y+1, row)
+			}
+		}
+		fmt.Fprintf(&b, "\x1b[%d;%dH", curY+1, curX+1)
+		s.writeModesLocked(&b)
+		return b.Bytes()
+	}
+
+	rows := make([]string, height)
+	lastRow := -1
+	for y := 0; y < height; y++ {
+		if row, ok := vtscreen.RenderRowTrimmed(s.e, y); ok {
+			rows[y] = row
+			lastRow = y
+		}
+	}
+	if fullReset {
+		b.WriteString("\x1b[?1049l\x1b[?25l\x1b[0m\x1b[r\x1b[H\x1b[2J")
+		for y := 0; y <= lastRow; y++ {
+			if rows[y] != "" {
+				fmt.Fprintf(&b, "\x1b[%d;1H%s", y+1, rows[y])
+			}
+		}
+		fmt.Fprintf(&b, "\x1b[%d;%dH", curY+1, curX+1)
+		s.writeModesLocked(&b)
+		return b.Bytes()
+	}
+
+	// Main-screen attach: stream lines sequentially so the outer terminal's
+	// native scrollback and attach banner are preserved.
+	endRow := max(lastRow, curY)
+	if lastRow < 0 && curY == 0 && curX == 0 {
+		s.writeModesLocked(&b)
+		return b.Bytes()
+	}
+	b.WriteString("\x1b[?25l\x1b[0m")
+	for y := 0; y <= endRow; y++ {
+		if y > 0 {
+			b.WriteString("\r\n")
+		}
+		b.WriteString(rows[y])
+	}
+	if curY < endRow {
+		fmt.Fprintf(&b, "\x1b[%dA", endRow-curY)
+	}
+	fmt.Fprintf(&b, "\x1b[%dG", curX+1)
+	s.writeModesLocked(&b)
+	return b.Bytes()
+}
+
+func (s *shadowScreen) writeModesLocked(b *bytes.Buffer) {
+	keys := make([]int, 0, len(s.modes))
+	for k := range s.modes {
+		keys = append(keys, k)
+	}
+	sort.Ints(keys)
+	for _, mode := range keys {
+		if s.modes[mode] {
+			fmt.Fprintf(b, "\x1b[?%dh", mode)
+		} else if mode == 7 {
+			b.WriteString("\x1b[?7l")
+		}
+	}
+	if s.insertMode {
+		b.WriteString("\x1b[4h")
+	}
+	if s.keypadApp {
+		b.WriteString("\x1b=")
+	}
+	if s.cursorStyle >= 0 {
+		fmt.Fprintf(b, "\x1b[%d q", s.cursorStyle)
+	}
+	if s.cursorHidden {
+		b.WriteString("\x1b[?25l")
+	} else {
+		b.WriteString("\x1b[?25h")
+	}
+	if !s.pen.IsZero() {
+		b.WriteString(s.pen.String())
+	}
+}
+
+func (s *shadowScreen) Close() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if !s.closing.Swap(true) {
+		// Trigger one DSR reply so the drain goroutine exits before e.Close()
+		// writes x/vt's non-atomic closed field.
+		_, _ = s.e.Write([]byte("\x1b[6n"))
+	}
+	s.mu.Unlock()
+	<-s.drainDone
+	s.mu.Lock()
+	_ = s.e.Close()
+	s.mu.Unlock()
+}

@@ -12,7 +12,6 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/raywcm/taskdock/internal/config"
 	"github.com/raywcm/taskdock/internal/ipc"
-	"github.com/raywcm/taskdock/internal/monitor"
 	"github.com/raywcm/taskdock/internal/task"
 	"github.com/raywcm/taskdock/internal/terminal"
 )
@@ -109,16 +108,9 @@ func (m model) tabs(width int) string {
 		}
 	} else if countSpace >= 2 {
 		live := strconv.Itoa(len(m.rows(tabRunning)))
-		tmuxCount := ""
-		if m.tmux.loaded {
-			tmuxCount = strconv.Itoa(len(m.tmux.sessions))
-		}
-		if len(live)+len(tmuxCount) <= countSpace {
+		if len(live) <= countSpace {
 			gap = "   "
 			labels[tabRunning] += " " + live
-			if tmuxCount != "" {
-				labels[tabTmux] += " " + tmuxCount
-			}
 		}
 	}
 	for i, text := range labels {
@@ -188,22 +180,12 @@ func (m model) helpLine(width int) string {
 		hint, compact = t("edit_hint"), "Enter Esc"
 	case m.hasDialog():
 		hint, compact = t("confirm_hint"), "Enter Esc"
-	case m.tab == tabTmux:
-		hint, compact = "↑/↓ "+t("select")+" · Enter "+t("monitor")+" · F5 "+t("refresh")+" · ←→ "+t("tabs_short")+" · q "+t("quit"), "↑↓ Enter F5 ←→ q"
 	case m.tab == tabAgents:
 		hint, compact = t("agents_preview_hint"), "←→ Enter q"
-		if m.agents.control {
-			hint, compact = t("agents_control_hint"), "Esc Ctrl+Q/F12"
-		}
 	case m.tab == tabSettings:
 		hint, compact = t("settings_tab_hint"), "←→ Enter Esc"
 		if m.settingsEditing {
 			hint, compact = t("settings_hint"), "↑↓ ←→ Enter Esc"
-		}
-	case m.monitoring:
-		hint, compact = t("monitor_hint"), "↑↓ Shift+↑↓ Ctrl+Q/F12 Ctrl+F"
-		if m.monitorFrame.Err != nil {
-			hint, compact = t("monitor_retry_hint"), "↑↓ F5 Ctrl+Q/F12"
 		}
 	}
 	if hint != "" {
@@ -212,8 +194,7 @@ func (m model) helpLine(width int) string {
 		}
 		return p.muted.Render(ansi.Truncate(compact, width, "…"))
 	}
-	enterLabel := t("attach")
-	bindings := [][2]string{{"←→", t("tabs_short")}, {"↑↓", t("select")}, {"Enter", enterLabel}, {"v", t("monitor")}, {"t", "tmux"}, {"n", t("new")}, {"Ctrl+F", t("search_sessions")}, {"?", t("help")}, {"q", t("quit")}}
+	bindings := [][2]string{{"←→", t("tabs_short")}, {"↑↓", t("select")}, {"Enter", t("attach")}, {"n", t("new")}, {"Ctrl+F", t("search_sessions")}, {"?", t("help")}, {"q", t("quit")}}
 	items := []string{}
 	for _, binding := range bindings {
 		items = append(items, p.accent.Render(binding[0])+" "+p.muted.Render(binding[1]))
@@ -222,7 +203,7 @@ func (m model) helpLine(width int) string {
 	if ansi.StringWidth(line) <= width {
 		return line
 	}
-	for _, compact := range []string{"←→ ↑↓ Enter v t n Ctrl+F ? q", "Enter v Ctrl+F ? q", "v ? q"} {
+	for _, compact := range []string{"←→ ↑↓ Enter n Ctrl+F ? q", "Enter n Ctrl+F ? q", "? q"} {
 		if ansi.StringWidth(compact) <= width {
 			return p.muted.Render(compact)
 		}
@@ -311,7 +292,6 @@ func (m model) settingsView(width int) []string {
 	options := [settingsCount][2]string{
 		{t("language"), language}, {t("theme"), t(m.draft.Theme)}, {t("color_mode"), t(m.draft.ColorMode)},
 		{t("interval"), m.retentionLabel(int64(m.draft.RefreshSeconds))}, {t("resources"), on},
-		{t("default_tab"), t(m.draft.DefaultTab)},
 	}
 	version := t("version") + "  v" + strings.TrimPrefix(m.version, "v")
 	lines := []string{m.header(width), "", m.tabs(width), p.rule(width), p.muted.Render(version), ""}
@@ -333,19 +313,12 @@ func (m model) settingsView(width int) []string {
 func (m model) helpView(width int) []string {
 	t := m.locale().Text
 	p := m.palette()
-	enterAction := t("attach")
-	tabKeys := "← / → · Tab / Shift+Tab"
-	if m.monitoring {
-		tabKeys = "Tab / Shift+Tab"
-	}
 	lines := []string{m.header(width), "", p.accent.Bold(true).Render(t("keyboard_help")), p.rule(width)}
 	bindings := [][2]string{
 		{"↑ / ↓ · j / k", t("select")},
 		{"Shift+↑ / Shift+↓", t("move_session")},
-		{tabKeys, t("tabs")},
-		{"Enter", enterAction},
-		{"v", t("monitor")},
-		{"t", "tmux"},
+		{"← / → · Tab / Shift+Tab", t("tabs")},
+		{"Enter", t("attach")},
 		{"Ctrl+F", t("search_sessions")},
 		{"c", t("connection_modes")},
 		{"n", t("new")},
@@ -386,36 +359,19 @@ func (m model) View() tea.View {
 		return view
 	}
 	width := max(1, min(120, m.width-4))
-	if m.monitoring || m.mode == "tmux-view" || m.tab == tabAgents {
-		width = max(1, m.width-4)
-	}
 	t := m.locale().Text
 	p := m.palette()
 	var lines []string
-	showMonitor := false
-	app := m.appArea()
-	var frame *monitor.Frame
-	if m.tab == tabAgents && !app.Empty() {
-		lines = m.agentsView(width)
-		frame = &m.agents.frame
-	} else if m.tooSmall() {
+	if m.tooSmall() {
 		lines = []string{m.header(width), t("small_window"), "q " + t("quit")}
-	} else if m.mode == "tmux" || m.mode == "tmux-view" {
-		lines = m.tmuxLines(width)
+	} else if m.tab == tabAgents {
+		lines = m.agentsView(width)
 	} else if m.mode == "help" {
 		lines = m.helpView(width)
 	} else if m.mode == "search" {
 		lines = m.searchView(width)
 	} else if m.mode == "connect" {
 		lines = m.connectionView(width)
-	} else if m.monitoring && m.tab == tabRunning {
-		lines = m.monitorView(width)
-		showMonitor = !app.Empty()
-		if showMonitor {
-			frame = &m.monitorFrame
-		}
-	} else if m.tab == tabTmux {
-		lines = m.tmuxTabView(width)
 	} else if m.tab == tabSettings {
 		lines = m.settingsView(width)
 	} else {
@@ -458,7 +414,6 @@ func (m model) View() tea.View {
 	for i, line := range lines {
 		lines[i] = padding + ansi.Truncate(line, max(1, m.width-4), "…")
 	}
-	appReady := frame != nil && frame.Ready && frame.Err == nil
 	if !p.terminal && p.colorMode != "auto" {
 		base := "\x1b[0m\x1b[38;2;229;237;247m\x1b[48;2;20;26;38m"
 		if p.colorMode == "light" {
@@ -467,15 +422,7 @@ func (m model) View() tea.View {
 		reset := strings.NewReplacer("\x1b[m", base, "\x1b[0m", base)
 		paint := func(text string) string { return base + reset.Replace(text) + "\x1b[m" }
 		for i, line := range lines {
-			if appReady && i >= app.Min.Y && i < app.Max.Y {
-				// Only the surrounding manager UI owns the theme background.
-				label := fit(ansi.Cut(line, 0, app.Min.X), app.Min.X)
-				preview := fit(ansi.Cut(line, app.Min.X, app.Max.X), app.Dx())
-				gutter := strings.Repeat(" ", max(0, m.width-app.Max.X))
-				lines[i] = paint(label) + "\x1b[0m" + preview + "\x1b[0m" + paint(gutter)
-			} else {
-				lines[i] = paint(fit(line, m.width))
-			}
+			lines[i] = paint(fit(line, m.width))
 		}
 	}
 	content := strings.Join(lines, "\n")
@@ -484,19 +431,5 @@ func (m model) View() tea.View {
 	}
 	view := tea.NewView(content)
 	view.AltScreen = true
-	if scroll, _ := m.scrollableText(); scroll != nil {
-		view.MouseMode = tea.MouseModeCellMotion
-	}
-	if appReady && !frame.Ended && m.mode == "" && (showMonitor || m.agents.control) {
-		tracking := frame.Mouse.CellTracking()
-		if tracking == ansi.ModeMouseAnyEvent {
-			view.MouseMode = tea.MouseModeAllMotion
-		} else if tracking != 0 || frame.Scrollable {
-			view.MouseMode = tea.MouseModeCellMotion
-		}
-		if !frame.CursorHidden && frame.CursorX >= 0 && frame.CursorX < app.Dx() && frame.CursorY >= 0 && frame.CursorY < app.Dy() {
-			view.Cursor = tea.NewCursor(app.Min.X+frame.CursorX, app.Min.Y+frame.CursorY)
-		}
-	}
 	return view
 }

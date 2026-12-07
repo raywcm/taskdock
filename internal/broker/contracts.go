@@ -22,9 +22,11 @@ type ExitStatus struct {
 }
 
 type SpawnOptions struct {
-	Spec task.Spec
-	Size task.Size
-	Env  []string // explicit launch-time environment, never stored in spec.json
+	Spec         task.Spec
+	Size         task.Size
+	Env          []string // explicit launch-time environment, never stored in spec.json
+	ShellInitDir string   // optional private directory for interactive shell prompt shims
+	NameFile     string   // optional path holding the current task name (updated on rename)
 }
 
 type Spawner interface {

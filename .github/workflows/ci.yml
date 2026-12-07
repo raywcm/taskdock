@@ -33,10 +33,6 @@ jobs:
         run: python3 scripts/installer_test.py
       - run: go build -race -o bin/tdock ./cmd/tdock
       - run: python3 scripts/integration.py
-      - name: Ensure Linux exercises a real tmux server
-        if: runner.os == 'Linux'
-        run: command -v tmux || (sudo apt-get update && sudo apt-get install -y tmux)
-      - run: python3 scripts/tmux_view_regression.py bin/tdock
       - name: Verify upgrade from mtask
         run: |
           mkdir -p "$RUNNER_TEMP/taskdock-legacy"
@@ -49,19 +45,13 @@ jobs:
           "$RUNNER_TEMP/tdock-screen/bin/pip" install -r scripts/requirements-screen.txt
           "$RUNNER_TEMP/tdock-screen/bin/python" scripts/screen_regression.py bin/tdock
           "$RUNNER_TEMP/tdock-screen/bin/python" scripts/ui_regression.py bin/tdock
-
           "$RUNNER_TEMP/tdock-screen/bin/python" scripts/connection_modes_regression.py bin/tdock
           "$RUNNER_TEMP/tdock-screen/bin/python" scripts/tmux_cli_regression.py bin/tdock
-          "$RUNNER_TEMP/tdock-screen/bin/python" scripts/monitor_control_regression.py bin/tdock
-          "$RUNNER_TEMP/tdock-screen/bin/python" scripts/monitor_panic_regression.py bin/tdock
-          "$RUNNER_TEMP/tdock-screen/bin/python" scripts/multi_terminal_regression.py bin/tdock
+          "$RUNNER_TEMP/tdock-screen/bin/python" scripts/native_session_regression.py bin/tdock
           "$RUNNER_TEMP/tdock-screen/bin/python" scripts/theme_regression.py bin/tdock
           "$RUNNER_TEMP/tdock-screen/bin/python" scripts/color_regression.py bin/tdock
-          "$RUNNER_TEMP/tdock-screen/bin/python" scripts/status_regression.py bin/tdock
-          "$RUNNER_TEMP/tdock-screen/bin/python" scripts/multi_terminal_regression.py bin/tdock "$RUNNER_TEMP/legacy-mtask"
           "$RUNNER_TEMP/tdock-screen/bin/python" scripts/search_regression.py bin/tdock
           "$RUNNER_TEMP/tdock-screen/bin/python" scripts/idle_cpu_regression.py bin/tdock
-          "$RUNNER_TEMP/tdock-screen/bin/python" scripts/monitor_dialog_regression.py bin/tdock
           "$RUNNER_TEMP/tdock-screen/bin/python" scripts/tui_exit_regression.py bin/tdock
           "$RUNNER_TEMP/tdock-screen/bin/python" scripts/detach_keys_regression.py bin/tdock
   package:

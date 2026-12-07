@@ -284,3 +284,32 @@ func TestEffectiveSizeUsesSmallestWriterAndIgnoresReaders(t *testing.T) {
 	}
 	h.Close()
 }
+
+func TestOverflowResyncKeepsSnapshotSubscriberAlive(t *testing.T) {
+	var h Hub
+	var last string
+	h.SetShadow(
+		func(p []byte) { last = string(p) },
+		func() []byte { return []byte("ATTACH:" + last) },
+		func() []byte { return []byte("RESYNC:" + last) },
+	)
+	s, err := h.AttachModeWithSnapshot(protocol.AttachShared, true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunk := bytes.Repeat([]byte("A"), OutputChunkSize)
+	for range outputQueueBytes/OutputChunkSize + 10 {
+		h.Publish(chunk)
+	}
+	h.Publish([]byte("FINAL-MARKER"))
+	select {
+	case <-s.Done:
+		t.Fatalf("snapshot subscriber was evicted on overflow: %+v", s.Reason())
+	default:
+	}
+	got := string(s.TakeOutput())
+	if got != "RESYNC:FINAL-MARKER" {
+		t.Fatalf("expected resync snapshot with latest state, got %q", got)
+	}
+	h.Close()
+}

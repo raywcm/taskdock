@@ -48,7 +48,7 @@ def main():
    assert reused != ref
    h.cli('stop',reused);h.cli('delete',reused);h.cli('delete',ref)
    live=h.create('live',sys.executable,'-c',FIXTURE);until(lambda:b'MODES-READY' in h.cli('logs',live).stdout)
-   pid,fd=h.spawn_tty('new-session','-A','-s','live');wait_output(fd,b'[live]');os.write(fd,b'reused-live\n')
+   pid,fd=h.spawn_tty('new-session','-A','-s','live');wait_output(fd,b'TaskDock \xc2\xb7 live [');os.write(fd,b'reused-live\n')
    wait_output(fd,b'ECHO:reused-live');os.write(fd,b'\x1b[24~');assert h.join(pid)==0
    owner,_=connect(h,live,'exclusive')
    try:
@@ -59,7 +59,7 @@ def main():
    finally:owner.close()
    owner,_=connect(h,live,'exclusive')
    try:
-    pid,fd=h.spawn_tty('attach-session','-d','-t','live');wait_output(fd,b'[live]')
+    pid,fd=h.spawn_tty('attach-session','-d','-t','live');wait_output(fd,b'TaskDock \xc2\xb7 live [')
     os.write(fd,b'takeover-shortcut\n');wait_output(fd,b'ECHO:takeover-shortcut')
     os.write(fd,b'\x11');assert h.join(pid)==0
    finally:owner.close()

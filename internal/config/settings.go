@@ -36,7 +36,7 @@ func (s *Settings) UnmarshalJSON(data []byte) error {
 	if doc.ColorMode != nil {
 		s.ColorMode = *doc.ColorMode
 	}
-	if s.DefaultTab == "stop" {
+	if s.DefaultTab == "stop" || s.DefaultTab == "tmux" {
 		s.DefaultTab = "running"
 	}
 	return nil
@@ -93,8 +93,8 @@ func (s Settings) Validate() error {
 	if s.RefreshSeconds != 1 && s.RefreshSeconds != 2 && s.RefreshSeconds != 5 {
 		return errors.New("refresh interval must be 1, 2 or 5 seconds")
 	}
-	if s.DefaultTab != "running" && s.DefaultTab != "tmux" {
-		return errors.New("default tab must be running or tmux")
+	if s.DefaultTab != "running" {
+		return errors.New("default tab must be running")
 	}
 	return nil
 }

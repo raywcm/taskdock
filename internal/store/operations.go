@@ -124,7 +124,13 @@ func (s *JSON) Rename(ctx context.Context, id task.ID, name string) error {
 		return err
 	}
 	target, _ := s.Path(id, "spec.json")
-	return writeJSON(target, r.Spec)
+	if err := writeJSON(target, r.Spec); err != nil {
+		return err
+	}
+	if namePath, err := s.Path(id, "name"); err == nil {
+		_ = os.WriteFile(namePath, []byte(name+"\n"), 0600)
+	}
+	return nil
 }
 
 // Remove requires the catalog and broker locks. IDs are never reused.

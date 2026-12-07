@@ -53,6 +53,7 @@ type server struct {
 	slots    chan struct{}
 	attachMu sync.Mutex // Serializes lease changes with PTY input and resizing.
 	size     task.Size
+	shadow   *shadowScreen
 	draft    inputDraft
 }
 
@@ -137,12 +138,17 @@ func Run(ctx context.Context, state string, id task.ID, ready io.Writer) (result
 	if size.Validate() != nil {
 		size = task.Size{Rows: 24, Cols: 80}
 	}
-	process, err := (ptyprocess.Factory{}).Start(broker.SpawnOptions{Spec: record.Spec, Size: size, Env: os.Environ()})
+	shellInitDir, _ := repository.Path(id, "shell")
+	nameFile, _ := repository.Path(id, "name")
+	process, err := (ptyprocess.Factory{}).Start(broker.SpawnOptions{Spec: record.Spec, Size: size, Env: os.Environ(), ShellInitDir: shellInitDir, NameFile: nameFile})
 	if err != nil {
 		return fail(err)
 	}
 	s.process = process
 	s.size = size
+	s.shadow = newShadowScreen(size)
+	defer s.shadow.Close()
+	s.hub.SetShadow(s.shadow.Write, s.shadow.AttachSnapshot, s.shadow.ResyncSnapshot)
 	if record.Spec.CaptureInitial {
 		s.hub.CaptureInitial()
 	}
@@ -330,6 +336,7 @@ func (s *server) detach(sub *broker.Subscription) {
 	if effective, ok := s.hub.EffectiveSize(); ok && effective != s.size {
 		if s.process.Resize(effective) == nil {
 			s.size = effective
+			s.shadow.Resize(effective)
 			s.hub.NotifySize()
 		}
 	}
@@ -382,7 +389,7 @@ func (s *server) serve(conn *net.UnixConn) {
 			reject("invalid_request", errors.New("attach requires terminal size"))
 			return
 		}
-		sub, err = s.hub.AttachMode(mode, modern)
+		sub, err = s.hub.AttachModeWithSnapshot(mode, modern, hello.Snapshot)
 		if err != nil {
 			s.attachMu.Unlock()
 			reject("busy", err)
@@ -396,17 +403,20 @@ func (s *server) serve(conn *net.UnixConn) {
 				return
 			}
 			s.size = effective
+			s.shadow.Resize(effective)
 			s.hub.NotifySize()
 		}
 	}
 	replay := "none"
 	if sub != nil && sub.Initial {
 		replay = "initial"
+	} else if sub != nil && sub.Snapshot {
+		replay = "snapshot"
 	}
 	size := s.size
 	welcome := protocol.WelcomeMessage{
 		TaskID: current.TaskID, InstanceID: current.InstanceID, Replay: replay, Size: &size,
-		Capabilities: []string{protocol.AttachModesCapability, protocol.OutputByteQueueCapability, protocol.GuardedInputCapability, protocol.IdleInputCapability},
+		Capabilities: []string{protocol.AttachModesCapability, protocol.OutputByteQueueCapability, protocol.GuardedInputCapability, protocol.IdleInputCapability, protocol.SnapshotCapability},
 	}
 	if sub != nil {
 		welcome.AttachMode = mode
@@ -474,7 +484,7 @@ func (s *server) serve(conn *net.UnixConn) {
 			}
 		}()
 		defer func() { s.detach(sub); conn.Close(); <-outputDone }()
-		if !hello.Preview && !s.hub.RequestRefresh(sub) {
+		if !hello.Preview && !hello.Snapshot && !s.hub.RequestRefresh(sub) {
 			if redraw, ok := s.process.(interface{ Redraw() error }); ok {
 				_ = redraw.Redraw()
 			}
@@ -573,6 +583,7 @@ func (s *server) serve(conn *net.UnixConn) {
 					err = s.process.Resize(effective)
 					if err == nil {
 						s.size = effective
+						s.shadow.Resize(effective)
 						s.hub.NotifySize()
 					}
 				}

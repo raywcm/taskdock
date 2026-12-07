@@ -17,13 +17,13 @@ import (
 )
 
 func TestSessionEnvironmentUsesTrueColorWithSSHXterm(t *testing.T) {
-	const id = task.ID("new")
+	spec := task.Spec{ID: "new", Name: "work-1"}
 	cases := []struct {
 		name string
 		env  []string
 		want []string
 	}{
-		{"SSH xterm", []string{"TERM=xterm-256color", "TDOCK_SESSION=old"}, []string{"TERM=xterm-256color", "COLORTERM=truecolor"}},
+		{"SSH xterm", []string{"TERM=xterm-256color", "TDOCK_SESSION=old", "TDOCK_NAME=old"}, []string{"TERM=xterm-256color", "COLORTERM=truecolor"}},
 		{"explicit color", []string{"TERM=xterm-256color", "COLORTERM=24bit"}, []string{"TERM=xterm-256color", "COLORTERM=24bit"}},
 		{"no color", []string{"TERM=xterm-256color", "NO_COLOR=1"}, []string{"TERM=xterm-256color", "NO_COLOR=1"}},
 		{"forced profile", []string{"TERM=xterm-256color", "FORCE_COLOR=0"}, []string{"TERM=xterm-256color", "FORCE_COLOR=0"}},
@@ -31,24 +31,43 @@ func TestSessionEnvironmentUsesTrueColorWithSSHXterm(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			want := append(slices.Clone(c.want), "TMUX_PANE=%tdock-new", "TDOCK_SESSION=new")
-			if got := sessionEnvironment(c.env, id); !slices.Equal(got, want) {
+			want := append(slices.Clone(c.want), "TDOCK_NAME=work-1", "TDOCK_SESSION=new", "TDOCK_NAME_FILE=/tmp/name")
+			if got := sessionEnvironment(c.env, spec, "/tmp/name"); !slices.Equal(got, want) {
 				t.Fatalf("environment %q, want %q", got, want)
 			}
 		})
 	}
 }
 
-func TestPaneMarkerPreservesAnEnclosingMultiplexer(t *testing.T) {
-	for _, env := range [][]string{{"TMUX=/existing", "TMUX_PANE=%42"}, {"TMUX_PANE=%9"}, {"TMUX=/existing"}} {
-		want := append(slices.Clone(env), "TDOCK_SESSION=new")
-		if got := sessionEnvironment(env, "new"); !slices.Equal(got, want) {
-			t.Errorf("nested environment %q, want %q", got, want)
-		}
+func TestPrepareShellPromptWrapsInteractiveBashAndZsh(t *testing.T) {
+	dir := t.TempDir()
+	bashArgv, _ := prepareShellPrompt(broker.SpawnOptions{
+		Spec:         task.Spec{ID: "id1", Name: "demo"},
+		ShellInitDir: dir,
+	}, []string{"HOME=" + dir})
+	if len(bashArgv) != 0 {
+		t.Fatalf("empty command should not wrap: %q", bashArgv)
 	}
-	got := sessionEnvironment([]string{"TMUX=", "TMUX_PANE="}, "new")
-	if !slices.Equal(got, []string{"TMUX_PANE=%tdock-new", "TDOCK_SESSION=new"}) {
-		t.Fatalf("empty inherited markers: %q", got)
+	bashArgv, _ = prepareShellPrompt(broker.SpawnOptions{
+		Spec:         task.Spec{ID: "id1", Name: "demo", Command: []string{"/bin/bash"}},
+		ShellInitDir: dir,
+	}, []string{"HOME=" + dir})
+	if len(bashArgv) != 4 || bashArgv[1] != "--rcfile" || bashArgv[3] != "-i" {
+		t.Fatalf("expected bash --rcfile shim, got %q", bashArgv)
+	}
+	zshDir := t.TempDir()
+	zshArgv, zshEnv := prepareShellPrompt(broker.SpawnOptions{
+		Spec:         task.Spec{ID: "id2", Name: "demo", Command: []string{"/bin/zsh"}},
+		ShellInitDir: zshDir,
+	}, []string{"HOME=" + dir, "ZDOTDIR=/custom/zsh"})
+	if !slices.Equal(zshArgv, []string{"/bin/zsh"}) {
+		t.Fatalf("unexpected zsh argv: %q", zshArgv)
+	}
+	if v, _ := envLookup(zshEnv, "ZDOTDIR"); v != zshDir {
+		t.Fatalf("expected ZDOTDIR=%s, got %q", zshDir, v)
+	}
+	if v, _ := envLookup(zshEnv, "TDOCK_ORIG_ZDOTDIR"); v != "/custom/zsh" {
+		t.Fatalf("expected TDOCK_ORIG_ZDOTDIR=/custom/zsh, got %q", v)
 	}
 }
 

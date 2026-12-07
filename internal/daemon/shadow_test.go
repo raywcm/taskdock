@@ -1,0 +1,53 @@
+package daemon
+
+import (
+	"bytes"
+	"strings"
+	"testing"
+
+	"github.com/raywcm/taskdock/internal/task"
+)
+
+func TestShadowScreenMainScreenSnapshotPreservesScrollbackAndCursor(t *testing.T) {
+	s := newShadowScreen(task.Size{Rows: 10, Cols: 40})
+	defer s.Close()
+
+	if snap := s.AttachSnapshot(); snap != nil {
+		t.Fatalf("expected nil snapshot before output, got %q", snap)
+	}
+	s.Write([]byte("line-one\r\nline-two\r\nprompt> "))
+	snap := string(s.AttachSnapshot())
+	if strings.Contains(snap, "\x1b[2J") {
+		t.Fatalf("main-screen attach snapshot should not clear outer scrollback: %q", snap)
+	}
+	if !strings.Contains(snap, "line-one") || !strings.Contains(snap, "prompt>") {
+		t.Fatalf("expected visible text in snapshot, got %q", snap)
+	}
+	if !strings.HasSuffix(snap, "\x1b[?25h") {
+		t.Fatalf("expected cursor visible restore, got %q", snap)
+	}
+}
+
+func TestShadowScreenAltScreenSnapshotRestoresBufferAndModes(t *testing.T) {
+	s := newShadowScreen(task.Size{Rows: 10, Cols: 40})
+	defer s.Close()
+
+	s.Write([]byte("\x1b[?1049h\x1b[?1000;1006h\x1b[?2004h\x1b[?25l\x1b[2;3HALT-CONTENT\x1b[4;5H"))
+	snap := string(s.AttachSnapshot())
+	for _, want := range []string{"\x1b[?1049h", "ALT-CONTENT", "\x1b[4;5H", "\x1b[?1000h", "\x1b[?1006h", "\x1b[?2004h", "\x1b[?25l"} {
+		if !strings.Contains(snap, want) {
+			t.Fatalf("expected %q in alt-screen snapshot, got %q", want, snap)
+		}
+	}
+}
+
+func TestShadowScreenResyncSnapshotResetsFullScreen(t *testing.T) {
+	s := newShadowScreen(task.Size{Rows: 10, Cols: 40})
+	defer s.Close()
+
+	s.Write([]byte("after-burst"))
+	snap := s.ResyncSnapshot()
+	if !bytes.Contains(snap, []byte("\x1b[?1049l")) || !bytes.Contains(snap, []byte("\x1b[2J")) || !bytes.Contains(snap, []byte("after-burst")) {
+		t.Fatalf("expected full resync reset with latest text, got %q", snap)
+	}
+}

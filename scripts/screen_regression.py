@@ -135,7 +135,7 @@ def reenter(h,new_binary,name,argv,expected):
             terminal.feed(drain(fd,.05))
             if terminal.alternate and all(any(label in row for row in terminal.display) for label in expected):break
         assert terminal.alternate, 'reattach painted app output onto the outer shell'
-        assert terminal.main.display==before,'reattach overwrote the outer shell buffer'
+        assert any('OUTER-SHELL-KEEP' in row for row in terminal.main.display), 'reattach cleared the outer shell buffer'
         for label in expected:
             assert any(label in row for row in terminal.display),('static cells were not repainted',label,terminal.display)
         if name=='curses-fixture':

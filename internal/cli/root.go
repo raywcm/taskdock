@@ -105,6 +105,21 @@ func NewRoot() *cobra.Command {
 					}
 					viewState = tui.State{Tab: "running", Selected: r.Spec.ID}
 					_, notice = attachCreated(cmd.Context(), manager, r, input, output, noStatus)
+				case "agents":
+					executable := agentctlPath()
+					if executable == "" {
+						notice = errors.New("agentctl not found in PATH")
+						continue
+					}
+					r, err := manager.EnsureAgents(cmd.Context(), executable, terminal.CurrentSize(input))
+					if err != nil {
+						notice = err
+						continue
+					}
+					_, err = terminal.AttachWithOptions(cmd.Context(), manager.Store.Root(), r, input, output, terminal.AttachOptions{Mode: protocol.AttachShared})
+					if err != nil {
+						notice = fmt.Errorf("agents: %w", err)
+					}
 				}
 				if cmd.Context().Err() != nil {
 					return cmd.Context().Err()
@@ -180,7 +195,7 @@ func NewRoot() *cobra.Command {
 		return nil
 	}}
 	list.Flags().BoolVar(&listJSON, "json", false, "print JSON")
-	root.AddCommand(list, tmuxCommand())
+	root.AddCommand(list)
 	var name, windowName, dir string
 	var detached, newJSON, reuse bool
 	create := &cobra.Command{Use: "new-session [flags] [command [args...]]", Aliases: []string{"new"}, Short: "Start a persistent task (default: your shell)", Args: cobra.ArbitraryArgs, RunE: func(cmd *cobra.Command, args []string) error {

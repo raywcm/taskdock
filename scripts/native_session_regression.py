@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""Verify pure native TTY passthrough, session indicators (banner, prompt, OSC 2),
+server-side snapshot recovery, overflow self-healing, and smallest-writer sizing."""
+
+import fcntl
+import os
+import pathlib
+import re
+import shutil
+import signal
+import struct
+import sys
+import tempfile
+import termios
+import time
+
+from integration import ENV, Harness, drain, until, wait_output
+from screen_regression import Terminal
+from ui_regression import wait_view
+
+FIXTURE = r"""
+import os
+import tty
+import signal
+
+name = __import__("sys").argv[1]
+tty.setraw(0)
+
+
+def paint(*args):
+    s = os.get_terminal_size(0)
+    os.write(1, ("READY-%s\r\nSIZE:%d,%d\r\n" % (name, s.lines, s.columns)).encode())
+
+
+signal.signal(signal.SIGWINCH, paint)
+paint()
+while True:
+    p = os.read(0, 4096)
+    if not p:
+        break
+    os.write(1, b"INPUT:" + p.hex().encode() + b"\r\n")
+"""
+
+
+def received(h, ref):
+    return b"".join(
+        bytes.fromhex(part.decode())
+        for part in re.findall(rb"INPUT:([0-9a-f]+)", h.cli("logs", ref, "--raw").stdout)
+    )
+
+
+def latest_size(h, ref):
+    matches = re.findall(rb"SIZE:(\d+),(\d+)", h.cli("logs", ref, "--raw").stdout)
+    assert matches, h.cli("logs", ref, "--raw").stdout
+    return int(matches[-1][0]), int(matches[-1][1])
+
+
+def resize(pid, fd, term, rows, cols):
+    term.columns, term.rows = cols, rows
+    term.main.resize(lines=rows, columns=cols)
+    term.alt.resize(lines=rows, columns=cols)
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+    os.kill(pid, signal.SIGWINCH)
+
+
+def check_env_and_indicators(h):
+    probe = (
+        "import os; print('NAME=' + os.environ.get('TDOCK_NAME', ''), "
+        "'SESS=' + os.environ.get('TDOCK_SESSION', ''), "
+        "'TMUX_PANE=' + os.environ.get('TMUX_PANE', 'NONE')); "
+        "import sys; sys.stdout.flush(); input()"
+    )
+    saved = dict(ENV)
+    ENV.pop("TMUX", None)
+    ENV.pop("TMUX_PANE", None)
+    try:
+        ref = h.create("native-env", sys.executable, "-c", probe)
+        until(lambda: b"TMUX_PANE=NONE" in h.cli("logs", ref).stdout)
+        logs = h.cli("logs", ref).stdout
+        assert b"NAME=native-env" in logs, logs
+        assert ("SESS=" + ref).encode() in logs, logs
+        assert b"TMUX_PANE=NONE" in logs, logs
+
+        # Attach & detach banners + OSC 2 save/set/restore
+        pid, fd = h.spawn_tty("attach", ref)
+        raw = wait_output(fd, b"NAME=native-env")
+        assert b"\x1b[22;2t" in raw and b"\x1b]2;TaskDock \xc2\xb7 native-env [" in raw, raw
+        assert b"Ctrl+Q or F12 to detach" in raw, raw
+        os.write(fd, b"\x11")
+        out = drain(fd, 0.3)
+        assert h.join(pid, on_output=lambda b: None) == 0
+        # Verify detach restores window title and prints detach notice.
+        pid2, fd2 = h.spawn_tty("attach", ref)
+        wait_output(fd2, b"TaskDock \xc2\xb7 native-env [")
+        os.write(fd2, b"\x1b[24~")
+        detach_out = bytearray()
+        assert h.join(pid2, on_output=detach_out.extend) == 0
+        assert b"\x1b[23;2t" in detach_out, detach_out
+        assert b"Detached" in detach_out, detach_out
+        h.cli("stop", ref)
+        h.cli("delete", ref)
+    finally:
+        ENV.clear()
+        ENV.update(saved)
+    print("PASS native env (TDOCK_NAME/TDOCK_SESSION, no TMUX_PANE), enter/detach banners and OSC 2 title", flush=True)
+
+
+def check_shell_prompt_prefix(h):
+    bash = shutil.which("bash")
+    if not bash:
+        print("SKIP bash prompt prefix: bash unavailable", flush=True)
+        return
+    saved = dict(ENV)
+    ENV["HOME"] = str(h.state / "empty-home")
+    os.makedirs(ENV["HOME"], exist_ok=True)
+    ENV.pop("TDOCK_NO_PROMPT", None)
+    try:
+        ref = h.create("demo-shell", bash)
+        until(lambda: b"(demo-shell) " in h.cli("logs", ref).stdout, seconds=6)
+        h.cli("rename", ref, "renamed-shell")
+        pid, fd = h.spawn_tty("attach", ref)
+        wait_output(fd, b"(demo-shell) ")
+        os.write(fd, b"\r")
+        wait_output(fd, b"(renamed-shell) ")
+        os.write(fd, b"\x11")
+        assert h.join(pid) == 0
+        h.cli("stop", ref)
+        h.cli("delete", ref)
+    finally:
+        ENV.clear()
+        ENV.update(saved)
+    print("PASS interactive bash prompt shows (name) prefix and updates live on rename", flush=True)
+
+
+def check_overflow_self_healing(h):
+    burst = r"""
+import os, sys, tty
+tty.setraw(0)
+os.write(1, b"START-BURST\r\n")
+line = ("X" * 1000 + "\r\n").encode()
+while True:
+    cmd = os.read(0, 64)
+    if b"GO" in cmd:
+        for _ in range(11000):  # ~11 MiB > 8 MiB outputQueueBytes
+            os.write(1, line)
+        os.write(1, b"AFTER-BURST-OK\r\n")
+    elif b"PING" in cmd:
+        os.write(1, b"PONG-STILL-ALIVE\r\n")
+"""
+    ref = h.create("burst-work", sys.executable, "-c", burst)
+    until(lambda: b"START-BURST" in h.cli("logs", ref).stdout)
+    pid, fd = h.spawn_tty("attach", ref)
+    term = Terminal()
+    wait_view(fd, term, lambda s: "START-BURST" in s)
+    # Trigger an >11 MiB burst and pause reading from fd until the child finishes.
+    os.write(fd, b"GO")
+    until(lambda: b"AFTER-BURST-OK" in h.cli("logs", ref).stdout, seconds=15)
+    # Resume reading: the slow native client must resync instead of disconnecting.
+    wait_view(fd, term, lambda s: "AFTER-BURST-OK" in s, timeout=10)
+    os.write(fd, b"PING")
+    wait_view(fd, term, lambda s: "PONG-STILL-ALIVE" in s, timeout=5)
+    os.write(fd, b"\x11")
+    assert h.join(pid) == 0
+    h.cli("stop", ref)
+    h.cli("delete", ref)
+    print("PASS >11 MiB output burst resyncs slow native client via shadow snapshot without eviction", flush=True)
+
+
+def check_shared_smallest_window_and_title(h):
+    ref = h.create("shared-size", sys.executable, "-c", FIXTURE, "shared")
+    until(lambda: b"READY-shared" in h.cli("logs", ref).stdout)
+    p1, f1 = h.spawn_tty("attach", ref)
+    t1 = Terminal()
+    wait_view(f1, t1, lambda s: "READY-shared" in s)
+    resize(p1, f1, t1, 40, 120)
+    until(lambda: latest_size(h, ref) == (40, 120))
+
+    # Read-only small viewer must not shrink PTY.
+    ro, rfd = h.spawn_tty("attach", ref, "-r")
+    rt = Terminal()
+    wait_view(rfd, rt, lambda s: "Read only" in s)
+    time.sleep(0.2)
+    assert latest_size(h, ref) == (40, 120)
+
+    # Second smaller writer shrinks PTY to min(40, 24) x min(120, 80) = (24, 80)
+    # and updates OSC 2 title on first writer to Shared control.
+    p2, f2 = h.spawn_tty("attach", ref)
+    t2 = Terminal()
+    wait_view(f2, t2, lambda s: "Shared control" in s)
+    until(lambda: latest_size(h, ref) == (24, 80))
+    raw1 = drain(f1, 0.3)
+    assert b"Shared control" in raw1, raw1
+
+    # Detaching smaller writer restores 40x120.
+    os.write(f2, b"\x11")
+    assert h.join(p2) == 0
+    until(lambda: latest_size(h, ref) == (40, 120))
+
+    os.write(rfd, b"\x11")
+    assert h.join(ro) == 0
+    os.write(f1, b"\x11")
+    assert h.join(p1) == 0
+    h.cli("stop", ref)
+    h.cli("delete", ref)
+    print("PASS smallest-writer sizing, read-only isolation, live OSC 2 shared title, and size restoration on detach", flush=True)
+
+
+def main():
+    binary = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "bin/tdock").resolve()
+    with tempfile.TemporaryDirectory(prefix="tdock-native-") as root:
+        h = Harness(root, binary)
+        try:
+            h.cli("settings", "set", "language", "en")
+            check_env_and_indicators(h)
+            check_shell_prompt_prefix(h)
+            check_overflow_self_healing(h)
+            check_shared_smallest_window_and_title(h)
+        finally:
+            h.cleanup()
+
+
+if __name__ == "__main__":
+    main()

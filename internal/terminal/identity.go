@@ -16,7 +16,7 @@ const saveWindowTitle = "\x1b[22;2t"
 const restoreWindowTitle = "\x1b[23;2t"
 
 type identity struct {
-	title, line string
+	baseTitle, title, line string
 }
 
 func newIdentity(spec task.Spec, locale i18n.Locale, size task.Size, noEscape bool) identity {
@@ -47,18 +47,30 @@ func newIdentity(spec task.Spec, locale i18n.Locale, size task.Size, noEscape bo
 	if ansi.StringWidth(label+" · "+hint) <= width {
 		label += " · " + hint
 	}
-	return identity{title: title, line: label}
+	return identity{baseTitle: title, title: title, line: label}
 }
 
 func (i identity) start() string { return saveWindowTitle + ansi.SetWindowTitle(i.title) }
 
 func (i identity) withMode(label string, size task.Size) identity {
 	width := max(1, int(size.Cols)-1)
-	i.line = ansi.Truncate(i.title, max(1, width-ansi.StringWidth(label)-3), "…") + " · " + label
+	i.line = ansi.Truncate(i.baseTitle, max(1, width-ansi.StringWidth(label)-3), "…") + " · " + label
 	i.line = ansi.Truncate(i.line, width, "…")
-	i.title += " · " + label
+	i.title = i.baseTitle + " · " + label
 	return i
 }
+
+func (i identity) titleForMode(label string) string {
+	if label == "" {
+		return ansi.SetWindowTitle(i.baseTitle)
+	}
+	return ansi.SetWindowTitle(i.baseTitle + " · " + label)
+}
+
 func (i identity) banner() string {
-	return "\r\n" + i.line + "\r\n"
+	return "\r\n\x1b[2m" + i.line + "\x1b[0m\r\n"
+}
+
+func (i identity) detached(locale i18n.Locale) string {
+	return "\r\n\x1b[2m" + i.baseTitle + " · " + locale.Text("detach_notice") + "\x1b[0m\r\n"
 }

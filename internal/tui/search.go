@@ -5,15 +5,11 @@ import (
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
-	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/raywcm/taskdock/internal/task"
 )
 
 func (m *model) openSearch() tea.Cmd {
-	if m.monitorInput != nil {
-		m.monitorInput.Disable()
-	}
 	m.mode = "search"
 	m.searchCursor = 0
 	m.input.SetValue("")
@@ -43,14 +39,6 @@ func (m model) searchRows() []task.Record {
 	return rows
 }
 
-func (m *model) resumeMonitor() tea.Cmd {
-	if m.monitoring && m.monitorInput != nil && m.monitorSession != nil && m.monitorFrame.Err == nil {
-		m.monitorInput.Begin()
-		m.monitorInput.SetTarget(m.monitorSession)
-	}
-	return m.syncMonitor()
-}
-
 func (m model) updateSearch(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if key, ok := msg.(tea.KeyPressMsg); ok {
 		rows := m.searchRows()
@@ -62,7 +50,7 @@ func (m model) updateSearch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "esc", "ctrl+f":
 			m.mode = ""
 			m.input.Blur()
-			return m, m.resumeMonitor()
+			return m, nil
 		case "up", "down", "pgup", "pgdown", "ctrl+home", "ctrl+end":
 			m.searchCursor = scrollRow(strings.TrimPrefix(key.String(), "ctrl+"), m.searchCursor, max(1, m.height-8), last)
 			return m, nil
@@ -83,14 +71,8 @@ func (m model) updateSearch(msg tea.Msg) (tea.Model, tea.Cmd) {
 					break
 				}
 			}
-			if !m.monitoring {
-				m.selected = Selection{Kind: "attach", ID: r.Spec.ID, State: m.state()}
-				return m.quit()
-			}
-			if r.Spec.ID == m.monitorID {
-				return m, m.resumeMonitor()
-			}
-			return m, m.syncMonitor()
+			m.selected = Selection{Kind: "attach", ID: r.Spec.ID, State: m.state()}
+			return m.quit()
 		}
 	}
 	before := m.input.Value()
@@ -100,32 +82,6 @@ func (m model) updateSearch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.searchCursor = 0
 	}
 	return m, cmd
-}
-
-// Only activation typeahead has already left the raw reader. Normal search
-// input uses Bubble Tea's existing decoder and text editor.
-func (m model) searchTypeahead(raw []byte, initial tea.Cmd) (tea.Model, tea.Cmd) {
-	commands := []tea.Cmd{initial}
-	var decoder uv.EventDecoder
-	for len(raw) > 0 {
-		if m.mode != "search" {
-			if m.monitorInput != nil && m.monitoring {
-				m.monitorInput.forward(raw)
-			}
-			break
-		}
-		n, event := decoder.Decode(raw)
-		if n <= 0 {
-			break
-		}
-		raw = raw[n:]
-		if key, ok := event.(uv.KeyPressEvent); ok {
-			next, cmd := m.updateSearch(tea.KeyPressMsg(key))
-			m = next.(model)
-			commands = append(commands, cmd)
-		}
-	}
-	return m, tea.Batch(commands...)
 }
 
 func (m model) searchView(width int) []string {

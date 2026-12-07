@@ -15,11 +15,9 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/charmbracelet/x/ansi"
 	"github.com/raywcm/taskdock/internal/config"
 	"github.com/raywcm/taskdock/internal/i18n"
 	"github.com/raywcm/taskdock/internal/ipc"
-	"github.com/raywcm/taskdock/internal/metrics"
 	"github.com/raywcm/taskdock/internal/protocol"
 	"github.com/raywcm/taskdock/internal/store"
 	"github.com/raywcm/taskdock/internal/task"
@@ -31,7 +29,6 @@ type AttachResult struct {
 	Detached bool
 	ExitCode int
 
-	restoreOutput  bool
 	submittedInput bool
 }
 
@@ -39,7 +36,7 @@ var ErrConnect = errors.New("could not attach to broker")
 
 type AttachOptions struct {
 	NoEscape bool
-	NoStatus bool
+	NoStatus bool // Retained for CLI flag compatibility; native forwarding is always used.
 	Mode     string
 }
 
@@ -59,20 +56,7 @@ func windowSize(input *os.File) (task.Size, image.Point) {
 // AttachWithOptions opens a separate tty and joins its reader before returning.
 // This prevents it from consuming input intended for the next TUI.
 func AttachWithOptions(ctx context.Context, state string, record task.Record, input, output *os.File, options AttachOptions) (AttachResult, error) {
-	rejoined := false
-	for {
-		result, err := attachOnce(ctx, state, record, input, output, options)
-		if !result.restoreOutput || ctx.Err() != nil || rejoined && !result.submittedInput {
-			return result, err
-		}
-		// A broker left running across an upgrade can still overflow on short
-		// bursts. Restore its viewport from the log once per submitted command,
-		// without resending input or taking over any newer attachment.
-		rejoined = true
-		if options.Mode == protocol.AttachTakeover {
-			options.Mode = protocol.AttachShared
-		}
-	}
+	return attachOnce(ctx, state, record, input, output, options)
 }
 
 func attachOnce(ctx context.Context, state string, record task.Record, input, output *os.File, options AttachOptions) (AttachResult, error) {
@@ -88,84 +72,50 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 		return AttachResult{}, err
 	}
 	defer tty.Close()
-	physicalSize, pixels := windowSize(tty)
-	// Bound parser/screen memory even if a terminal reports extreme dimensions.
-	status := !options.NoStatus && physicalSize.Cols <= 512 && physicalSize.Rows <= 257
-	size := sessionSize(physicalSize, status)
+	size := CurrentSize(tty)
 	repository, err := store.Open(state)
 	if err != nil {
 		return AttachResult{}, err
 	}
-	cached, _ := repository.LoadTerminalModes(r.TaskID)
-	restore := newRecovery(r, cached)
-	if err := restore.inspect(repository); err != nil {
-		return AttachResult{}, fmt.Errorf("recover terminal modes: %w", err)
-	}
-	_ = repository.SaveTerminalModes(restore.modes)
-	// Scan before taking the output subscription, so historical log size cannot
-	// make a fast live producer overflow the attach queue while we inspect it.
-	var session *ipc.Session
-	var display *statusScreen
-	var readOnly bool
-	if status {
-		display = newStatusScreen(physicalSize, record.Spec, func(frame protocol.Frame) error {
-			if readOnly {
-				return nil
-			}
-			return session.Send(frame)
-		})
-		display.rawInput = options.NoEscape
-		display.pixels = pixels
-		defer display.close()
-		if err := display.replay(ctx, repository.Root(), record.Spec.ID); err != nil {
-			return AttachResult{}, err
-		}
-	}
-	session, err = ipc.ConnectAttachment(ctx, state, r, &size, options.Mode)
+	session, err := ipc.ConnectAttachment(ctx, state, r, &size, options.Mode)
 	if err != nil {
 		return AttachResult{}, fmt.Errorf("%w: %w", ErrConnect, err)
 	}
 	defer session.Close()
+
+	hasSnapshot := slices.Contains(session.Welcome.Capabilities, protocol.SnapshotCapability)
+	var restore *recovery
+	if !hasSnapshot {
+		cached, _ := repository.LoadTerminalModes(r.TaskID)
+		restore = newRecovery(r, cached)
+		if err := restore.inspect(repository); err != nil {
+			return AttachResult{}, fmt.Errorf("recover terminal modes: %w", err)
+		}
+		_ = repository.SaveTerminalModes(restore.modes)
+	}
+
 	preferences, settingsErr := repository.Settings()
 	if settingsErr != nil {
 		preferences = config.Defaults()
 	}
 	locale := i18n.New(preferences.Language)
 	identity := newIdentity(record.Spec, locale, size, options.NoEscape)
-	readOnly = session.Welcome.AttachMode == protocol.AttachReadOnly
+	readOnly := session.Welcome.AttachMode == protocol.AttachReadOnly
 	var sizeOwner atomic.Bool
 	// Older brokers have no size-owner field and retain the exclusive semantics.
 	sizeOwner.Store(session.Welcome.AttachMode == "" || session.Welcome.SizeOwner)
-	if display != nil {
-		display.readOnly = readOnly
-		display.setAppearance(preferences, nil)
-		if session.Welcome.Replay == "initial" {
-			// The broker will deliver captured startup bytes exactly once. Logs
-			// seeded before the handshake can already contain those same bytes.
-			if err := display.feed([]byte("\x1bc")); err != nil {
-				return AttachResult{}, err
-			}
-		}
-		if session.Welcome.Size != nil {
-			display.source(*session.Welcome.Size)
-		}
-		display.start()
-	}
+
+	sharedLabel := ""
 	if session.Welcome.AttachMode == protocol.AttachShared {
 		if session.Welcome.Writers > 1 || (session.Welcome.Writers == 0 && !session.Welcome.SizeOwner) {
-			label := locale.Text("mode_" + protocol.AttachShared)
-			identity = identity.withMode(label, size)
-			if display != nil {
-				display.mode = label
-			}
+			sharedLabel = locale.Text("mode_" + protocol.AttachShared)
+			identity = identity.withMode(sharedLabel, size)
 		}
 	} else if session.Welcome.AttachMode != "" && session.Welcome.AttachMode != protocol.AttachExclusive {
 		label := locale.Text("mode_" + session.Welcome.AttachMode)
 		identity = identity.withMode(label, size)
-		if display != nil {
-			display.mode = label
-		}
 	}
+
 	var result AttachResult
 	var submittedInput bool
 	titleActive := false
@@ -204,7 +154,7 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 			cancel()
 			_ = session.Close()
 			wg.Wait()
-			if restore.inspect(repository) == nil {
+			if restore != nil && restore.inspect(repository) == nil {
 				_ = repository.SaveTerminalModes(restore.modes)
 			}
 		}()
@@ -213,26 +163,7 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 		}
 		titleActive = true
 		var pending []Incoming
-		queryBackground := display != nil && !options.NoEscape && preferences.ColorMode == "auto" && os.Getenv("NO_COLOR") == ""
-		if display != nil {
-			start := "\x1b[?1049h\x1b[0m\x1b[r\x1b[?6l\x1b[4l\x1b[H\x1b[2J"
-			if queryBackground {
-				start += ansi.RequestBackgroundColor
-			}
-			if err := writeTTY(attachCtx, fd, []byte(start)); err != nil {
-				return err
-			}
-			// Restore only keyboard/mouse modes on the physical terminal.
-			// The viewport already contains application screen and text styles.
-
-			// Feed modes through the emulator so geometry modes remain private.
-			if err := display.feed([]byte(restore.modePrefix())); err != nil {
-				return err
-			}
-			if err := display.draw(attachCtx, fd); err != nil {
-				return err
-			}
-		} else {
+		if restore != nil {
 			if session.Welcome.Replay != "initial" {
 				if err := writeTTY(attachCtx, fd, []byte(restore.prefix())); err != nil {
 					return err
@@ -244,31 +175,20 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 			if err := writeTTY(attachCtx, fd, []byte(restore.rendition())); err != nil {
 				return err
 			}
-		}
-		if display == nil && session.Welcome.Replay != "initial" && restore.fullscreen() && sizeOwner.Load() {
-			pending, err = Repaint(attachCtx, session.Send, frames, size, 2*time.Second)
-			if err != nil {
+			if session.Welcome.Replay != "initial" && restore.fullscreen() && sizeOwner.Load() {
+				pending, err = Repaint(attachCtx, session.Send, frames, size, 2*time.Second)
+				if err != nil {
+					return err
+				}
+			}
+		} else {
+			if err := writeTTY(attachCtx, fd, []byte(identity.banner())); err != nil {
 				return err
 			}
 		}
 
 		wg.Go(func() {
 			decoder := EscapeDecoder{Disable: options.NoEscape}
-			if display != nil {
-				decoder.Transform = display.mouseInput
-			}
-			if queryBackground {
-				// Our query precedes application output. Later palette replies belong to the app.
-				decoder.Report = func(raw []byte) bool {
-					bg := BackgroundReply(raw)
-					if bg == nil {
-						return false
-					}
-					display.setAppearance(preferences, bg)
-					decoder.Report = nil
-					return true
-				}
-			}
 			buf := make([]byte, 32*1024)
 			var deadline time.Time
 			for {
@@ -287,9 +207,6 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 				}
 				if len(data) > 0 || detach {
 					if len(data) > 0 && !readOnly {
-						if display != nil {
-							display.followLive()
-						}
 						if err := session.Send(protocol.Frame{Kind: protocol.Input, Payload: data}); err != nil {
 							events <- event{err: err}
 							return
@@ -297,8 +214,6 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 						submittedInput = submittedInput || bytes.ContainsAny(data, "\r\n")
 					}
 					if detach {
-						// Closing after selecting this event is itself a detach. Sending
-						// a frame first could race the server's EOF against this result.
 						events <- event{result: AttachResult{Detached: true}}
 						return
 					}
@@ -310,6 +225,7 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 			}
 		})
 		wg.Go(func() {
+			currentSharedLabel := sharedLabel
 			for {
 				var next Incoming
 				if len(pending) > 0 {
@@ -332,23 +248,11 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 				frame := next.Frame
 				switch frame.Kind {
 				case protocol.Output:
-					var err error
-					if display != nil {
-						err = display.feed(frame.Payload)
-					} else {
-						err = writeTTY(attachCtx, fd, frame.Payload)
-					}
-					if err != nil {
+					if err := writeTTY(attachCtx, fd, frame.Payload); err != nil {
 						events <- event{err: err}
 						return
 					}
 				case protocol.Exit:
-					if display != nil {
-						if err := display.draw(attachCtx, fd); err != nil {
-							events <- event{err: err}
-							return
-						}
-					}
 					var exit protocol.ExitMessage
 					if err := ipc.Decode(frame.Payload, &exit); err != nil {
 						events <- event{err: err}
@@ -359,13 +263,10 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 				case protocol.Error:
 					err := ipc.FrameError(frame)
 					var remote *ipc.RemoteError
-					var restoreOutput bool
 					if errors.As(err, &remote) && remote.Code == "taken_over" {
 						err = errors.New(locale.Text("taken_over"))
-					} else if remote != nil && remote.Code == "slow_client" && display != nil {
-						restoreOutput = !slices.Contains(session.Welcome.Capabilities, protocol.OutputByteQueueCapability)
 					}
-					events <- event{result: AttachResult{restoreOutput: restoreOutput}, err: err}
+					events <- event{err: err}
 					return
 				case protocol.Notice:
 					var notice protocol.NoticeMessage
@@ -376,30 +277,28 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 					switch notice.Type {
 					case "role":
 						wasOwner := sizeOwner.Swap(notice.SizeOwner)
-						if display != nil {
-							if notice.Size != nil {
-								display.source(*notice.Size)
+						if !readOnly && session.Welcome.AttachMode == protocol.AttachShared {
+							nextLabel := ""
+							if notice.Writers > 1 || (notice.Writers == 0 && !notice.SizeOwner) {
+								nextLabel = locale.Text("mode_" + protocol.AttachShared)
 							}
-							if !readOnly && session.Welcome.AttachMode == protocol.AttachShared {
-								if notice.Writers > 1 || (notice.Writers == 0 && !notice.SizeOwner) {
-									display.setMode(locale.Text("mode_shared"))
-								} else {
-									display.setMode("")
+							if nextLabel != currentSharedLabel {
+								currentSharedLabel = nextLabel
+								if err := writeTTY(attachCtx, fd, []byte(identity.titleForMode(nextLabel))); err != nil {
+									events <- event{err: err}
+									return
 								}
 							}
 						}
 						if notice.SizeOwner && !wasOwner && !readOnly {
-							if display != nil && notice.Size == nil {
-								display.source(sessionSize(CurrentSize(tty), status))
-							}
-							if err := session.Send(ipc.JSON(protocol.Resize, sessionSize(CurrentSize(tty), status))); err != nil {
+							if err := session.Send(ipc.JSON(protocol.Resize, CurrentSize(tty))); err != nil {
 								events <- event{err: err}
 								return
 							}
 						}
 					case "refresh":
-						if display == nil && !readOnly && sizeOwner.Load() && restore.inspect(repository) == nil && restore.fullscreen() {
-							redraw, err := Repaint(attachCtx, session.Send, frames, sessionSize(CurrentSize(tty), status), 2*time.Second)
+						if restore != nil && !readOnly && sizeOwner.Load() && restore.inspect(repository) == nil && restore.fullscreen() {
+							redraw, err := Repaint(attachCtx, session.Send, frames, CurrentSize(tty), 2*time.Second)
 							if err != nil {
 								events <- event{err: err}
 								return
@@ -418,15 +317,9 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 			}
 		})
 		wg.Go(func() {
-			// Also cover a resize during log inspection or the repaint handshake.
 			applySize := func() {
-				size, pixels := windowSize(tty)
-				owner := sizeOwner.Load()
-				if display != nil {
-					display.resize(size, pixels, owner && session.Welcome.Size == nil)
-				}
 				if !readOnly {
-					_ = session.Send(ipc.JSON(protocol.Resize, sessionSize(size, status)))
+					_ = session.Send(ipc.JSON(protocol.Resize, CurrentSize(tty)))
 				}
 			}
 			applySize()
@@ -439,46 +332,6 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 				}
 			}
 		})
-		if display != nil {
-			wg.Go(func() {
-				ticker := time.NewTicker(50 * time.Millisecond)
-				defer ticker.Stop()
-				for {
-					select {
-					case <-attachCtx.Done():
-						return
-					case <-ticker.C:
-						if err := display.draw(attachCtx, fd); err != nil {
-							events <- event{err: err}
-							return
-						}
-					}
-				}
-			})
-			wg.Go(func() {
-				sampler := metrics.New()
-				ticker := time.NewTicker(2 * time.Second)
-				defer ticker.Stop()
-				for {
-					latest, err := repository.Load(attachCtx, record.Spec.ID)
-					if err == nil {
-						latest.Health = "online" // The attachment authenticated this broker instance.
-						sample := sampler.Sample(attachCtx, []task.Record{latest})
-						resources, ok := sample[latest.Spec.ID]
-						var value *task.Resources
-						if ok {
-							value = &resources
-						}
-						display.update(latest.Spec.Name, value)
-					}
-					select {
-					case <-attachCtx.Done():
-						return
-					case <-ticker.C:
-					}
-				}
-			})
-		}
 
 		var failure error
 		select {
@@ -497,6 +350,10 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 	if titleActive {
 		_, titleErr := io.WriteString(output, restoreWindowTitle)
 		cleanupErr = errors.Join(cleanupErr, titleErr)
+	}
+	if result.Detached {
+		_, detachErr := io.WriteString(output, identity.detached(locale))
+		cleanupErr = errors.Join(cleanupErr, detachErr)
 	}
 	return result, errors.Join(err, cleanupErr)
 }

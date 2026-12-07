@@ -39,6 +39,32 @@ func Rows(e *vt.Emulator) []string {
 	return rows
 }
 
+// RenderRowTrimmed renders row y while trimming trailing empty cells with default
+// attributes so snapshots do not pad lines with spaces or break copy/paste.
+func RenderRowTrimmed(e *vt.Emulator, y int) (string, bool) {
+	width := e.Width()
+	end := 0
+	for x := width - 1; x >= 0; x-- {
+		cell := e.CellAt(x, y)
+		if cell == nil {
+			continue
+		}
+		if cell.Width == 0 {
+			end = x + 1
+			break
+		}
+		content := sanitizeCellContent(cell.Content)
+		if (content != "" && content != " ") || !cell.Style.IsZero() {
+			end = min(width, x+max(1, cell.Width))
+			break
+		}
+	}
+	if end == 0 {
+		return "", false
+	}
+	return renderRow(end, func(x int) *uv.Cell { return e.CellAt(x, y) }), true
+}
+
 func renderRow(width int, at func(int) *uv.Cell) string {
 	return renderRowSelected(width, at, nil)
 }

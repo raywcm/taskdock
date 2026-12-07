@@ -9,6 +9,7 @@
     "help_close_hint": "Esc / q / F1 / ? vuelve a la pestaña actual",
     "attach_identity_hint": "Ctrl+Q o F12 para desconectar",
     "attach_no_escape_hint": "Cierra el terminal para desconectar",
+    "detach_notice": "Desconectado (sigue ejecutándose en segundo plano)",
     "stop_before_delete": "Detén la sesión y elimínala desde «Historial».",
     "exit_code": "salida",
     "running": "En ejecución",

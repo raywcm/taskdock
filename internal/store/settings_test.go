@@ -24,7 +24,7 @@ func TestSettingsRoundTripPermissionsAndValidation(t *testing.T) {
 	changed := defaults
 	changed.Language = "zh-CN"
 	changed.Theme, changed.ColorMode = "terminal", "light"
-	changed.DefaultTab = "tmux"
+	changed.DefaultTab = "running"
 	changed.ShowResources = false
 	if err := s.SaveSettings(context.Background(), changed); err != nil {
 		t.Fatal(err)

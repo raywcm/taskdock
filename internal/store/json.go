@@ -86,6 +86,7 @@ func (s *JSON) Create(ctx context.Context, spec task.Spec) error {
 		_ = os.Remove(dir)
 		return err
 	}
+	_ = os.WriteFile(filepath.Join(dir, "name"), []byte(spec.Name+"\n"), 0600)
 	return nil
 }
 

@@ -4,6 +4,7 @@ package broker
 import (
 	"errors"
 	"sync"
+	"sync/atomic"
 
 	"github.com/raywcm/taskdock/internal/protocol"
 	"github.com/raywcm/taskdock/internal/task"
@@ -21,21 +22,26 @@ var (
 
 // Subscription is a lease. A stale disconnect must never evict a replacement.
 type Subscription struct {
-	OutputReady <-chan struct{}
-	Notices     <-chan protocol.NoticeMessage
-	Done        <-chan struct{}
-	outputMu    sync.Mutex
-	ready       chan struct{}
-	queue       [][]byte
-	queuedBytes int
-	notices     chan protocol.NoticeMessage
-	size        task.Size
-	done        chan struct{}
-	reason      protocol.ErrorMessage // Published before Done closes.
-	Mode        string
-	Initial     bool
-	serial      uint64
-	modern      bool
+	OutputReady   <-chan struct{}
+	Notices       <-chan protocol.NoticeMessage
+	Done          <-chan struct{}
+	hub           *Hub
+	outputMu      sync.Mutex
+	ready         chan struct{}
+	queue         [][]byte
+	queuedBytes   int
+	needsResync   bool
+	resyncPending atomic.Bool
+	resyncEnabled bool
+	notices       chan protocol.NoticeMessage
+	size          task.Size
+	done          chan struct{}
+	reason        protocol.ErrorMessage // Published before Done closes.
+	Mode          string
+	Initial       bool
+	Snapshot      bool
+	serial        uint64
+	modern        bool
 }
 
 func (s *Subscription) Reason() protocol.ErrorMessage { <-s.Done; return s.reason }
@@ -50,8 +56,32 @@ func (s *Subscription) signalOutput() {
 // TakeOutput drains the next chunk, if available. Taking ownership of the
 // entire chunk lets the producer continue appending without sharing its bytes.
 func (s *Subscription) TakeOutput() []byte {
+	if s.hub != nil && s.resyncPending.Load() {
+		s.hub.mu.Lock()
+		s.outputMu.Lock()
+		if s.needsResync {
+			s.needsResync = false
+			s.resyncPending.Store(false)
+			s.queue = nil
+			s.queuedBytes = 0
+			if s.hub.resyncSnap != nil {
+				if snap := s.hub.resyncSnap(); len(snap) > 0 {
+					s.queue = appendOutput(s.queue, snap)
+					s.queuedBytes = len(snap)
+				}
+			}
+		}
+		data := s.popLocked()
+		s.outputMu.Unlock()
+		s.hub.mu.Unlock()
+		return data
+	}
 	s.outputMu.Lock()
 	defer s.outputMu.Unlock()
+	return s.popLocked()
+}
+
+func (s *Subscription) popLocked() []byte {
 	if len(s.queue) == 0 {
 		return nil
 	}
@@ -67,10 +97,21 @@ func (s *Subscription) TakeOutput() []byte {
 	return data
 }
 
-func (s *Subscription) enqueue(data []byte) bool {
+func (s *Subscription) enqueue(data []byte, canResync bool) bool {
 	s.outputMu.Lock()
 	defer s.outputMu.Unlock()
+	if s.needsResync {
+		return true
+	}
 	if len(data) > outputQueueBytes-s.queuedBytes {
+		if canResync && s.resyncEnabled {
+			s.queue = nil
+			s.queuedBytes = 0
+			s.needsResync = true
+			s.resyncPending.Store(true)
+			s.signalOutput()
+			return true
+		}
 		return false
 	}
 	s.queuedBytes += len(data)
@@ -102,11 +143,27 @@ type Hub struct {
 	capture     bool
 	pending     [][]byte
 	pendingSize int
+	onPublish   func([]byte)
+	attachSnap  func() []byte
+	resyncSnap  func() []byte
+}
+
+// SetShadow installs passive shadow-terminal callbacks invoked atomically
+// under Hub.mu so snapshots align cleanly with the live byte stream.
+func (h *Hub) SetShadow(onPublish func([]byte), attachSnap, resyncSnap func() []byte) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.onPublish = onPublish
+	h.attachSnap = attachSnap
+	h.resyncSnap = resyncSnap
 }
 
 func (h *Hub) CaptureInitial()                { h.mu.Lock(); defer h.mu.Unlock(); h.capture = true }
 func (h *Hub) Attach() (*Subscription, error) { return h.AttachMode(protocol.AttachExclusive, false) }
 func (h *Hub) AttachMode(mode string, modern bool) (*Subscription, error) {
+	return h.AttachModeWithSnapshot(mode, modern, false)
+}
+func (h *Hub) AttachModeWithSnapshot(mode string, modern, snapshot bool) (*Subscription, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.closed {
@@ -129,11 +186,19 @@ func (h *Hub) AttachMode(mode string, modern bool) (*Subscription, error) {
 	h.serial++
 	s := &Subscription{
 		OutputReady: ready, Notices: notices, Done: done,
-		ready: ready, notices: notices, done: done,
+		hub: h, ready: ready, notices: notices, done: done,
 		queue: h.pending, queuedBytes: h.pendingSize,
-		Mode: mode, serial: h.serial, modern: modern, Initial: h.pendingSize > 0,
+		resyncEnabled: snapshot,
+		Mode:          mode, serial: h.serial, modern: modern, Initial: h.pendingSize > 0,
 	}
-	if s.Initial {
+	if !s.Initial && snapshot && h.attachSnap != nil {
+		if snap := h.attachSnap(); len(snap) > 0 {
+			s.queue = appendOutput(nil, snap)
+			s.queuedBytes = len(snap)
+			s.Snapshot = true
+		}
+	}
+	if s.Initial || s.Snapshot {
 		s.signalOutput()
 	}
 	h.pending = nil
@@ -250,6 +315,9 @@ func (h *Hub) Publish(p []byte) {
 	if h.closed || len(p) == 0 {
 		return
 	}
+	if h.onPublish != nil {
+		h.onPublish(p)
+	}
 	if len(h.members) == 0 && h.capture {
 		if len(p) > outputQueueBytes-h.pendingSize {
 			h.pending = nil
@@ -261,9 +329,10 @@ func (h *Hub) Publish(p []byte) {
 		h.pendingSize += len(p)
 		return
 	}
+	canResync := h.resyncSnap != nil
 	changed := false
 	for s := range h.members {
-		if !s.enqueue(p) {
+		if !s.enqueue(p, canResync) {
 			h.disconnect(s, "slow_client", "output queue overflow")
 			changed = true
 		}
@@ -317,7 +386,7 @@ func (h *Hub) notice(s *Subscription, notice protocol.NoticeMessage) {
 		case previous := <-s.notices:
 			refresh = refresh || previous.Type == "refresh"
 		default:
-			s.notices <- protocol.NoticeMessage{Type: "role", SizeOwner: h.owner == s}
+			s.notices <- protocol.NoticeMessage{Type: "role", SizeOwner: h.owner == s, Writers: h.writersLocked()}
 			if refresh {
 				s.notices <- protocol.NoticeMessage{Type: "refresh"}
 			}

@@ -13,6 +13,7 @@
     "help_close_hint": "Esc / q / F1 / ? 返回当前标签",
     "attach_identity_hint": "Ctrl+Q 或 F12 断开",
     "attach_no_escape_hint": "关闭终端可断开",
+    "detach_notice": "已离开会话（后台运行中）",
     "stop_before_delete": "请先停止会话，再在“历史”标签中删除。",
     "exit_code": "退出码",
     "running": "运行中",

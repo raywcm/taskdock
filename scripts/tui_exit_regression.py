@@ -24,7 +24,7 @@ def main():
             stopped = h.create('exit-history', '/bin/sh', '-c', 'printf HISTORY')
             h.finished(stopped)
             before = h.show(live)['runtime']
-            for page in ('list', 'settings', 'dialog', 'monitor', 'tmux'):
+            for page in ('list', 'settings', 'dialog'):
                 for method in ('ctrl-c', 'SIGINT', 'SIGTERM', 'SIGHUP'):
                     terminal = Terminal()
                     terminal.feed(b'OUTER-SHELL-KEEP\r\nPROMPT> ')
@@ -37,16 +37,7 @@ def main():
                     elif page == 'dialog':
                         os.write(fd, b's')
                         wait_view(fd, terminal, lambda text: 'Stop this session' in text)
-                    elif page == 'monitor':
-                        os.write(fd, b'v')
-                        wait_view(fd, terminal, lambda text: 'LIVE' in text)
-                    elif page == 'tmux':
-                        os.write(fd, b'\t')
-                        wait_view(fd, terminal, lambda text: 'Tmux' in text)
                     if method == 'ctrl-c':
-                        if page == 'monitor':
-                            os.write(fd, b'\x1b[24~')
-                            wait_view(fd, terminal, lambda text: 'Memory' in text and 'LIVE' not in text)
                         os.write(fd, b'\x03')
                     else:
                         os.kill(pid, getattr(signal, method))
@@ -59,13 +50,6 @@ def main():
                     assert not terminal.main.cursor.hidden, (page, method, 'cursor left hidden')
                     assert settings[3] & termios.ICANON and settings[3] & termios.ECHO, (page, method, 'raw mode retained')
                     assert h.show(live)['runtime'] == before, 'exit changed the task runtime'
-                    if page == 'monitor':
-                        # Cleanup must release the display lease even when Run returns an error.
-                        def released():
-                            conn, kind, _ = h.socket(live)
-                            conn.close()
-                            return kind == 2
-                        until(released)
             # Resize while the TUI is running, then quit without erasing shell history.
             terminal = Terminal(100, 30)
             terminal.feed(b'RESIZED-SHELL-KEEP\r\nPROMPT> ')

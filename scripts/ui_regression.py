@@ -39,7 +39,7 @@ def main():
             assert 'TaskDock' in text and version not in text
             assert live[:8] in text and live not in text
             assert 'completed-work' not in text
-            shortcut_rows=[row for row in terminal.display if all(key in row for key in ('TaskDock','Enter','v','?','q'))]
+            shortcut_rows=[row for row in terminal.display if all(key in row for key in ('TaskDock','Enter','n','?','q'))]
             assert len(shortcut_rows)==1 and shortcut_rows[0]==terminal.display[0], 'shortcuts must share the brand row'
             selected=next(i for i,row in enumerate(terminal.display) if 'live-work' in row)
             row=terminal.display[selected].strip()
@@ -48,7 +48,7 @@ def main():
             assert terminal.current.buffer[selected][x].bold and not terminal.current.buffer[selected][x].reverse
             wait_view(fd,terminal,lambda text:bool(re.search(r'[1-9]\d*(?:\.\d+)?%',text)) and 'MiB' in text)
             os.write(fd,b'\x1b[C')
-            text=wait_view(fd,terminal,lambda text:'Tmux' in text and 'live-work' not in text)
+            text=wait_view(fd,terminal,lambda text:'Language' in text and 'live-work' not in text)
             os.write(fd,b'\x1b[Z') # Shift+Tab
             wait_view(fd,terminal,lambda text:'live-work' in text)
             os.write(fd,b'\x1bOP') # F1
@@ -61,48 +61,41 @@ def main():
             wait_view(fd,terminal,lambda text:'Keyboard shortcuts' in text)
             os.write(fd,b'?')
             wait_view(fd,terminal,lambda text:'live-work' in text and 'Keyboard shortcuts' not in text)
-            os.write(fd,b'\t\t') # Running -> Tmux -> Settings
-            text=wait_view(fd,terminal,lambda text:'Language' in text and 'Default tab' in text and 'Enter edit' in text)
+            os.write(fd,b'\t') # Running -> Settings
+            text=wait_view(fd,terminal,lambda text:'Language' in text and 'Enter edit' in text)
             assert version in text and version not in terminal.display[0], 'version belongs in settings'
-            tab_row=next(i for i,row in enumerate(terminal.display) if all(label in row for label in ('Running','Tmux','Settings')))
+            tab_row=next(i for i,row in enumerate(terminal.display) if all(label in row for label in ('Running','Settings')))
             tab_x=terminal.display[tab_row].index('Settings')
             assert '› Settings' in terminal.display[tab_row] and terminal.current.buffer[tab_row][tab_x].bold
             assert 'live-work' not in text and 'completed-work' not in text
             assert 'RSS' not in text and '100%' not in text and 'metrics_hint' not in text
-            os.write(fd,b'\x1b[D\x1b[D') # Settings -> Tmux -> Running, also with the optional Agents tab
+            os.write(fd,b'\x1b[D') # Settings -> Running
             wait_view(fd,terminal,lambda text:'live-work' in text and 'Memory' in text)
             os.write(fd,b',') # Shortcut directly focuses settings editor
-            wait_view(fd,terminal,lambda text:'Language' in text and 'Default tab' in text)
+            wait_view(fd,terminal,lambda text:'Language' in text and 'CPU / memory' in text)
             os.write(fd,b'\x1b[D') # English -> simplified Chinese, preview before saving
             wait_view(fd,terminal,lambda text:'语言' in text and '设置' in text)
             os.write(fd,b'\r')
             wait_view(fd,terminal,lambda text:'设置已保存' in text and '运行中' in text)
             assert json.loads(h.cli('settings','--json').stdout)['language']=='zh-CN'
             assert 'live-work' not in '\n'.join(terminal.display), 'save unexpectedly left the settings tab'
-            os.write(fd,b'\x1b[D') # Settings -> Tmux
-            wait_view(fd,terminal,lambda text:'Tmux会话' in text)
-            os.write(fd,b'\x1b[D') # Tmux -> Running
+            os.write(fd,b'\x1b[D') # Settings -> Running
             wait_view(fd,terminal,lambda text:'live-work' in text)
             os.write(fd,b',');wait_view(fd,terminal,lambda text:'刷新间隔' in text)
             os.write(fd,b'\x1b[B' * 4 + b'\x1b[C\r')
             wait_view(fd,terminal,lambda text:'设置已保存' in text and '刷新间隔' in text)
             assert json.loads(h.cli('settings','--json').stdout)['show_resources'] is False
-            os.write(fd,b'\x1b[Z\x1b[Z') # Settings -> Tmux -> Running
+            os.write(fd,b'\x1b[Z') # Settings -> Running
             wait_view(fd,terminal,lambda text:'live-work' in text and 'CPU' not in text)
             os.write(fd,b'q');drain(fd);assert h.join(pid)==0
-            h.cli('settings','set','default-tab','tmux')
-            pid,fd=h.spawn_tty();terminal=Terminal()
-            text=wait_view(fd,terminal,lambda text:'Tmux会话' in text)
-            assert 'live-work' not in text
-            os.write(fd,b'q');drain(fd);assert h.join(pid)==0
-            for code,native,tmux_label,language_label in [
-                ('ja','日本語','Tmuxセッション','言語'),
-                ('es','Español','Tmux','Idioma'),
-                ('fr','Français','Tmux','Langue'),
+            for code,native,running_label,language_label in [
+                ('ja','日本語','実行中','言語'),
+                ('es','Español','En ejecución','Idioma'),
+                ('fr','Français','En cours','Langue'),
             ]:
                 h.cli('settings','set','language',code)
                 pid,fd=h.spawn_tty();terminal=Terminal()
-                wait_view(fd,terminal,lambda text:tmux_label in text)
+                wait_view(fd,terminal,lambda text:running_label in text)
                 os.write(fd,b',')
                 text=wait_view(fd,terminal,lambda text:language_label in text and native in text)
                 assert 'RSS' not in text and '100%' not in text

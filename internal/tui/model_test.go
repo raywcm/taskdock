@@ -9,10 +9,8 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
-	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/raywcm/taskdock/internal/config"
-	"github.com/raywcm/taskdock/internal/monitor"
 	"github.com/raywcm/taskdock/internal/service"
 	"github.com/raywcm/taskdock/internal/task"
 )
@@ -72,9 +70,6 @@ func (f *fakeBackend) Delete(_ context.Context, id string) error { f.deleted = t
 func (f *fakeBackend) NameSuggestion(_ context.Context, name string, exclude task.ID) (string, error) {
 	return service.SuggestedName(f.records, name, exclude), nil
 }
-func (f *fakeBackend) Monitor(context.Context, task.ID, task.Size) (*monitor.Session, error) {
-	return nil, fmt.Errorf("monitor unavailable in unit backend")
-}
 func (f *fakeBackend) Logs(_ context.Context, id string, raw bool, _ int) ([]byte, error) {
 	f.logged = task.ID(id)
 	f.loggedRaw = raw
@@ -127,8 +122,8 @@ func TestTabsKeepIndependentSelectionAndActionsUseFullIDs(t *testing.T) {
 	m, _ = press(m, tea.KeyDown)
 	selected := m.tasks[1].Spec.ID
 	m, _ = press(m, tea.KeyRight)
-	if m.tab != tabTmux {
-		t.Fatal("right arrow did not select tmux tab")
+	if m.tab != tabSettings {
+		t.Fatal("right arrow did not select settings tab")
 	}
 	m, _ = press(m, tea.KeyLeft)
 	r, _ := m.current()
@@ -280,8 +275,8 @@ func TestStopRequiresExplicitConfirmation(t *testing.T) {
 	m := readyModel(t)
 	m, _ = press(m, tea.KeyRight)
 	m, cmd := press(m, 's')
-	if cmd != nil || m.mode != "" {
-		t.Fatal("offered stop for a completed session")
+	if cmd != nil || m.mode == "stop" {
+		t.Fatal("offered stop outside running tab")
 	}
 }
 
@@ -397,33 +392,32 @@ func TestKeyboardHelpAndTabNavigation(t *testing.T) {
 	}
 }
 
-func TestSettingsIsThirdTabAndNavigationPreservesSelections(t *testing.T) {
+func TestSettingsTabAndNavigationPreservesSelections(t *testing.T) {
 	m := readyModel(t)
 	m, _ = press(m, tea.KeyDown)
 	selected := m.tasks[1].Spec.ID
 	m, _ = press(m, tea.KeyRight)
-	m, _ = press(m, tea.KeyRight)
 	if m.tab != tabSettings || m.mode != "settings" || m.settingsEditing {
-		t.Fatal("settings is not the third navigation tab")
+		t.Fatal("settings is not the second navigation tab")
 	}
 	if _, ok := m.current(); ok || len(m.rows(tabSettings)) != 0 || m.state().Selected != "" {
 		t.Fatal("settings tab exposed a task action target")
 	}
 	view := ansi.Strip(m.View().Content)
-	if !strings.Contains(view, "Running 2") || !strings.Contains(view, "Tmux") || !strings.Contains(view, "Settings") {
+	if !strings.Contains(view, "Running 2") || !strings.Contains(view, "Settings") {
 		t.Fatal("settings lost the common tab strip", view)
 	}
 	m, _ = press(m, tea.KeyRight)
 	r, _ := m.current()
 	if m.tab != tabRunning || r.Spec.ID != selected {
-		t.Fatal("three-tab cycle lost running selection")
+		t.Fatal("tab cycle lost running selection")
 	}
 	m, _ = press(m, tea.KeyLeft)
 	if m.tab != tabSettings {
 		t.Fatal("left did not wrap to settings")
 	}
 	m, _ = press(m, tea.KeyLeft)
-	if m.tab != tabTmux {
+	if m.tab != tabRunning {
 		t.Fatal("settings navigation arrow edited instead of switching tab")
 	}
 }
@@ -504,7 +498,7 @@ func TestSingleLineHelpAndAllLanguages(t *testing.T) {
 			}
 		}
 		full := ansi.Strip(m.helpLine(500))
-		for _, key := range []string{"←→", "↑↓", "Enter", "v", "n", "Ctrl+F", "?", "q"} {
+		for _, key := range []string{"←→", "↑↓", "Enter", "n", "Ctrl+F", "?", "q"} {
 			if !strings.Contains(full, key) {
 				t.Fatalf("%s help lost %s", option.Code, key)
 			}
@@ -597,8 +591,8 @@ func TestBusyConnectionOpensSafeLocalizedMenu(t *testing.T) {
 	m = readyModel(t)
 	m, _ = press(m, tea.KeyRight)
 	m, cmd := press(m, 'c')
-	if cmd != nil || m.mode != "" {
-		t.Fatal("offered connections to a completed task")
+	if cmd != nil || m.mode == "connect" {
+		t.Fatal("offered connections outside running tab")
 	}
 }
 
@@ -692,102 +686,10 @@ func TestEmptyNameInputFitsInsideDialogWithoutWrapping(t *testing.T) {
 		t.Fatalf("empty input wrapped or was truncated inside its dialog: %s", view)
 	}
 }
-func TestMonitorSplitSelectionFailureAndReturn(t *testing.T) {
-	m := readyModel(t)
-	m.width, m.height = 110, 28
-	m, cmd := press(m, 'v')
-	if !m.monitoring || cmd == nil || m.monitorID != m.tasks[0].Spec.ID {
-		t.Fatal("v did not open the selected monitor")
-	}
-	m.monitorFrame = monitor.Frame{Ready: true, Rows: []string{"RIGHT-SCREEN", "LIVE-OUTPUT"}}
-	view := ansi.Strip(m.View().Content)
-	if !strings.Contains(view, "中文会话") || !strings.Contains(view, "other") || !strings.Contains(view, "RIGHT-SCREEN") || !strings.Contains(view, " ┃ ") {
-		t.Fatalf("split view is missing list or screen: %s", view)
-	}
-	m, cmd = press(m, tea.KeyDown)
-	if cmd == nil || m.monitorID != m.tasks[1].Spec.ID || m.monitorFrame.Ready {
-		t.Fatal("selection retained the old screen")
-	}
-	next, _ := m.Update(cmd())
-	m = next.(model)
-	if !strings.Contains(ansi.Strip(m.View().Content), "Unable to monitor") {
-		t.Fatal("failed connection did not show an explicit message")
-	}
-	m, _ = press(m, tea.KeyEscape)
-	if m.monitoring || m.monitorCancel != nil || m.monitorID != "" {
-		t.Fatal("Esc did not leave/release monitor")
-	}
-	m, _ = press(m, tea.KeyRight)
-	m, cmd = press(m, 'v')
-	if m.monitoring || cmd != nil {
-		t.Fatal("monitor offered outside Running")
-	}
-}
-
-func TestThemesPreserveApplicationColors(t *testing.T) {
-	for _, pane := range []string{"monitor", "agents"} {
-		for _, theme := range config.Themes() {
-			for _, mode := range []string{"light", "dark"} {
-				m := readyModel(t)
-				m.settings.Theme, m.settings.ColorMode = theme, mode
-				m.width, m.height = 80, 24
-				frame := monitor.Frame{Ready: true, Rows: []string{
-					"PLAIN \x1b[7mREVERSE\x1b[0m \x1b[38;2;12;34;56mRGB\x1b[0m \x1b[38;5;202mINDEX\x1b[0m",
-				}}
-				left, _, _ := m.monitorGeometry()
-				x, y := left+5, 5
-				if pane == "agents" {
-					m.agentctlPath, m.tab, m.agents.frame = "/test/agentctl", tabAgents, frame
-					x, y = 2, m.agentsTop()
-				} else {
-					m.monitoring, m.monitorFrame = true, frame
-				}
-				line := strings.Split(m.View().Content, "\n")[y]
-				screen := uv.NewScreenBuffer(m.width, 1)
-				uv.NewStyledString(line).Draw(screen, uv.Rect(0, 0, m.width, 1))
-				cells := screen.Buffer.Lines[0]
-				for _, test := range []struct {
-					x     int
-					style uv.Style
-				}{{x, uv.Style{}}, {x + 6, uv.Style{Attrs: uv.AttrReverse}}, {x + 14, uv.Style{Fg: color.RGBA{R: 12, G: 34, B: 56, A: 255}}}, {x + 18, uv.Style{Fg: ansi.IndexedColor(202)}}} {
-					if !cells[test.x].Style.Equal(&test.style) {
-						t.Fatalf("%s %s theme recolored app cell %d: %+v", pane, theme, test.x, cells[test.x].Style)
-					}
-				}
-				for _, x := range []int{0, len(cells) - 1} {
-					if (cells[x].Style.Bg == nil) != (theme == "terminal") {
-						t.Fatalf("%s %s theme drew the wrong gutter background at %d", pane, theme, x)
-					}
-				}
-			}
-		}
-	}
-}
-
-func TestMonitorHorizontalKeysDoNothing(t *testing.T) {
-	m := readyModel(t)
-	m, _ = press(m, 'v')
-	defer m.closeMonitor()
-	id, generation := m.monitorID, m.monitorGeneration
-	for _, key := range []rune{tea.KeyLeft, tea.KeyRight, 'h', 'l'} {
-		var cmd tea.Cmd
-		m, cmd = press(m, key)
-		if cmd != nil || !m.monitoring || m.tab != tabRunning || m.monitorID != id || m.monitorGeneration != generation {
-			t.Fatalf("monitor key %v changed page, selection or connection", key)
-		}
-	}
-	// Confirmation dialogs must retain their own left/right button navigation.
-	m, _ = press(m, 's')
-	m, _ = press(m, tea.KeyRight)
-	if m.mode != "stop" || m.confirmChoice != 1 {
-		t.Fatal("monitor suppression broke confirmation buttons")
-	}
-}
-
 func TestContextHintsStayInTitleRow(t *testing.T) {
 	for _, language := range config.LanguageCodes() {
 		for _, width := range []int{44, 80, 160} {
-			for _, mode := range []string{"", "help", "search", "connect", "settings", "monitor"} {
+			for _, mode := range []string{"", "help", "search", "connect", "settings"} {
 				m := readyModel(t)
 				m.settings.Language = language
 				m.width = width
@@ -795,11 +697,7 @@ func TestContextHintsStayInTitleRow(t *testing.T) {
 				key := "Esc"
 				switch mode {
 				case "":
-					key = "v"
-				case "monitor":
-					m.mode = ""
-					m.monitoring = true
-					key = "Shift+"
+					key = "Enter"
 				case "settings":
 					m.tab = tabSettings
 					m.draft = m.settings

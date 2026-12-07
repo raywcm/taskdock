@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"syscall"
@@ -40,9 +41,11 @@ func (Factory) Start(opts broker.SpawnOptions) (broker.Process, error) {
 		return nil, errors.New("launch environment must be explicit")
 	}
 	// Deliberately not CommandContext: the command lifetime must not follow a client.
-	cmd := exec.Command(opts.Spec.Command[0], opts.Spec.Command[1:]...)
+	env := sessionEnvironment(opts.Env, opts.Spec, opts.NameFile)
+	argv, env := prepareShellPrompt(opts, env)
+	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Dir = opts.Spec.Dir
-	cmd.Env = sessionEnvironment(opts.Env, opts.Spec.ID)
+	cmd.Env = env
 	// StartWithSize creates a new session and controlling terminal for the child.
 	master, err := pty.StartWithSize(cmd, &pty.Winsize{Rows: opts.Size.Rows, Cols: opts.Size.Cols})
 	if err != nil {
@@ -62,40 +65,158 @@ func (Factory) Start(opts broker.SpawnOptions) (broker.Process, error) {
 	return &Process{cmd: cmd, master: pollMaster}, nil
 }
 
-func sessionEnvironment(env []string, id task.ID) []string {
-	result := make([]string, 0, len(env)+2)
+func sessionEnvironment(env []string, spec task.Spec, nameFile string) []string {
+	result := make([]string, 0, len(env)+4)
 	var terminal string
 	colorConfigured := false
-	insideMux := false
 	for _, entry := range env {
-		key, value, _ := strings.Cut(entry, "=")
+		key, _, _ := strings.Cut(entry, "=")
 		switch key {
-		case "TDOCK_SESSION":
+		case "TDOCK_SESSION", "TDOCK_NAME", "TDOCK_NAME_FILE":
 			continue
-		case "TMUX", "TMUX_PANE":
-			if value == "" {
-				continue
-			}
-			insideMux = true
 		case "TERM":
+			_, value, _ := strings.Cut(entry, "=")
 			terminal = value
 		case "COLORTERM", "NO_COLOR", "FORCE_COLOR", "CLICOLOR", "CLICOLOR_FORCE":
 			colorConfigured = true
 		}
 		result = append(result, entry)
 	}
-	// SSH commonly forwards TERM alone. Advertise the RGB support of the
-	// TaskDock viewport to apps that use xterm and check COLORTERM.
+	// SSH commonly forwards TERM alone. Advertise RGB support when xterm-256color
+	// is used and the caller did not configure color preferences explicitly.
 	if terminal == "xterm-256color" && !colorConfigured {
 		result = append(result, "COLORTERM=truecolor")
 	}
-	// Codex accepts a pane marker independently of a tmux server. Use a
-	// namespaced, non-numeric target so a probe cannot select a real pane.
-	if !insideMux {
-		result = append(result, "TMUX_PANE=%tdock-"+string(id))
+	result = append(result, "TDOCK_NAME="+spec.Name, "TDOCK_SESSION="+string(spec.ID))
+	if nameFile != "" {
+		result = append(result, "TDOCK_NAME_FILE="+nameFile)
 	}
-	// The new session ID follows shells and subprocesses across state roots.
-	return append(result, "TDOCK_SESSION="+string(id))
+	return result
+}
+
+func envLookup(env []string, key string) (string, bool) {
+	prefix := key + "="
+	for i := len(env) - 1; i >= 0; i-- {
+		if strings.HasPrefix(env[i], prefix) {
+			return env[i][len(prefix):], true
+		}
+	}
+	return "", false
+}
+
+func setEnv(env []string, key, value string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(env)+1)
+	for _, e := range env {
+		if !strings.HasPrefix(e, prefix) {
+			out = append(out, e)
+		}
+	}
+	return append(out, prefix+value)
+}
+
+// prepareShellPrompt injects a non-intrusive "(<name>) " prompt prefix for
+// plain interactive bash and zsh sessions while preserving the user's normal
+// shell startup files. Set TDOCK_NO_PROMPT=1 to disable.
+func prepareShellPrompt(opts broker.SpawnOptions, env []string) ([]string, []string) {
+	argv := opts.Spec.Command
+	if len(argv) != 1 || opts.ShellInitDir == "" {
+		return argv, env
+	}
+	if v, ok := envLookup(env, "TDOCK_NO_PROMPT"); ok && v != "" && v != "0" {
+		return argv, env
+	}
+	shell := filepath.Base(argv[0])
+	switch shell {
+	case "bash":
+		if err := os.MkdirAll(opts.ShellInitDir, 0700); err != nil {
+			return argv, env
+		}
+		rcPath := filepath.Join(opts.ShellInitDir, "bashrc")
+		const bashShim = `if [ -r /etc/bash.bashrc ]; then . /etc/bash.bashrc; fi
+if [ -r "$HOME/.bashrc" ]; then . "$HOME/.bashrc"; fi
+__tdock_prompt() {
+  local n="$TDOCK_NAME"
+  if [ -n "$TDOCK_NAME_FILE" ] && [ -r "$TDOCK_NAME_FILE" ]; then
+    IFS= read -r n < "$TDOCK_NAME_FILE" || true
+  fi
+  [ -z "$n" ] && return
+  if [ -n "${__TDOCK_PREFIX:-}" ]; then
+    PS1="${PS1#"$__TDOCK_PREFIX"}"
+  fi
+  __TDOCK_PREFIX="($n) "
+  PS1="${__TDOCK_PREFIX}${PS1}"
+}
+if [ -z "${TDOCK_NO_PROMPT:-}" ]; then
+  PROMPT_COMMAND="${PROMPT_COMMAND:+$PROMPT_COMMAND;}__tdock_prompt"
+fi
+`
+		if err := os.WriteFile(rcPath, []byte(bashShim), 0600); err != nil {
+			return argv, env
+		}
+		return []string{argv[0], "--rcfile", rcPath, "-i"}, env
+	case "zsh":
+		if err := os.MkdirAll(opts.ShellInitDir, 0700); err != nil {
+			return argv, env
+		}
+		orig, hadOrig := envLookup(env, "ZDOTDIR")
+		const zshenvShim = `if [ -n "${TDOCK_ORIG_ZDOTDIR:-}" ]; then
+  [ -r "$TDOCK_ORIG_ZDOTDIR/.zshenv" ] && source "$TDOCK_ORIG_ZDOTDIR/.zshenv"
+else
+  [ -r "$HOME/.zshenv" ] && source "$HOME/.zshenv"
+fi
+`
+		const zprofileShim = `if [ -n "${TDOCK_ORIG_ZDOTDIR:-}" ]; then
+  [ -r "$TDOCK_ORIG_ZDOTDIR/.zprofile" ] && source "$TDOCK_ORIG_ZDOTDIR/.zprofile"
+else
+  [ -r "$HOME/.zprofile" ] && source "$HOME/.zprofile"
+fi
+`
+		const zshrcShim = `if [ -n "${TDOCK_ORIG_ZDOTDIR+x}" ]; then
+  export ZDOTDIR="$TDOCK_ORIG_ZDOTDIR"
+  unset TDOCK_ORIG_ZDOTDIR
+else
+  unset ZDOTDIR
+fi
+[ -r "${ZDOTDIR:-$HOME}/.zshrc" ] && source "${ZDOTDIR:-$HOME}/.zshrc"
+__tdock_precmd() {
+  local n="$TDOCK_NAME"
+  if [ -n "$TDOCK_NAME_FILE" ] && [ -r "$TDOCK_NAME_FILE" ]; then
+    IFS= read -r n < "$TDOCK_NAME_FILE" || true
+  fi
+  [ -z "$n" ] && return
+  if [ -n "${__TDOCK_PREFIX:-}" ]; then
+    PROMPT="${PROMPT#"$__TDOCK_PREFIX"}"
+  fi
+  __TDOCK_PREFIX="($n) "
+  PROMPT="${__TDOCK_PREFIX}${PROMPT}"
+}
+if [ -z "${TDOCK_NO_PROMPT:-}" ]; then
+  autoload -Uz add-zsh-hook
+  add-zsh-hook precmd __tdock_precmd
+fi
+`
+		const zloginShim = `[ -r "${ZDOTDIR:-$HOME}/.zlogin" ] && source "${ZDOTDIR:-$HOME}/.zlogin"
+`
+		files := map[string]string{
+			".zshenv":   zshenvShim,
+			".zprofile": zprofileShim,
+			".zshrc":    zshrcShim,
+			".zlogin":   zloginShim,
+		}
+		for name, content := range files {
+			if err := os.WriteFile(filepath.Join(opts.ShellInitDir, name), []byte(content), 0600); err != nil {
+				return argv, env
+			}
+		}
+		if hadOrig {
+			env = setEnv(env, "TDOCK_ORIG_ZDOTDIR", orig)
+		}
+		env = setEnv(env, "ZDOTDIR", opts.ShellInitDir)
+		return argv, env
+	default:
+		return argv, env
+	}
 }
 
 func pollableMaster(master *os.File) (*os.File, error) {

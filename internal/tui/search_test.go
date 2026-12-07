@@ -56,33 +56,13 @@ func TestSearchSelectionAndCancel(t *testing.T) {
 	m.input.SetValue("not-found")
 	next, _ := m.updateSearch(tea.KeyPressMsg{Code: tea.KeyEnter})
 	m = next.(model)
-	if m.mode != "search" || m.monitoring || m.selected.Kind != "" {
+	if m.mode != "search" || m.selected.Kind != "" {
 		t.Fatal("empty search changed the session")
 	}
-	m.input.SetValue("other")
-	m.monitoring = true
-	next, cmd := m.updateSearch(tea.KeyPressMsg{Code: tea.KeyEnter})
-	m = next.(model)
-	if !m.monitoring || m.monitorID != m.tasks[1].Spec.ID || cmd == nil || m.mode != "" {
-		t.Fatal("Enter did not control the matching session")
-	}
-	defer m.closeMonitor()
-	m.openSearch()
 	next, _ = m.updateSearch(tea.KeyPressMsg{Code: tea.KeyEscape})
 	m = next.(model)
-	if m.mode != "" || !m.monitoring || m.monitorID != m.tasks[1].Spec.ID {
-		t.Fatal("cancel changed the monitored session")
-	}
-}
-
-func TestEmptyMonitorCanReturnToList(t *testing.T) {
-	m := readyModel(t)
-	m.tasks = nil
-	m.monitorInput = &monitorInput{}
-	m, _ = press(m, 'v')
-	m, _ = press(m, tea.KeyF12)
-	if m.monitoring || m.monitorInput.enabled {
-		t.Fatal("empty monitor captured the manager keyboard")
+	if m.mode != "" || m.selected.Kind != "" {
+		t.Fatal("cancel did not leave search cleanly")
 	}
 }
 
@@ -97,12 +77,12 @@ func TestSearchFromListUsesEnterToAttachAndIgnoresCtrlEnter(t *testing.T) {
 	}
 	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	m = next.(model)
-	if m.selected.Kind != "attach" || m.selected.ID != m.tasks[1].Spec.ID || m.monitoring {
+	if m.selected.Kind != "attach" || m.selected.ID != m.tasks[1].Spec.ID {
 		t.Fatal("search Enter did not follow list attach behavior")
 	}
 }
 
-func TestRefreshPreservesSearchAndEndsMissingMonitor(t *testing.T) {
+func TestRefreshPreservesSearchSelection(t *testing.T) {
 	m := readyModel(t)
 	target := m.tasks[1].Spec.ID
 	m.openSearch()
@@ -112,13 +92,6 @@ func TestRefreshPreservesSearchAndEndsMissingMonitor(t *testing.T) {
 	m, _ = press(m, tea.KeyEnter)
 	if m.selected.ID != target {
 		t.Errorf("search attached to %s after reorder, want %s", m.selected.ID, target)
-	}
-	m = readyModel(t)
-	m, _ = press(m, 'v')
-	n, _ = m.Update(loaded{tasks: m.tasks[1:], generation: m.generation})
-	m = n.(model)
-	if m.monitoring || m.monitorID != "" {
-		t.Fatalf("monitor followed another session %s", m.monitorID)
 	}
 }
 

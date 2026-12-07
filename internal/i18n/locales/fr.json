@@ -9,6 +9,7 @@
     "help_close_hint": "Esc / q / F1 / ? revient à l’onglet actuel",
     "attach_identity_hint": "Ctrl+Q ou F12 pour se détacher",
     "attach_no_escape_hint": "Fermez le terminal pour vous détacher",
+    "detach_notice": "Détaché (toujours en cours en arrière-plan)",
     "stop_before_delete": "Arrêtez la session, puis supprimez-la depuis « Historique ».",
     "exit_code": "sortie",
     "running": "En cours",

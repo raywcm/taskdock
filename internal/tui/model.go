@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"image/color"
 	"io"
-	"os"
 	"slices"
 	"strings"
 	"time"
@@ -15,8 +14,6 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/raywcm/taskdock/internal/config"
 	"github.com/raywcm/taskdock/internal/i18n"
-	"github.com/raywcm/taskdock/internal/ipc"
-	"github.com/raywcm/taskdock/internal/monitor"
 	"github.com/raywcm/taskdock/internal/protocol"
 	"github.com/raywcm/taskdock/internal/service"
 	"github.com/raywcm/taskdock/internal/task"
@@ -24,16 +21,15 @@ import (
 
 const (
 	tabRunning = iota
-	tabTmux
 	tabSettings
 	tabCount
 )
 
 const tabAgents = tabCount
 
-const settingsCount = 6
+const settingsCount = 5
 
-var tabNames = [...]string{"running", "tmux", "settings", "Agents"}
+var tabNames = [...]string{"running", "settings", "Agents"}
 
 type Backend interface {
 	service.TaskList
@@ -44,14 +40,12 @@ type Backend interface {
 	UpdateSettings(context.Context, config.SettingsEdit) (config.Settings, error)
 	Resources(context.Context, []task.Record) map[task.ID]task.Resources
 	NameSuggestion(context.Context, string, task.ID) (string, error)
-	Monitor(context.Context, task.ID, task.Size) (*monitor.Session, error)
 	Logs(context.Context, string, bool, int) ([]byte, error)
 	Move(context.Context, task.ID, int) error
 }
 type State struct {
 	Tab      string
 	Selected task.ID
-	Monitor  bool
 }
 type Options struct {
 	AgentctlPath string
@@ -81,14 +75,12 @@ type tick time.Time
 type exitRequested struct{}
 
 type model struct {
-	agents                               agentsPane
 	agentctlPath                         string
 	shortIDs                             map[task.ID]string
-	tmux                                 tmuxBrowser
 	ctx                                  context.Context
 	catalog                              Backend
 	tasks                                []task.Record
-	cursors                              [2]int
+	cursors                              [1]int
 	tab                                  int
 	err, loadErr                         error
 	selected                             Selection
@@ -100,13 +92,6 @@ type model struct {
 	connectChoice                        int
 	confirmChoice                        int
 	nameKind, proposedName, conflictName string
-	monitoring                           bool
-	monitorSession                       *monitor.Session
-	monitorCancel                        context.CancelFunc
-	monitorID                            task.ID
-	monitorGeneration                    uint64
-	monitorFrame                         monitor.Frame
-	monitorInput                         *monitorInput
 	searchCursor                         int
 	repaintPending                       bool
 	quitting                             bool
@@ -145,11 +130,7 @@ func newModel(ctx context.Context, catalog Backend, notice error, options Option
 	if tab == "" {
 		tab = settings.DefaultTab
 	}
-	if tab == "tmux" {
-		m.tab = tabTmux
-	}
-	m.lastTaskTab = m.tab
-	m.monitoring = options.State.Monitor && m.tab == tabRunning
+	m.lastTaskTab = tabRunning
 	if tab == "settings" {
 		m.tab = tabSettings
 		m.mode = "settings"
@@ -177,7 +158,7 @@ func newModel(ctx context.Context, catalog Backend, notice error, options Option
 var connectionModes = [...]string{protocol.AttachTakeover, protocol.AttachReadOnly, protocol.AttachShared}
 
 func (m model) connectionSelection() Selection {
-	return Selection{Kind: "attach", ID: m.target, State: State{Tab: "running", Selected: m.target, Monitor: m.monitoring}, Mode: connectionModes[m.connectChoice]}
+	return Selection{Kind: "attach", ID: m.target, State: State{Tab: "running", Selected: m.target}, Mode: connectionModes[m.connectChoice]}
 }
 func (m model) locale() i18n.Locale {
 	if m.mode == "settings" {
@@ -203,6 +184,24 @@ func (m model) rows(tab int) []task.Record {
 	return rows
 }
 
+func scrollRow(key string, row, pageSize, last int) int {
+	switch key {
+	case "up", "k":
+		row--
+	case "down", "j":
+		row++
+	case "pgup":
+		row -= pageSize
+	case "pgdown":
+		row += pageSize
+	case "home":
+		row = 0
+	case "end":
+		row = last
+	}
+	return max(0, min(row, last))
+}
+
 // Keep a selection on its record across reorders, or on the nearest row if it disappeared.
 func refreshedCursor(rows []task.Record, id task.ID, cursor int) int {
 	for i, r := range rows {
@@ -225,7 +224,7 @@ func (m model) current() (task.Record, bool) {
 	return rows[i], true
 }
 func (m model) state() State {
-	s := State{Tab: tabNames[m.tab], Monitor: m.monitoring}
+	s := State{Tab: tabNames[m.tab]}
 	if r, ok := m.current(); ok {
 		s.Selected = r.Spec.ID
 	}
@@ -241,10 +240,6 @@ func (m *model) selectTab(tab int) {
 		m.lastTaskTab = m.tab
 	}
 	m.tab = (tab + m.tabTotal()) % m.tabTotal()
-	if m.tab != tabRunning {
-		m.monitoring = false
-		m.closeMonitor()
-	}
 	m.mode = ""
 	m.settingsEditing = false
 	m.draft = m.settings
@@ -281,43 +276,12 @@ func (m *model) startLoad() tea.Cmd {
 }
 func tickCmd() tea.Cmd { return tea.Tick(time.Second, func(t time.Time) tea.Msg { return tick(t) }) }
 func (m model) Init() tea.Cmd {
-	cmds := []tea.Cmd{func() tea.Msg { return tick(time.Now()) }, tea.RequestBackgroundColor}
-	if m.tab == tabTmux {
-		cmds = append(cmds, m.loadTmux())
-	}
-	return tea.Batch(cmds...)
+	return tea.Batch(func() tea.Msg { return tick(time.Now()) }, tea.RequestBackgroundColor)
 }
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	next, cmd := m.update(msg)
 	updated := next.(model)
-	if updated.tab != tabAgents && m.tab == tabAgents {
-		updated.closeAgents()
-	}
-	if updated.tab == tabAgents && m.tab != tabAgents {
-		cmd = tea.Batch(cmd, updated.openAgents())
-	}
-	if updated.tab != tabTmux && m.tab == tabTmux {
-		updated.closeTmux()
-	}
-	if updated.tab == tabTmux && m.tab != tabTmux {
-		updated.tmux.loaded = false
-		updated.tmux.err = nil
-		cmd = tea.Batch(cmd, updated.loadTmux())
-	}
-
-	if updated.monitorInput != nil {
-		updated.monitorInput.Arm(updated.tab == tabRunning && !updated.monitoring && updated.mode == "" && !updated.busy && !updated.tooSmall())
-		if updated.monitoring || updated.tab == tabAgents {
-			updated.monitorInput.SetScrollArea(updated.appArea())
-		}
-	}
-	// Switching modal geometry over a live pane can confuse hardware-scroll
-	// diffing. Invalidate once at this boundary; ordinary monitor frames still
-	// use incremental rendering. Never queue a repaint when leaving for attach.
 	repaint := m.repaintPending && !updated.busy
-	if m.monitoring != updated.monitoring || ((m.monitoring || updated.monitoring) && m.mode != updated.mode) {
-		repaint = true
-	}
 	if updated.selected.Kind == "" && m.mode != updated.mode && (m.hasDialog() || updated.hasDialog()) {
 		if updated.busy {
 			updated.repaintPending = true
@@ -333,98 +297,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
-	case agentsOpened:
-		if m.tab != tabAgents || msg.generation != m.agents.generation {
-			if msg.session != nil {
-				msg.session.Close()
-			}
-			return m, nil
-		}
-		m.agents.session = msg.session
-		m.agents.frame.Err = msg.err
-		if msg.session != nil {
-			msg.session.Resize(m.agentsSize())
-			return m, agentsTickCmd(m.agents.generation)
-		}
-		return m, nil
-	case agentsTick:
-		if m.tab != tabAgents || uint64(msg) != m.agents.generation {
-			return m, nil
-		}
-		var clipCmds []tea.Cmd
-		if m.agents.session != nil {
-			m.agents.frame = m.agents.session.Snapshot()
-			clipCmds = clipboardCmds(m.agents.session)
-		}
-		if m.agents.frame.Err != nil || m.agents.frame.Ended {
-			m.agents.control = false
-			if m.monitorInput != nil {
-				m.monitorInput.Disable()
-			}
-			return m, tea.Batch(clipCmds...)
-		}
-		return m, tea.Batch(append(clipCmds, agentsTickCmd(m.agents.generation))...)
-
-	case tmuxResult:
-		return m.updateTmux(msg)
-	case tmuxRefresh:
-		if (m.tab == tabTmux || m.mode == "tmux" || m.mode == "tmux-view") && uint64(msg) == m.tmux.generation {
-			return m, m.loadTmux()
-		}
-		return m, nil
 	case tea.BackgroundColorMsg:
 		if msg.Color != nil {
 			m.background = msg.Color
 			return m, tea.ClearScreen
-		}
-		return m, nil
-	case monitorAction:
-		if m.tab == tabAgents && m.agents.control {
-			if msg.kind == "background" {
-				return m.update(msg.background)
-			}
-			if msg.session != nil && msg.session != m.agents.session {
-				return m, nil
-			}
-			m.agents.control = false
-			if m.monitorInput != nil {
-				m.monitorInput.Disable()
-			}
-			m.err = msg.err
-			return m, nil
-		}
-		if msg.kind == "background" {
-			return m.update(msg.background)
-		}
-		if msg.ready != nil {
-			defer close(msg.ready)
-		}
-		if !m.monitoring || (msg.session != nil && msg.session != m.monitorSession) {
-			return m, nil
-		}
-		switch msg.kind {
-		case "search":
-			cmd := m.openSearch()
-			return m.searchTypeahead(msg.raw, cmd)
-		case "next", "previous":
-			step := 1
-			if msg.kind == "previous" {
-				step = -1
-			}
-			m.cursors[0] = min(max(0, len(m.rows(0))-1), max(0, m.cursors[0]+step))
-			current, ok := m.current()
-			if ok && current.Spec.ID == m.monitorID && m.monitorInput != nil && msg.session == m.monitorSession {
-				m.monitorInput.Begin()
-				m.monitorInput.SetTarget(m.monitorSession)
-			}
-			return m, m.syncMonitor()
-		case "back", "input-error":
-			m.monitoring = false
-			m.closeMonitor()
-			if msg.err != nil {
-				m.err = msg.err
-			}
-			return m, nil
 		}
 		return m, nil
 	case exitRequested:
@@ -444,52 +320,6 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		return m.submitName(msg.kind, msg.name)
-	case monitorOpened:
-		if msg.generation != m.monitorGeneration || !m.monitoring {
-			if msg.session != nil {
-				msg.session.Close()
-			}
-			return m, nil
-		}
-		m.monitorSession = msg.session
-		if msg.err != nil {
-			m.monitorFrame.Err = msg.err
-			if m.monitorInput != nil {
-				m.monitorInput.Disable()
-			}
-		} else if msg.session != nil {
-			if m.monitorInput != nil {
-				m.monitorInput.SetTarget(msg.session)
-			}
-			msg.session.Resize(m.monitorSize())
-			return m, monitorTickCmd(m.monitorGeneration)
-		}
-		return m, nil
-	case monitorTick:
-		if !m.monitoring || msg.generation != m.monitorGeneration {
-			return m, nil
-		}
-		var clipCmds []tea.Cmd
-		if m.monitorSession != nil {
-			m.monitorFrame = m.monitorSession.Snapshot()
-			clipCmds = clipboardCmds(m.monitorSession)
-			var remote *ipc.RemoteError
-			if errors.As(m.monitorFrame.Err, &remote) && remote.Code == "taken_over" {
-				m.monitoring = false
-				m.closeMonitor()
-				m.message = m.locale().Text("taken_over")
-				return m, tea.Batch(append(clipCmds, m.startLoad())...)
-			}
-			if m.monitorFrame.Err != nil && m.monitorInput != nil {
-				m.monitorInput.Disable()
-			}
-			if m.monitorFrame.Ended {
-				m.monitoring = false
-				m.closeMonitor()
-				return m, tea.Batch(append(clipCmds, m.startLoad())...)
-			}
-		}
-		return m, tea.Batch(append(clipCmds, monitorTickCmd(m.monitorGeneration))...)
 	case loaded:
 		if msg.generation != m.generation {
 			return m, nil
@@ -500,18 +330,16 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.ready = true
 			return m, nil
 		}
-		var ids [2]task.ID
-		for tab := range 2 {
-			rows := m.rows(tab)
-			if m.cursors[tab] < len(rows) {
-				ids[tab] = rows[m.cursors[tab]].Spec.ID
-			}
+		var selectedID task.ID
+		rows := m.rows(tabRunning)
+		if m.cursors[tabRunning] < len(rows) {
+			selectedID = rows[m.cursors[tabRunning]].Spec.ID
 		}
 		var searchID task.ID
 		if m.mode == "search" {
-			rows := m.searchRows()
-			if m.searchCursor < len(rows) {
-				searchID = rows[m.searchCursor].Spec.ID
+			srows := m.searchRows()
+			if m.searchCursor < len(srows) {
+				searchID = srows[m.searchCursor].Spec.ID
 			}
 		}
 		m.tasks, m.ready = msg.tasks, true
@@ -520,23 +348,12 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.shortIDs = task.ShortIDs(m.tasks)
 		m.now = time.Now()
-		if m.initial != "" && m.tab < tabSettings {
-			ids[m.tab] = m.initial
+		if m.initial != "" && m.tab == tabRunning {
+			selectedID = m.initial
 			m.initial = ""
 		}
-		for tab := range 2 {
-			m.cursors[tab] = refreshedCursor(m.rows(tab), ids[tab], m.cursors[tab])
-		}
-		// A refresh can observe the child exit before the final monitor frame.
-		// Keep typing bound to the original session until the user selects another.
-		if m.monitoring && ids[tabRunning] != "" {
-			selected, ok := m.current()
-			if !ok || selected.Spec.ID != ids[tabRunning] {
-				m.monitoring = false
-				m.closeMonitor()
-			}
-		}
-		return m, m.syncMonitor()
+		m.cursors[tabRunning] = refreshedCursor(m.rows(tabRunning), selectedID, m.cursors[tabRunning])
+		return m, nil
 	case changed:
 		m.busy = false
 		m.err = msg.err
@@ -569,73 +386,26 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.Batch(cmd, tickCmd())
 	case tea.WindowSizeMsg:
 		changed := m.width != msg.Width || m.height != msg.Height
-		if m.mode == "tmux-view" {
-			m.tmux.resize(msg.Width-4, m.height-tmuxChromeRows, msg.Height-tmuxChromeRows)
-		}
 		m.width, m.height = max(1, msg.Width), max(1, msg.Height)
-		if m.agents.session != nil {
-			m.agents.session.Resize(m.agentsSize())
-		}
-		if m.tab == tabAgents && m.agents.control && m.appArea().Empty() {
-			m.agents.control = false
-			if m.monitorInput != nil {
-				m.monitorInput.Disable()
-			}
-		}
 		if m.mode == "search" {
 			m.input.SetWidth(max(4, min(68, m.width-12)))
 		} else {
 			m.input.SetWidth(max(4, min(68, m.width-6)-9))
 		}
-		if changed && m.monitorSession != nil && m.width >= 50 && m.height >= 12 {
-			m.monitorSession.Resize(m.monitorSize())
-		}
-		cmd := m.syncMonitor()
 		if changed {
-			cmd = tea.Batch(cmd, tea.ClearScreen)
-		}
-		return m, cmd
-	case tea.MouseWheelMsg:
-		if view, area := m.scrollableText(); view != nil {
-			view.wheel(msg, area)
+			return m, tea.ClearScreen
 		}
 		return m, nil
-	case tea.PasteMsg:
-		if m.monitorInput != nil && m.mode == "" {
-			monitorPaste := m.monitoring && !m.tooSmall() && m.monitorFrame.Err == nil
-			agentsPaste := m.tab == tabAgents && m.agents.control && !m.appArea().Empty() && m.agents.frame.Err == nil
-			if monitorPaste || agentsPaste {
-				m.monitorInput.forward([]byte("\x1b[200~" + msg.Content + "\x1b[201~"))
-				return m, nil
-			}
-		}
 	case tea.KeyPressMsg:
 		if m.tab == tabAgents {
-			k := msg.String()
-			if m.agents.control {
-				if m.monitorInput != nil {
-					if raw := prefetchedMonitorKey(msg); len(raw) > 0 {
-						m.monitorInput.forward(raw)
-					}
-				}
-				return m, nil
-			}
-			switch k {
+			switch msg.String() {
 			case "enter":
-				if m.agents.frame.Ended || m.agents.frame.Err != nil {
-					return m, m.openAgents()
-				}
-				if m.agents.session != nil && m.agents.frame.Ready && m.monitorInput != nil {
-					m.agents.control = true
-					m.monitorInput.BeginAgents()
-					m.monitorInput.SetTarget(m.agents.session)
-				}
+				m.selected = Selection{Kind: "agents", State: m.state()}
+				return m.quit()
 			case "left", "shift+tab":
 				m.selectTab(m.tab - 1)
 			case "right", "tab":
 				m.selectTab(m.tab + 1)
-			case "f5":
-				return m, m.openAgents()
 			case "esc":
 				m.selectTab(tabRunning)
 			case "q", "ctrl+c":
@@ -650,9 +420,6 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
-		if m.mode == "tmux" || m.mode == "tmux-view" {
-			return m.tmuxKey(k)
-		}
 		if k == "ctrl+enter" {
 			return m, nil
 		}
@@ -661,16 +428,6 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if k == "ctrl+f" && m.mode == "" && !m.busy {
 			return m, m.openSearch()
-		}
-		if m.monitoring && m.monitorID != "" && m.mode == "" && m.monitorInput != nil && m.monitorFrame.Err == nil && m.width >= 50 && m.height >= 12 {
-			// Only events already parsed before monitor activation reach here.
-			if raw := prefetchedMonitorKey(msg); len(raw) > 0 {
-				m.monitorInput.forward(raw)
-			}
-			return m, nil
-		}
-		if m.tab == tabTmux && m.mode == "" {
-			return m.tmuxTabKey(k)
 		}
 		if k == "ctrl+c" {
 			return m.quit()
@@ -698,9 +455,6 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "down", "j", "tab":
 				m.connectChoice = (m.connectChoice + 1) % 3
 			case "enter":
-				if m.monitoring {
-					return m, nil
-				}
 				if connectionModes[m.connectChoice] == protocol.AttachTakeover {
 					m.mode = "takeover"
 					m.confirmChoice = 0
@@ -717,7 +471,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			m.mode = ""
-			if yes && !m.monitoring {
+			if yes {
 				m.selected = m.connectionSelection()
 				return m.quit()
 			}
@@ -788,14 +542,8 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		} else {
 			switch k {
-			case "t":
-				if m.busy || m.monitoring {
-					return m, nil
-				}
-				m.selectTab(tabTmux)
-				return m, nil
 			case "shift+up", "shift+down":
-				if m.busy || m.monitoring {
+				if m.busy {
 					return m, nil
 				}
 				if r, ok := m.current(); ok {
@@ -807,49 +555,19 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.initial = r.Spec.ID
 					return m, func() tea.Msg { return changed{m.catalog.Move(m.ctx, r.Spec.ID, direction)} }
 				}
-			case "v":
-				if m.tab == tabRunning {
-					m.monitoring = !m.monitoring
-					if !m.monitoring {
-						m.closeMonitor()
-						return m, nil
-					}
-					return m, m.syncMonitor()
-				}
-			case "ctrl+q", "f12":
-				if m.monitoring {
-					m.monitoring = false
-					m.closeMonitor()
-				}
-				return m, nil
 			case "q", "esc":
-				if k == "esc" && m.monitoring {
-					m.monitoring = false
-					m.closeMonitor()
-					return m, nil
-				}
 				return m.quit()
 			case "left", "h", "shift+tab":
-				if m.monitoring && k != "shift+tab" {
-					return m, nil
-				}
 				m.selectTab(m.tab - 1)
 			case "right", "l", "tab":
-				if m.monitoring && k != "tab" {
-					return m, nil
-				}
 				m.selectTab(m.tab + 1)
 			case "up", "k", "down", "j", "pgup", "pgdown", "home", "end":
 				m.cursors[m.tab] = scrollRow(k, m.cursors[m.tab], max(1, m.height-8), len(m.rows(m.tab))-1)
-				return m, m.syncMonitor()
+				return m, nil
 			case "r", "f5":
 				m.err = nil
 				m.message = ""
 				m.confirmChoice = 0
-				if m.monitoring {
-					m.closeMonitor()
-					return m, tea.Batch(m.startLoad(), m.syncMonitor())
-				}
 				return m, m.startLoad()
 			case "f1", "?":
 				if !m.busy {
@@ -868,7 +586,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					return m, m.input.Focus()
 				}
 			case "enter":
-				if m.busy || m.monitoring {
+				if m.busy {
 					return m, nil
 				}
 				if r, ok := m.current(); ok {
@@ -889,9 +607,6 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.err = nil
 				m.message = ""
 				if k == "c" {
-					if m.monitoring {
-						return m, nil
-					}
 					if !active(r) {
 						m.message = m.locale().Text("finished_hint")
 						return m, nil
@@ -1016,8 +731,6 @@ func (m *model) adjustSetting(step int) {
 		m.draft.RefreshSeconds = cycle(m.draft.RefreshSeconds, []int{1, 2, 5}, step)
 	case 4:
 		m.draft.ShowResources = !m.draft.ShowResources
-	case 5:
-		m.draft.DefaultTab = cycle(m.draft.DefaultTab, []string{"running", "tmux"}, step)
 	}
 }
 
@@ -1035,20 +748,10 @@ func Run(ctx context.Context, catalog Backend, input io.Reader, output io.Writer
 		return Selection{}, nil
 	}
 	m := newModel(ctx, catalog, notice, options)
-	var route *monitorInput
-	if file, ok := input.(*os.File); ok {
-		route = &monitorInput{File: file, ctx: ctx}
-		m.monitorInput = route
-		input = route
-	}
 	// main owns process signals. Bridge cancellation into a graceful model quit
 	// instead of killing Bubble Tea's context: the killed path closes its input
 	// reader without joining it, and skips the final empty alternate-screen frame.
 	program := tea.NewProgram(m, tea.WithContext(context.WithoutCancel(ctx)), tea.WithoutSignalHandler(), tea.WithInput(input), tea.WithOutput(output))
-	if route != nil {
-		route.notify = func(action monitorAction) { go program.Send(action) }
-		defer route.Stop()
-	}
 	done := make(chan struct{})
 	defer close(done)
 	go func() {
@@ -1059,16 +762,9 @@ func Run(ctx context.Context, catalog Backend, input io.Reader, output io.Writer
 		}
 	}()
 	result, err := program.Run()
-	// Run returns the last model on interrupted/context-cancelled exits too.
-	// Release its background work and display lease on every return path.
 	final, ok := result.(model)
-	if ok {
-		if final.cancelLoad != nil {
-			final.cancelLoad()
-		}
-		final.closeMonitor()
-		final.closeTmux()
-		final.closeAgents()
+	if ok && final.cancelLoad != nil {
+		final.cancelLoad()
 	}
 	if errors.Is(err, tea.ErrInterrupted) ||
 		(errors.Is(err, tea.ErrProgramKilled) && errors.Is(err, context.Canceled)) {

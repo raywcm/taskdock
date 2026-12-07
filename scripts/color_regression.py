@@ -48,10 +48,7 @@ def main():
       h.cli('settings','set','color-mode',color_mode)
       pid,fd=h.spawn_tty();t=Terminal()
       wait_view(fd,t,lambda s:task in s and 'Memory' in s)
-      os.write(fd,b'v');wait_view(fd,t,lambda s:marker in s and 'Control' in s)
-      assert marker_style(t,marker)==expected,('preview',task,theme,color_mode,marker_style(t,marker),expected)
-      os.write(fd,b'\x1b');wait_view(fd,t,lambda s:'Memory' in s and 'Control' not in s)
-      os.write(fd,b'\r');wait_view(fd,t,lambda s:marker in s and 'Control' not in s)
+      os.write(fd,b'\r');wait_view(fd,t,lambda s:marker in s)
       assert marker_style(t,marker)==expected,('native reconnect',task,theme,color_mode,marker_style(t,marker),expected)
       os.write(fd,b'\x1b[24~');wait_view(fd,t,lambda s:'Memory' in s)
       os.write(fd,b'q');assert h.join(pid)==0

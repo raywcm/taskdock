@@ -197,7 +197,7 @@ class Harness:
 def test_settings_and_session_controls(h):
     h.cli('settings', 'reset')
     changes = [('language','fr'), ('theme','terminal'), ('color-mode','light'), ('refresh','5'),
-               ('resources','off'), ('default-tab','tmux')]
+               ('resources','off'), ('default-tab','running')]
     with (h.state/'catalog.lock').open('r+') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         writers = [subprocess.Popen(h.base + ['settings','set',key,value], env=ENV)
@@ -205,7 +205,7 @@ def test_settings_and_session_controls(h):
     assert all(p.wait(timeout=5) == 0 for p in writers)
     saved = json.loads(h.cli('settings','--json').stdout)
     assert saved == dict(schema_version=1, language='fr', theme='terminal', color_mode='light', refresh_seconds=5,
-                         show_resources=False, default_tab='tmux'), saved
+                         show_resources=False, default_tab='running'), saved
     task = h.create('settings-recovery', '/bin/sh', '-c', 'echo retained; read hold')
     settings = h.state/'settings.json'
     try:
@@ -262,17 +262,15 @@ def test_attach(h):
     task = h.create('attach', '/bin/sh', '-c', 'while IFS= read -r line; do [ "$line" = quit ] && exit 7; printf "ECHO:%s\\n" "$line"; done')
     pid, fd = h.spawn_tty('attach', task)
     initial_state = termios.tcgetattr(fd)
-    initial = wait_output(fd, b'RSS')
+    initial = wait_output(fd, b'to detach')
     label = ('TaskDock · attach ['+task[:8]+']').encode()
     assert b'\x1b[22;2t\x1b]2;'+label+b'\x07' in initial, initial
     assert b'Shared control' not in initial, initial
-    assert b'attach [' in initial and b'RSS' in initial, initial
+    assert b'attach [' in initial, initial
     os.write(fd, b'first\n')
     assert b'ECHO:first' in drain(fd)
     pid2, fd2 = h.spawn_tty('attach', task)
-    # Drain the initial screen before waiting on the other viewer. A window
-    # title arrives first and can leave the PTY's output buffer full on macOS.
-    second = wait_output(fd2, b'RSS')
+    second = wait_output(fd2, b'Shared control')
     assert b'Shared control' in second, second
     os.write(fd2, b'from-second\n')
     wait_output(fd, b'ECHO:from-second')
@@ -289,9 +287,9 @@ def test_attach(h):
     assert h.show(task)['health'] == 'online'
     h.cli('rename', task, '代码会话')
     pid, fd = h.spawn_tty('attach', task)
-    renamed = wait_output(fd, b'RSS')
+    renamed = wait_output(fd, b'to detach')
     label = ('TaskDock · 代码会话 ['+task[:8]+']').encode()
-    assert b'\x1b]2;'+label+b'\x07' in renamed and '代码会话 ['.encode() in renamed and b'RSS' in renamed, renamed
+    assert b'\x1b]2;'+label+b'\x07' in renamed and '代码会话 ['.encode() in renamed, renamed
     os.write(fd, '中文\n'.encode())
     assert 'ECHO:中文'.encode() in drain(fd)
     # Killing the terminal frontend simulates a lost local/SSH connection.
@@ -344,7 +342,7 @@ def test_resize_interrupt_and_noescape(h):
     wait_output(fd, b'resize [')
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', 37, 103, 0, 0))
     os.kill(pid, signal.SIGWINCH)
-    wait_output(fd, b'SIZE:36:103')
+    wait_output(fd, b'SIZE:37:103')
     os.write(fd, b'\x11');drain(fd);assert h.join(pid) == 0
     h.cli('stop', task)
     task = h.create('interrupt', '/bin/sh', '-c', 'exec sleep 30')
@@ -506,7 +504,7 @@ def test_tui(h):
 
             wait_output(fd,b'TaskDock')
             os.write(fd,b'n');drain(fd)
-            os.write(fd,b'tui-created\r');wait_output(fd,b'[tui-created] 0:')
+            os.write(fd,b'tui-created\r');wait_output(fd,b'TaskDock \xc2\xb7 tui-created [')
             until(lambda:ui.show('tui-created')['health']=='online')
             created=ui.show('tui-created')['spec']['id']
             os.write(fd,b'printf "TUI-OK\\n"\r')
@@ -517,7 +515,7 @@ def test_tui(h):
             until(lambda:ui.show(created)['spec']['name']=='tui-renamed')
             open_stop_dialog()
             assert ui.show('tui-renamed')['health']=='online'
-            os.write(fd,b'\x1b');wait_output(fd,b'Enter v')
+            os.write(fd,b'\x1b');wait_output(fd,b'Enter n')
             assert ui.show('tui-renamed')['health']=='online'
             open_stop_dialog()
             os.write(fd,b'y');drain(fd,.2)

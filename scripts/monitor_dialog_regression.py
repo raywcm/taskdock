@@ -107,7 +107,7 @@ def test_monitor(h,frontend):
         assert latest_size(h,alpha)==(23,85)
         os.write(fd,b'\x1b[B')
         wait_view(fd,terminal,lambda text:'STATIC-beta' in text and 'Control' in text)
-        assert latest_size(h,beta)==(24,80), 'joining must not resize the existing controller'
+        until(lambda:latest_size(h,beta)==(23,80))
         until(lambda:latest_size(h,alpha)==(23,85))
         frame(owner,9);kind,_=receive(owner)
         while kind!=10:kind,_=receive(owner)

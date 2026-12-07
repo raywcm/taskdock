@@ -524,6 +524,7 @@ func (s *Session) run(ctx context.Context, repository *store.JSON, r task.Record
 				}
 				if notice.Type == "role" {
 					if notice.SizeOwner && !owner {
+						appliedSize = task.Size{} // Legacy brokers ignore Resize until promoted to owner.
 						needsSize = true
 					}
 					owner = notice.SizeOwner
@@ -569,7 +570,7 @@ func (s *Session) run(ctx context.Context, repository *store.JSON, r task.Record
 					return
 				}
 				appliedSize = wanted
-				if !sizeNotices {
+				if owner && !sizeNotices {
 					sourceSize = wanted
 				}
 			}

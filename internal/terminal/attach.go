@@ -152,7 +152,7 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 		display.start()
 	}
 	if session.Welcome.AttachMode == protocol.AttachShared {
-		if session.Welcome.Writers > 1 {
+		if session.Welcome.Writers > 1 || (session.Welcome.Writers == 0 && !session.Welcome.SizeOwner) {
 			label := locale.Text("mode_" + protocol.AttachShared)
 			identity = identity.withMode(label, size)
 			if display != nil {
@@ -381,9 +381,9 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 								display.source(*notice.Size)
 							}
 							if !readOnly && session.Welcome.AttachMode == protocol.AttachShared {
-								if notice.Writers > 1 {
+								if notice.Writers > 1 || (notice.Writers == 0 && !notice.SizeOwner) {
 									display.setMode(locale.Text("mode_shared"))
-								} else if notice.Writers > 0 {
+								} else {
 									display.setMode("")
 								}
 							}

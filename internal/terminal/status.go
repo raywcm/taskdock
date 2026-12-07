@@ -195,7 +195,11 @@ func (s *statusScreen) source(size task.Size) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.e.Resize(min(512, int(size.Cols)), min(256, int(size.Rows)))
+	cols, rows := min(512, int(size.Cols)), min(256, int(size.Rows))
+	if s.e.Width() == cols && s.e.Height() == rows {
+		return
+	}
+	s.e.Resize(cols, rows)
 	s.viewport.Reset()
 	s.previous = nil
 	s.dirty = true

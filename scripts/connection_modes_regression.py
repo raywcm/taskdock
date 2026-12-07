@@ -87,7 +87,7 @@ def test_protocol(h):
             error=json.loads(read_until(bad,8))
             assert error['code']=='read_only',error
             assert h.show(ref)['health']=='online'
-        shared,welcome=connect(h,ref,'shared',rows=10,cols=35);connections.append(shared)
+        shared,welcome=connect(h,ref,'shared',rows=40,cols=120);connections.append(shared)
         assert not welcome.get('size_owner',False)
         frame(first,3,b'owner:\x1b[31m'+'中文'.encode()+b'\x00\xff\n')
         expected=b'ECHO:owner:\x1b[31m'+'中文'.encode()+b'\x00\xff\n'
@@ -95,11 +95,17 @@ def test_protocol(h):
         frame(shared,3,b'shared-input\n')
         for conn in [first,observer,shared]:output(conn,b'ECHO:shared-input\n')
         frame(first,5,{'rows':31,'cols':101})
-        frame(first,9) # Wait until the owner resize is applied before another client queries.
+        frame(first,9) # Wait until the resize is applied before another client queries.
         read_until(first,10)
-        frame(shared,5,{'rows':1,'cols':1})
+        frame(shared,5,{'rows':50,'cols':140})
         frame(shared,3,b'SIZE\n')
         for conn in [first,observer,shared]:output(conn,b'SIZE:31,101\n')
+        small,_=connect(h,ref,'shared',rows=10,cols=35);connections.append(small)
+        frame(small,9);read_until(small,10)
+        frame(small,3,b'SIZE\n')
+        for conn in [first,observer,shared,small]:output(conn,b'SIZE:10,35\n')
+        small.close()
+        until(lambda:(frame(first,3,b'SIZE\n'),b'SIZE:31,101\n' in output(first,b'SIZE:'))[1])
         replacement,welcome=connect(h,ref,'takeover',rows=28,cols=100);connections.append(replacement)
         assert welcome['size_owner']
         for conn in [first,shared]:assert json.loads(read_until(conn,8))['code']=='taken_over'

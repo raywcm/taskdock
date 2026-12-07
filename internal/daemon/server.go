@@ -327,6 +327,12 @@ func (s *server) detach(sub *broker.Subscription) {
 	s.attachMu.Lock()
 	defer s.attachMu.Unlock()
 	s.hub.Detach(sub)
+	if effective, ok := s.hub.EffectiveSize(); ok && effective != s.size {
+		if s.process.Resize(effective) == nil {
+			s.size = effective
+			s.hub.NotifySize()
+		}
+	}
 }
 func (s *server) serve(conn *net.UnixConn) {
 	if err := ipc.Authenticate(conn); err != nil {
@@ -383,13 +389,14 @@ func (s *server) serve(conn *net.UnixConn) {
 			return
 		}
 		defer s.detach(sub)
-		if s.hub.OwnsSize(sub) && *hello.Size != s.size {
-			if err = s.process.Resize(*hello.Size); err != nil {
+		if effective, ok := s.hub.SetSize(sub, *hello.Size); ok && effective != s.size {
+			if err = s.process.Resize(effective); err != nil {
 				s.attachMu.Unlock()
 				reject("internal", err)
 				return
 			}
-			s.size = *hello.Size
+			s.size = effective
+			s.hub.NotifySize()
 		}
 	}
 	replay := "none"
@@ -404,6 +411,7 @@ func (s *server) serve(conn *net.UnixConn) {
 	if sub != nil {
 		welcome.AttachMode = mode
 		welcome.SizeOwner = s.hub.OwnsSize(sub)
+		welcome.Writers = s.hub.Writers()
 	}
 	err = wire.Send(ipc.JSON(protocol.Welcome, welcome))
 	s.attachMu.Unlock()
@@ -560,11 +568,13 @@ func (s *server) serve(conn *net.UnixConn) {
 			}
 			s.attachMu.Lock()
 			allowed := s.hub.CanInput(sub)
-			if allowed && s.hub.OwnsSize(sub) && size != s.size {
-				err = s.process.Resize(size)
-				if err == nil {
-					s.size = size
-					s.hub.NotifySize()
+			if allowed {
+				if effective, ok := s.hub.SetSize(sub, size); ok && effective != s.size {
+					err = s.process.Resize(effective)
+					if err == nil {
+						s.size = effective
+						s.hub.NotifySize()
+					}
 				}
 			}
 			s.attachMu.Unlock()

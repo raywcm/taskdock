@@ -263,8 +263,9 @@ def test_attach(h):
     pid, fd = h.spawn_tty('attach', task)
     initial_state = termios.tcgetattr(fd)
     initial = wait_output(fd, b'RSS')
-    label = ('TaskDock · attach ['+task[:8]+'] · Shared control').encode()
+    label = ('TaskDock · attach ['+task[:8]+']').encode()
     assert b'\x1b[22;2t\x1b]2;'+label+b'\x07' in initial, initial
+    assert b'Shared control' not in initial, initial
     assert b'attach [' in initial and b'RSS' in initial, initial
     os.write(fd, b'first\n')
     assert b'ECHO:first' in drain(fd)
@@ -289,7 +290,7 @@ def test_attach(h):
     h.cli('rename', task, '代码会话')
     pid, fd = h.spawn_tty('attach', task)
     renamed = wait_output(fd, b'RSS')
-    label = ('TaskDock · 代码会话 ['+task[:8]+'] · Shared control').encode()
+    label = ('TaskDock · 代码会话 ['+task[:8]+']').encode()
     assert b'\x1b]2;'+label+b'\x07' in renamed and '代码会话 ['.encode() in renamed and b'RSS' in renamed, renamed
     os.write(fd, '中文\n'.encode())
     assert 'ECHO:中文'.encode() in drain(fd)

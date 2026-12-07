@@ -6,11 +6,12 @@ import (
 	"sync"
 
 	"github.com/raywcm/taskdock/internal/protocol"
+	"github.com/raywcm/taskdock/internal/task"
 )
 
 const (
 	OutputChunkSize  = 32 * 1024
-	outputQueueBytes = 2 * 1024 * 1024
+	outputQueueBytes = 8 * 1024 * 1024
 )
 
 var (
@@ -28,6 +29,7 @@ type Subscription struct {
 	queue       [][]byte
 	queuedBytes int
 	notices     chan protocol.NoticeMessage
+	size        task.Size
 	done        chan struct{}
 	reason      protocol.ErrorMessage // Published before Done closes.
 	Mode        string
@@ -158,6 +160,62 @@ func (h *Hub) OwnsSize(s *Subscription) bool {
 	defer h.mu.Unlock()
 	return s != nil && h.owner == s
 }
+
+// SetSize records a writable subscriber's viewport size and returns the
+// minimum dimensions across all active writers.
+func (h *Hub) SetSize(s *Subscription, size task.Size) (task.Size, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if s == nil || s.Mode == protocol.AttachReadOnly || size.Validate() != nil {
+		return task.Size{}, false
+	}
+	if _, ok := h.members[s]; !ok {
+		return task.Size{}, false
+	}
+	s.size = size
+	return h.effectiveSizeLocked()
+}
+
+// EffectiveSize returns the minimum dimensions across all active writers.
+func (h *Hub) EffectiveSize() (task.Size, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.effectiveSizeLocked()
+}
+
+func (h *Hub) Writers() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.writersLocked()
+}
+
+func (h *Hub) writersLocked() int {
+	count := 0
+	for m := range h.members {
+		if m.Mode != protocol.AttachReadOnly {
+			count++
+		}
+	}
+	return count
+}
+
+func (h *Hub) effectiveSizeLocked() (task.Size, bool) {
+	var minSize task.Size
+	found := false
+	for m := range h.members {
+		if m.Mode == protocol.AttachReadOnly || m.size.Validate() != nil {
+			continue
+		}
+		if !found {
+			minSize = m.size
+			found = true
+			continue
+		}
+		minSize.Rows = min(minSize.Rows, m.size.Rows)
+		minSize.Cols = min(minSize.Cols, m.size.Cols)
+	}
+	return minSize, found
+}
 func (h *Hub) RequestRefresh(s *Subscription) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -236,9 +294,10 @@ func (h *Hub) disconnect(s *Subscription, code, message string) {
 	}
 }
 func (h *Hub) notifyRoles() {
+	writers := h.writersLocked()
 	for s := range h.members {
 		if s.modern {
-			h.notice(s, protocol.NoticeMessage{Type: "role", SizeOwner: h.owner == s})
+			h.notice(s, protocol.NoticeMessage{Type: "role", SizeOwner: h.owner == s, Writers: writers})
 		}
 	}
 }

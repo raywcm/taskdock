@@ -151,7 +151,15 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 		}
 		display.start()
 	}
-	if session.Welcome.AttachMode != "" && session.Welcome.AttachMode != protocol.AttachExclusive {
+	if session.Welcome.AttachMode == protocol.AttachShared {
+		if session.Welcome.Writers > 1 {
+			label := locale.Text("mode_" + protocol.AttachShared)
+			identity = identity.withMode(label, size)
+			if display != nil {
+				display.mode = label
+			}
+		}
+	} else if session.Welcome.AttachMode != "" && session.Welcome.AttachMode != protocol.AttachExclusive {
 		label := locale.Text("mode_" + session.Welcome.AttachMode)
 		identity = identity.withMode(label, size)
 		if display != nil {
@@ -368,11 +376,20 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 					switch notice.Type {
 					case "role":
 						wasOwner := sizeOwner.Swap(notice.SizeOwner)
-						if display != nil && !notice.SizeOwner && notice.Size != nil {
-							display.source(*notice.Size)
+						if display != nil {
+							if notice.Size != nil {
+								display.source(*notice.Size)
+							}
+							if !readOnly && session.Welcome.AttachMode == protocol.AttachShared {
+								if notice.Writers > 1 {
+									display.setMode(locale.Text("mode_shared"))
+								} else if notice.Writers > 0 {
+									display.setMode("")
+								}
+							}
 						}
 						if notice.SizeOwner && !wasOwner && !readOnly {
-							if display != nil {
+							if display != nil && notice.Size == nil {
 								display.source(sessionSize(CurrentSize(tty), status))
 							}
 							if err := session.Send(ipc.JSON(protocol.Resize, sessionSize(CurrentSize(tty), status))); err != nil {
@@ -406,9 +423,9 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 				size, pixels := windowSize(tty)
 				owner := sizeOwner.Load()
 				if display != nil {
-					display.resize(size, pixels, owner)
+					display.resize(size, pixels, owner && session.Welcome.Size == nil)
 				}
-				if owner && !readOnly {
+				if !readOnly {
 					_ = session.Send(ipc.JSON(protocol.Resize, sessionSize(size, status)))
 				}
 			}

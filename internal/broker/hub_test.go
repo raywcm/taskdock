@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/raywcm/taskdock/internal/protocol"
+	"github.com/raywcm/taskdock/internal/task"
 )
 
 func TestDisconnectAndReattach(t *testing.T) {
@@ -256,6 +257,30 @@ func TestJoinAndResizeBurstsDoNotEvictControllers(t *testing.T) {
 	h.Detach(members[0])
 	if !h.OwnsSize(members[1]) {
 		t.Fatal("burst broke ownership promotion")
+	}
+	h.Close()
+}
+
+func TestEffectiveSizeUsesSmallestWriterAndIgnoresReaders(t *testing.T) {
+	var h Hub
+	large, _ := h.AttachMode(protocol.AttachShared, true)
+	if got, ok := h.SetSize(large, task.Size{Rows: 40, Cols: 160}); !ok || got != (task.Size{Rows: 40, Cols: 160}) {
+		t.Fatalf("large initial size: %+v %v", got, ok)
+	}
+	reader, _ := h.AttachMode(protocol.AttachReadOnly, true)
+	if _, ok := h.SetSize(reader, task.Size{Rows: 10, Cols: 30}); ok {
+		t.Fatal("read-only viewer was allowed to resize")
+	}
+	small, _ := h.AttachMode(protocol.AttachShared, true)
+	if got, ok := h.SetSize(small, task.Size{Rows: 24, Cols: 80}); !ok || got != (task.Size{Rows: 24, Cols: 80}) {
+		t.Fatalf("smaller writer did not shrink effective size: %+v %v", got, ok)
+	}
+	if got, ok := h.SetSize(large, task.Size{Rows: 50, Cols: 200}); !ok || got != (task.Size{Rows: 24, Cols: 80}) {
+		t.Fatalf("larger writer resize overrode smaller writer: %+v %v", got, ok)
+	}
+	h.Detach(small)
+	if got, ok := h.EffectiveSize(); !ok || got != (task.Size{Rows: 50, Cols: 200}) {
+		t.Fatalf("detaching smaller writer did not restore remaining size: %+v %v", got, ok)
 	}
 	h.Close()
 }

@@ -131,6 +131,7 @@ type WelcomeMessage struct {
 	Replay       string     `json:"replay"` // "none", or "initial" for a new foreground task
 	AttachMode   string     `json:"attach_mode,omitempty"`
 	SizeOwner    bool       `json:"size_owner,omitempty"`
+	Writers      int        `json:"writers,omitempty"`
 	Size         *task.Size `json:"size,omitempty"`
 	Capabilities []string   `json:"capabilities,omitempty"`
 }
@@ -153,6 +154,7 @@ func ValidAttachMode(mode string) bool {
 type NoticeMessage struct {
 	Type      string     `json:"type"` // "role" or "refresh"
 	SizeOwner bool       `json:"size_owner,omitempty"`
+	Writers   int        `json:"writers,omitempty"`
 	Size      *task.Size `json:"size,omitempty"`
 }
 

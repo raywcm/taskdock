@@ -478,7 +478,7 @@ func (s *Session) run(ctx context.Context, repository *store.JSON, r task.Record
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	needsSize := true
-	appliedSize := sourceSize // Only the size owner changes the PTY.
+	appliedSize := wanted // Hello.Size already advertised wanted on connect.
 	endSeen := false
 	var missingSince time.Time
 
@@ -530,9 +530,7 @@ func (s *Session) run(ctx context.Context, repository *store.JSON, r task.Record
 					if notice.Size != nil && notice.Size.Validate() == nil {
 						sourceSize = *notice.Size
 						sizeNotices = true
-						if !owner {
-							needsSize = true
-						}
+						needsSize = true
 					}
 				} else if notice.Type == "refresh" && owner {
 					redraw, err := terminal.Repaint(ctx, send, frames, wanted, 2*time.Second)
@@ -565,15 +563,17 @@ func (s *Session) run(ctx context.Context, repository *store.JSON, r task.Record
 		if needsSize {
 			w, h := dimensions(wanted)
 			wanted = task.Size{Rows: uint16(h), Cols: uint16(w)}
-			if owner && wanted != appliedSize {
+			if wanted != appliedSize {
 				if err := send(ipc.JSON(protocol.Resize, wanted)); err != nil {
 					s.publish(e, err, false)
 					return
 				}
 				appliedSize = wanted
-				sourceSize = wanted
+				if !sizeNotices {
+					sourceSize = wanted
+				}
 			}
-			if !owner {
+			if sizeNotices || !owner {
 				w, h = dimensions(sourceSize)
 			}
 			if e.Width() != w || e.Height() != h {

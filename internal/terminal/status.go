@@ -391,6 +391,15 @@ func (s *statusScreen) update(name string, resources *task.Resources) {
 	}
 }
 
+func (s *statusScreen) setMode(mode string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.mode != mode {
+		s.mode = mode
+		s.dirty = true
+	}
+}
+
 // StatusBarStyle returns the ANSI SGR prefix for the TaskDock session footer.
 func StatusBarStyle(settings config.Settings, background color.Color) string {
 	style := ansi.NewStyle().Reset().Bold()

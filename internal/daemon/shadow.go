@@ -9,10 +9,13 @@ import (
 
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/charmbracelet/x/ansi/parser"
 	"github.com/charmbracelet/x/vt"
 	"github.com/raywcm/taskdock/internal/task"
 	"github.com/raywcm/taskdock/internal/vtscreen"
 )
+
+const maxShadowPending = 512 * 1024
 
 // trackedPrivateModes lists DEC private modes restored across reconnects or
 // overflow resyncs. Screen buffer modes (47/1047/1049) and cursor visibility
@@ -38,10 +41,19 @@ var trackedPrivateModes = map[int]bool{
 // It never intercepts or alters live passthrough bytes and never sends replies
 // back to the PTY; it exists solely to synthesize reconnect and overflow-resync
 // snapshots.
+//
+// Lock ordering: emuMu -> mu (Write acquires only mu so PTY pump throughput is
+// never throttled by VT emulation during multi-megabyte bursts).
 type shadowScreen struct {
+	emuMu sync.Mutex
+	e     *vt.Emulator
+
 	mu           sync.Mutex
-	e            *vt.Emulator
 	parser       *ansi.Parser
+	pending      []byte
+	wake         chan struct{}
+	stop         chan struct{}
+	workerDone   chan struct{}
 	drainDone    chan struct{}
 	closing      atomic.Bool
 	hasOutput    bool
@@ -58,8 +70,13 @@ func newShadowScreen(size task.Size) *shadowScreen {
 	cols := min(512, max(1, int(size.Cols)))
 	rows := min(256, max(1, int(size.Rows)))
 	e := vtscreen.New(cols, rows)
+	// Snapshots only render the visible screen, never scrollback history.
+	e.SetScrollbackSize(0)
 	s := &shadowScreen{
 		e:           e,
+		wake:        make(chan struct{}, 1),
+		stop:        make(chan struct{}),
+		workerDone:  make(chan struct{}),
 		drainDone:   make(chan struct{}),
 		cursorStyle: -1,
 		modes:       make(map[int]bool),
@@ -77,7 +94,32 @@ func newShadowScreen(size task.Size) *shadowScreen {
 			}
 		}
 	}()
+	go s.runWorker()
 	return s
+}
+
+func (s *shadowScreen) runWorker() {
+	defer close(s.workerDone)
+	for {
+		select {
+		case <-s.stop:
+			return
+		case <-s.wake:
+			s.emuMu.Lock()
+			s.flushPendingLocked()
+			s.emuMu.Unlock()
+		}
+	}
+}
+
+func (s *shadowScreen) flushPendingLocked() {
+	s.mu.Lock()
+	chunk := s.pending
+	s.pending = nil
+	s.mu.Unlock()
+	if len(chunk) > 0 && !s.closing.Load() {
+		_, _ = s.e.Write(chunk)
+	}
 }
 
 func (s *shadowScreen) newModeParser() *ansi.Parser {
@@ -157,28 +199,60 @@ func (s *shadowScreen) resetModes() {
 	clear(s.modes)
 }
 
+func (s *shadowScreen) scanModesLocked(p []byte) {
+	for i := 0; i < len(p); {
+		if s.parser.State() == parser.GroundState {
+			esc := bytes.IndexByte(p[i:], 0x1b)
+			csi := bytes.IndexByte(p[i:], 0x9b)
+			next := esc
+			if csi >= 0 && (next < 0 || csi < next) {
+				next = csi
+			}
+			if next < 0 {
+				return
+			}
+			i += next
+		}
+		s.parser.Advance(p[i])
+		i++
+	}
+}
+
 func (s *shadowScreen) Write(p []byte) {
-	if len(p) == 0 {
+	if len(p) == 0 || s.closing.Load() {
 		return
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closing.Load() {
+		s.mu.Unlock()
 		return
 	}
 	s.hasOutput = true
-	for _, b := range p {
-		s.parser.Advance(b)
+	s.scanModesLocked(p)
+	if len(p) >= maxShadowPending {
+		s.pending = append(s.pending[:0], p[len(p)-maxShadowPending:]...)
+	} else {
+		if len(s.pending)+len(p) > maxShadowPending {
+			keep := maxShadowPending - len(p)
+			copy(s.pending, s.pending[len(s.pending)-keep:])
+			s.pending = s.pending[:keep]
+		}
+		s.pending = append(s.pending, p...)
 	}
-	_, _ = s.e.Write(p)
+	s.mu.Unlock()
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
 }
 
 func (s *shadowScreen) Resize(size task.Size) {
-	if size.Validate() != nil {
+	if size.Validate() != nil || s.closing.Load() {
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.emuMu.Lock()
+	defer s.emuMu.Unlock()
+	s.flushPendingLocked()
 	cols := min(512, max(1, int(size.Cols)))
 	rows := min(256, max(1, int(size.Rows)))
 	if s.e.Width() == cols && s.e.Height() == rows {
@@ -191,23 +265,28 @@ func (s *shadowScreen) Resize(size task.Size) {
 // newly attached native client. On the main screen it avoids clearing the
 // caller's outer scrollback so the attach banner and history remain intact.
 func (s *shadowScreen) AttachSnapshot() []byte {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !s.hasOutput {
-		return nil
-	}
-	return s.renderLocked(false)
+	return s.snapshot(false)
 }
 
 // ResyncSnapshot renders a full-screen synchronization sequence after a slow
 // client's output queue overflowed and skipped intermediate bytes.
 func (s *shadowScreen) ResyncSnapshot() []byte {
+	return s.snapshot(true)
+}
+
+func (s *shadowScreen) snapshot(fullReset bool) []byte {
+	if s.closing.Load() {
+		return nil
+	}
+	s.emuMu.Lock()
+	defer s.emuMu.Unlock()
+	s.flushPendingLocked()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.hasOutput {
 		return nil
 	}
-	return s.renderLocked(true)
+	return s.renderLocked(fullReset)
 }
 
 func (s *shadowScreen) renderLocked(fullReset bool) []byte {
@@ -307,15 +386,15 @@ func (s *shadowScreen) Close() {
 	if s == nil {
 		return
 	}
-	s.mu.Lock()
 	if !s.closing.Swap(true) {
-		// Trigger one DSR reply so the drain goroutine exits before e.Close()
-		// writes x/vt's non-atomic closed field.
-		_, _ = s.e.Write([]byte("\x1b[6n"))
+		close(s.stop)
 	}
-	s.mu.Unlock()
+	<-s.workerDone
+	s.emuMu.Lock()
+	// Trigger one DSR reply so the drain goroutine exits before e.Close()
+	// writes x/vt's non-atomic closed field.
+	_, _ = s.e.Write([]byte("\x1b[6n"))
 	<-s.drainDone
-	s.mu.Lock()
 	_ = s.e.Close()
-	s.mu.Unlock()
+	s.emuMu.Unlock()
 }

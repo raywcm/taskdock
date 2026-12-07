@@ -114,8 +114,7 @@ def main():
                 pid,fd=h.spawn_tty();terminal=Terminal()
                 wait_view(fd,terminal,lambda text:'live-work' in text)
                 os.write(fd,b's')
-                text=wait_view(fd,terminal,lambda text:prompt in text and hint in text)
-                assert 'live-work ['+live[:8]+']' in text
+                text=wait_view(fd,terminal,lambda text:prompt in text and hint in text and 'live-work ['+live[:8]+']' in text)
                 assert h.show(live)['health']=='online'
                 os.write(fd,b'\r') # Enter is deliberately safe: cancel, not stop.
                 wait_view(fd,terminal,lambda text:prompt not in text and 'live-work' in text)

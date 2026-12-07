@@ -51,3 +51,18 @@ func TestShadowScreenResyncSnapshotResetsFullScreen(t *testing.T) {
 		t.Fatalf("expected full resync reset with latest text, got %q", snap)
 	}
 }
+
+func TestShadowScreenSmallChunkFloodStaysLinear(t *testing.T) {
+	s := newShadowScreen(task.Size{Rows: 24, Cols: 80})
+	defer s.Close()
+
+	chunk := bytes.Repeat([]byte("X"), 1024)
+	for range 18 * 1024 {
+		s.Write(chunk)
+	}
+	s.Write([]byte("\r\nFINAL-OK"))
+	snap := s.ResyncSnapshot()
+	if !bytes.Contains(snap, []byte("FINAL-OK")) {
+		t.Fatalf("expected final marker after 18 MiB flood, got %q", snap)
+	}
+}

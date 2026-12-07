@@ -15,7 +15,67 @@ import (
 	"github.com/raywcm/taskdock/internal/vtscreen"
 )
 
-const maxShadowPending = 512 * 1024
+const maxShadowPending = 256 * 1024
+
+type shadowRing struct {
+	buf  []byte
+	head int
+	full bool
+}
+
+func (r *shadowRing) write(p []byte) {
+	if len(p) == 0 {
+		return
+	}
+	if len(p) >= maxShadowPending {
+		if len(r.buf) < maxShadowPending {
+			r.buf = make([]byte, maxShadowPending)
+		}
+		copy(r.buf, p[len(p)-maxShadowPending:])
+		r.head = 0
+		r.full = true
+		return
+	}
+	if !r.full && len(r.buf)+len(p) <= maxShadowPending {
+		r.buf = append(r.buf, p...)
+		r.head = len(r.buf)
+		return
+	}
+	if len(r.buf) < maxShadowPending {
+		next := make([]byte, maxShadowPending)
+		copy(next, r.buf)
+		r.head = len(r.buf)
+		r.buf = next
+	}
+	n := copy(r.buf[r.head:], p)
+	r.head += n
+	if r.head == maxShadowPending {
+		r.head = 0
+		r.full = true
+	}
+	if n < len(p) {
+		r.head = copy(r.buf, p[n:])
+		r.full = true
+	}
+}
+
+func (r *shadowRing) take() []byte {
+	if !r.full {
+		if r.head == 0 {
+			return nil
+		}
+		out := append([]byte(nil), r.buf[:r.head]...)
+		r.buf = r.buf[:0]
+		r.head = 0
+		return out
+	}
+	out := make([]byte, maxShadowPending)
+	n := copy(out, r.buf[r.head:])
+	copy(out[n:], r.buf[:r.head])
+	r.head = 0
+	r.full = false
+	return out
+}
 
 // trackedPrivateModes lists DEC private modes restored across reconnects or
 // overflow resyncs. Screen buffer modes (47/1047/1049) and cursor visibility
@@ -50,7 +110,7 @@ type shadowScreen struct {
 
 	mu           sync.Mutex
 	parser       *ansi.Parser
-	pending      []byte
+	pending      shadowRing
 	wake         chan struct{}
 	stop         chan struct{}
 	workerDone   chan struct{}
@@ -114,8 +174,7 @@ func (s *shadowScreen) runWorker() {
 
 func (s *shadowScreen) flushPendingLocked() {
 	s.mu.Lock()
-	chunk := s.pending
-	s.pending = nil
+	chunk := s.pending.take()
 	s.mu.Unlock()
 	if len(chunk) > 0 && !s.closing.Load() {
 		_, _ = s.e.Write(chunk)
@@ -229,16 +288,7 @@ func (s *shadowScreen) Write(p []byte) {
 	}
 	s.hasOutput = true
 	s.scanModesLocked(p)
-	if len(p) >= maxShadowPending {
-		s.pending = append(s.pending[:0], p[len(p)-maxShadowPending:]...)
-	} else {
-		if len(s.pending)+len(p) > maxShadowPending {
-			keep := maxShadowPending - len(p)
-			copy(s.pending, s.pending[len(s.pending)-keep:])
-			s.pending = s.pending[:keep]
-		}
-		s.pending = append(s.pending, p...)
-	}
+	s.pending.write(p)
 	s.mu.Unlock()
 	select {
 	case s.wake <- struct{}{}:

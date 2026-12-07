@@ -106,4 +106,9 @@ func TestTmuxPreviewKeepsScrollPositionAndFollowsLiveName(t *testing.T) {
 	if nextModel.(model).mode != "" {
 		t.Fatal("ctrl+q did not exit tmux-view")
 	}
+	m.tab, m.mode = tabTmux, ""
+	m.tmux = tmuxBrowser{loaded: true}
+	if lines := m.tmuxTabView(60); len(lines) != m.height {
+		t.Fatalf("empty tmux tab did not fill height with footer: %d != %d", len(lines), m.height)
+	}
 }

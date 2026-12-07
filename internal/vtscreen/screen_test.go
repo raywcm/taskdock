@@ -143,4 +143,14 @@ func TestSelectionDragExtractsTextAndHighlights(t *testing.T) {
 	if !strings.Contains(rows[0], "\x1b[7m") || !strings.Contains(rows[1], "\x1b[7m") {
 		t.Fatalf("selection highlight missing: %q", rows)
 	}
+	// Starting on the right half (Width == 0) of a wide CJK glyph still highlights and copies it.
+	sel.HandleMouse(DecodeMouse([]byte("\x1b[<0;7;4M")), area)
+	sel.HandleMouse(DecodeMouse([]byte("\x1b[<32;9;4M")), area)
+	sel.HandleMouse(DecodeMouse([]byte("\x1b[<0;9;4m")), area)
+	if got := sel.Text(e.Width(), e.Height(), func(x, y int) *uv.Cell { return viewport.CellAt(e, x, y) }); got != "中文" {
+		t.Fatalf("wide-char right-half drag text: got %q, want %q", got, "中文")
+	}
+	if rows := viewport.RowsWithSelection(e, &sel); !strings.Contains(rows[1], "\x1b[7m中") {
+		t.Fatalf("wide-char right-half drag highlight missing: %q", rows[1])
+	}
 }

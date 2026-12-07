@@ -576,6 +576,12 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.agents.session != nil {
 			m.agents.session.Resize(m.agentsSize())
 		}
+		if m.tab == tabAgents && m.agents.control && m.appArea().Empty() {
+			m.agents.control = false
+			if m.monitorInput != nil {
+				m.monitorInput.Disable()
+			}
+		}
 		if m.mode == "search" {
 			m.input.SetWidth(max(4, min(68, m.width-12)))
 		} else {
@@ -595,12 +601,13 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case tea.PasteMsg:
-		if m.tooSmall() {
-			return m, nil
-		}
-		if m.monitoring && m.mode == "" && m.monitorInput != nil && m.monitorFrame.Err == nil {
-			m.monitorInput.forward([]byte("\x1b[200~" + msg.Content + "\x1b[201~"))
-			return m, nil
+		if m.monitorInput != nil && m.mode == "" {
+			monitorPaste := m.monitoring && !m.tooSmall() && m.monitorFrame.Err == nil
+			agentsPaste := m.tab == tabAgents && m.agents.control && !m.appArea().Empty() && m.agents.frame.Err == nil
+			if monitorPaste || agentsPaste {
+				m.monitorInput.forward([]byte("\x1b[200~" + msg.Content + "\x1b[201~"))
+				return m, nil
+			}
 		}
 	case tea.KeyPressMsg:
 		if m.tab == tabAgents {
@@ -629,7 +636,9 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.selectTab(m.tab + 1)
 			case "f5":
 				return m, m.openAgents()
-			case "q", "esc", "ctrl+c":
+			case "esc":
+				m.selectTab(tabRunning)
+			case "q", "ctrl+c":
 				return m.quit()
 			}
 			return m, nil

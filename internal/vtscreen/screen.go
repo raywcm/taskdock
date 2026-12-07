@@ -65,6 +65,14 @@ func renderRowSelected(width int, at func(int) *uv.Cell, selected func(int) bool
 		if cell.Width == 0 {
 			continue
 		}
+		if !wantSel && selected != nil && cell.Width > 1 {
+			for col := x + 1; col < min(width, x+cell.Width); col++ {
+				if selected(col) {
+					wantSel = true
+					break
+				}
+			}
+		}
 		next := cell.Style.String()
 		if next != style || wantSel != sel {
 			line.WriteString("\x1b[0m")

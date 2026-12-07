@@ -25,6 +25,11 @@ func TestOptionalAgentsTab(t *testing.T) {
 	if result.tab != tabAgents || result.selected.Kind != "" || result.quitting {
 		t.Fatal("tab did not remain in the TaskDock preview")
 	}
+	escNext, _ := result.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	escResult := escNext.(model)
+	if escResult.tab != tabRunning || escResult.quitting {
+		t.Fatal("Esc on Agents preview did not return to Running tab")
+	}
 }
 
 func TestAgentsResponsiveGeometry(t *testing.T) {

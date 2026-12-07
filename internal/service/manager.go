@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -25,6 +26,7 @@ import (
 type Manager struct {
 	Store   *store.JSON
 	sampler *metrics.Sampler
+	pruned  atomic.Bool
 }
 
 func New(state string) (*Manager, error) {
@@ -75,7 +77,27 @@ func (m *Manager) ListWithWarnings(ctx context.Context) ([]task.Record, []error,
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
+	if !m.pruned.Swap(true) {
+		m.pruneExited(ctx, records, 24*time.Hour)
+	}
 	return records, warnings, nil
+}
+
+func (m *Manager) pruneExited(ctx context.Context, records []task.Record, maxAge time.Duration) {
+	cutoff := time.Now().Add(-maxAge)
+	for _, r := range records {
+		if r.Runtime == nil || !r.Runtime.State.Finished() {
+			continue
+		}
+		endedAt := r.Runtime.UpdatedAt
+		if r.Runtime.FinishedAt != nil {
+			endedAt = *r.Runtime.FinishedAt
+		}
+		if endedAt.IsZero() || endedAt.After(cutoff) {
+			continue
+		}
+		_ = m.Delete(ctx, string(r.Spec.ID))
+	}
 }
 func (m *Manager) Observe(ctx context.Context, r task.Record) task.Record {
 	if r.Runtime == nil {
@@ -136,25 +158,35 @@ func (m *Manager) Resolve(ctx context.Context, ref string) (task.Record, error) 
 			}
 		}
 	}
-	var byPrefix []task.Record
+	var byPrefix, activePrefix []task.Record
 	if len(ref) >= 4 {
 		for _, r := range records {
 			if strings.HasPrefix(string(r.Spec.ID), ref) {
 				byPrefix = append(byPrefix, r)
+				if activeRecord(r) {
+					activePrefix = append(activePrefix, r)
+				}
 			}
 		}
 	}
 	// A task named exactly like another task's ID prefix must not silently
 	// shadow it. Previously the name won, so a prefix lookup could resolve to
 	// the wrong task with no warning.
-	if byName != nil && (len(byPrefix) > 1 || len(byPrefix) == 1 && byPrefix[0].Spec.ID != byName.Spec.ID) {
-		return task.Record{}, fmt.Errorf("reference %q matches a task name and another task's ID prefix; use the full ID", ref)
-	}
 	if byName != nil {
+		prefixMatches := byPrefix
+		if activeRecord(*byName) {
+			prefixMatches = activePrefix
+		}
+		if len(prefixMatches) > 1 || len(prefixMatches) == 1 && prefixMatches[0].Spec.ID != byName.Spec.ID {
+			return task.Record{}, fmt.Errorf("reference %q matches a task name and another task's ID prefix; use the full ID", ref)
+		}
 		return *byName, nil
 	}
 	if len(byPrefix) == 1 {
 		return byPrefix[0], nil
+	}
+	if len(activePrefix) == 1 {
+		return activePrefix[0], nil
 	}
 	if len(byPrefix) > 1 {
 		return task.Record{}, errors.New("ambiguous task ID prefix")

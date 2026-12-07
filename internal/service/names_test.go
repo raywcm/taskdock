@@ -99,6 +99,42 @@ func TestStoppedSessionNameCanBeReusedAndResolvePrefersActive(t *testing.T) {
 	if err != nil || resolved.Spec.ID != other.Spec.ID {
 		t.Fatalf("resolve did not prefer active session: %+v %v", resolved, err)
 	}
+	// An exited task whose ID prefix matches an active task's name must not block Resolve.
+	prefixMatch := nameRecord("old-prefix")
+	prefixMatch.Spec.ID = task.ID("deadbeef" + strings.Repeat("0", 24))
+	prefixMatch.Runtime = &task.Runtime{SchemaVersion: 1, TaskID: prefixMatch.Spec.ID, InstanceID: instID, State: task.Exited, BrokerPID: 125, ChildPID: 126, StartedAt: &now, FinishedAt: &now, UpdatedAt: now, ExitCode: &code}
+	if err := m.Store.Create(ctx, prefixMatch.Spec); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Store.SaveRuntime(ctx, *prefixMatch.Runtime); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Rename(ctx, string(other.Spec.ID), "deadbeef"); err != nil {
+		t.Fatal(err)
+	}
+	resolved, err = m.Resolve(ctx, "deadbeef")
+	if err != nil || resolved.Spec.ID != other.Spec.ID {
+		t.Fatalf("exited ID prefix blocked active name resolve: %+v %v", resolved, err)
+	}
+	// Exited tasks older than 24h are pruned on ListWithWarnings, while recent ones remain.
+	staleTime := now.Add(-25 * time.Hour)
+	stale := nameRecord("stale")
+	stale.Runtime = &task.Runtime{SchemaVersion: 1, TaskID: stale.Spec.ID, InstanceID: instID, State: task.Exited, BrokerPID: 127, ChildPID: 128, StartedAt: &staleTime, FinishedAt: &staleTime, UpdatedAt: staleTime, ExitCode: &code}
+	if err := m.Store.Create(ctx, stale.Spec); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Store.SaveRuntime(ctx, *stale.Runtime); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := m.ListWithWarnings(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Store.Load(ctx, stale.Spec.ID); err == nil {
+		t.Fatal("stale exited task (>24h) was not pruned")
+	}
+	if _, err := m.Store.Load(ctx, exited.Spec.ID); err != nil {
+		t.Fatal("recent exited task was unexpectedly pruned")
+	}
 }
 
 func TestResolveRejectsNameThatAlsoMatchesAnotherID(t *testing.T) {

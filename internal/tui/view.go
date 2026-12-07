@@ -436,11 +436,7 @@ func (m model) View() tea.View {
 			lines = append(lines, t("loading"))
 			drawn = 1
 		} else if len(rows) == 0 {
-			key := "empty_running"
-			if m.tab == 1 {
-				key = "empty_stop"
-			}
-			lines = append(lines, t(key))
+			lines = append(lines, t("empty_running"))
 			drawn = 1
 		} else {
 			for i := start; i < min(len(rows), start+visible); i++ {

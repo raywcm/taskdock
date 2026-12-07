@@ -391,7 +391,8 @@ func (s *statusScreen) update(name string, resources *task.Resources) {
 	}
 }
 
-func (s *statusScreen) setAppearance(settings config.Settings, background color.Color) {
+// StatusBarStyle returns the ANSI SGR prefix for the TaskDock session footer.
+func StatusBarStyle(settings config.Settings, background color.Color) string {
 	style := ansi.NewStyle().Reset().Bold()
 	mode := ResolveColorMode(settings.ColorMode, background)
 	var fg, bg color.Color = ansi.White, ansi.Blue
@@ -414,9 +415,14 @@ func (s *statusScreen) setAppearance(settings config.Settings, background color.
 	if os.Getenv("NO_COLOR") == "" {
 		style = style.ForegroundColor(fg).BackgroundColor(bg)
 	}
+	return style.String()
+}
+
+func (s *statusScreen) setAppearance(settings config.Settings, background color.Color) {
+	rowStyle := StatusBarStyle(settings, background)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.rowStyle, s.dirty = style.String(), true
+	s.rowStyle, s.dirty = rowStyle, true
 }
 
 func statusText(text string) string {

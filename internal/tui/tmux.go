@@ -2,12 +2,14 @@ package tui
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/raywcm/taskdock/internal/terminal"
 	"github.com/raywcm/taskdock/internal/tmux"
 )
 
@@ -155,7 +157,7 @@ func (m model) tmuxTabKey(k string) (tea.Model, tea.Cmd) {
 			return m, m.loadTmux()
 		}
 	case "up", "down", "k", "j", "pgup", "pgdown", "home", "end":
-		height := max(1, m.height-8)
+		height := max(1, m.height-7)
 		if i := m.tmux.selectedIndex(); i >= 0 {
 			i = scrollRow(k, i, height, len(m.tmux.sessions)-1)
 			m.tmux.selected = m.tmux.sessions[i].ID
@@ -199,32 +201,78 @@ func (m model) tmuxKey(k string) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func padFooter(lines []string, height int, footer ...string) []string {
+	for len(lines) < height-len(footer) {
+		lines = append(lines, "")
+	}
+	return append(lines, footer...)
+}
+
+func (m model) tmuxStatusBar(width int) string {
+	t := m.locale().Text
+	left := "[tmux]"
+	if m.tmux.paneName != "" {
+		left += " " + safe(m.tmux.paneName)
+	}
+	left += " · " + t("mode_readonly")
+	if m.err != nil {
+		left = t("error") + ": " + safe(m.err.Error())
+	}
+	right := t("detach_hint")
+	bar := ""
+	if width > ansi.StringWidth(right)+8 {
+		bar = fit(left, width-ansi.StringWidth(right)-2) + "  " + right
+	} else if short := "[tmux] · Ctrl+Q/F12/Esc"; ansi.StringWidth(short) <= width {
+		bar = short
+	} else {
+		bar = ansi.Truncate(left, width, "…")
+	}
+	return terminal.StatusBarStyle(m.settings, m.background) + fit(bar, width) + "\x1b[0m"
+}
+
+func (m model) tmuxTabFooter(width int) []string {
+	p := m.palette()
+	detail := ""
+	if i := m.tmux.selectedIndex(); i >= 0 && i < len(m.tmux.sessions) {
+		s := m.tmux.sessions[i]
+		line := safe(s.Name) + " · tmux · " + s.ID
+		pos := fmt.Sprintf("%d / %d", i+1, len(m.tmux.sessions))
+		if width > ansi.StringWidth(pos)+8 {
+			detail = fit(line, width-ansi.StringWidth(pos)-2) + "  " + pos
+		} else {
+			detail = ansi.Truncate(line, width, "…")
+		}
+	}
+	return []string{"", p.muted.Render(detail), m.status(width)}
+}
+
 func (m model) tmuxTabView(width int) []string {
 	t, p := m.locale().Text, m.palette()
 	lines := []string{m.header(width)}
 	if m.height >= 12 {
 		lines = append(lines, "")
 	}
-	lines = append(lines, m.tabs(width), p.muted.Render(strings.Repeat("─", width)))
+	lines = append(lines, m.tabs(width), p.rule(width))
+	footer := m.tmuxTabFooter(width)
 	if m.tmux.err != nil {
-		return append(lines, p.muted.Render(safe(m.tmux.err.Error())))
+		lines = append(lines, p.muted.Render(safe(m.tmux.err.Error())))
+		return padFooter(lines, m.height, footer...)
 	}
 	if !m.tmux.loaded {
-		return append(lines, p.muted.Render(t("loading")))
+		lines = append(lines, p.muted.Render(t("loading")))
+		return padFooter(lines, m.height, footer...)
 	}
 	if len(m.tmux.sessions) == 0 {
-		return append(lines, p.muted.Render(t("empty_tmux")))
+		lines = append(lines, p.muted.Render(t("empty_tmux")))
+		return padFooter(lines, m.height, footer...)
 	}
-	available := max(1, m.height-len(lines)-2)
+	available := max(1, m.height-len(lines)-len(footer))
 	start := max(0, m.tmux.selectedIndex()-available+1)
 	for _, s := range m.tmux.sessions[start:min(len(m.tmux.sessions), start+available)] {
 		label := p.arrow(safe(s.Name)+"  "+s.ID, s.ID == m.tmux.selected)
 		lines = append(lines, ansi.Truncate(label, width, "…"))
 	}
-	for len(lines) < m.height-1 {
-		lines = append(lines, "")
-	}
-	return append(lines, m.status(width))
+	return padFooter(lines, m.height, footer...)
 }
 
 func (m model) tmuxLines(width int) []string {
@@ -236,20 +284,14 @@ func (m model) tmuxLines(width int) []string {
 			lines[0] += "  ·  " + safe(m.tmux.paneName)
 		}
 	}
-	footer := p.muted.Render(ansi.Truncate(t("detach_hint"), width, "…"))
+	footer := m.tmuxStatusBar(width)
 	if m.tmux.err != nil {
 		lines = append(lines, safe(m.tmux.err.Error()))
-		for len(lines) < m.height-1 {
-			lines = append(lines, "")
-		}
-		return append(lines, footer)
+		return padFooter(lines, m.height, footer)
 	}
 	if !m.tmux.loaded {
 		lines = append(lines, t("loading"))
-		for len(lines) < m.height-1 {
-			lines = append(lines, "")
-		}
-		return append(lines, footer)
+		return padFooter(lines, m.height, footer)
 	}
 	available := max(1, m.height-len(lines)-tmuxFooterRows)
 	if m.mode == "tmux-view" {
@@ -257,25 +299,16 @@ func (m model) tmuxLines(width int) []string {
 		for _, line := range m.tmux.lines[start:min(len(m.tmux.lines), start+available)] {
 			lines = append(lines, ansi.Cut(line, m.tmux.x, m.tmux.x+width))
 		}
-		for len(lines) < m.height-1 {
-			lines = append(lines, "")
-		}
-		return append(lines, footer)
+		return padFooter(lines, m.height, footer)
 	}
 	if len(m.tmux.sessions) == 0 {
 		lines = append(lines, t("empty_tmux"))
-		for len(lines) < m.height-1 {
-			lines = append(lines, "")
-		}
-		return append(lines, footer)
+		return padFooter(lines, m.height, footer)
 	}
 	start := max(0, m.tmux.selectedIndex()-available+1)
 	for _, s := range m.tmux.sessions[start:min(len(m.tmux.sessions), start+available)] {
 		label := p.arrow(safe(s.Name)+"  "+s.ID, s.ID == m.tmux.selected)
 		lines = append(lines, ansi.Truncate(label, width, "…"))
 	}
-	for len(lines) < m.height-1 {
-		lines = append(lines, "")
-	}
-	return append(lines, footer)
+	return padFooter(lines, m.height, footer)
 }

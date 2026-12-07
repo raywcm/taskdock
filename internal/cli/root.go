@@ -219,7 +219,7 @@ func NewRoot() *cobra.Command {
 			}
 			r = m.Observe(cmd.Context(), r)
 			if r.Health != "online" || r.Runtime == nil || r.Runtime.State != task.Running {
-				return errors.New("session is not running; use another name or inspect its history")
+				return errors.New("session is not running; use another name or inspect its logs")
 			}
 		}
 		if newJSON {
@@ -324,7 +324,7 @@ func NewRoot() *cobra.Command {
 	}}
 	rename.Flags().StringVarP(&renameTarget, "target", "t", "", "target session name or ID")
 	root.AddCommand(rename)
-	remove := &cobra.Command{Use: "delete TASK", Short: "Delete a stopped or dead task and its history", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+	remove := &cobra.Command{Use: "delete TASK", Short: "Delete a stopped or dead task and its logs", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		m, err := open()
 		if err != nil {
 			return err
@@ -351,7 +351,7 @@ func NewRoot() *cobra.Command {
 	has.Flags().StringVarP(&hasTarget, "target", "t", "", "target session name or ID")
 	root.AddCommand(has)
 	var killTarget string
-	kill := &cobra.Command{Use: "kill-session [SESSION]", Short: "Stop a session and delete its history", Args: targetArgs(&killTarget, 0), RunE: func(cmd *cobra.Command, args []string) error {
+	kill := &cobra.Command{Use: "kill-session [SESSION]", Short: "Stop and delete a session", Args: targetArgs(&killTarget, 0), RunE: func(cmd *cobra.Command, args []string) error {
 		m, err := open()
 		if err != nil {
 			return err

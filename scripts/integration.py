@@ -509,7 +509,7 @@ def test_tui(h):
             created=ui.show('tui-created')['spec']['id']
             os.write(fd,b'printf "TUI-OK\\n"\r')
             assert b'TUI-OK' in drain(fd,.3)
-            os.write(fd,b'\x11');wait_output(fd,b'TaskDock')
+            os.write(fd,b'\x11');wait_output(fd,b'Memory')
             os.write(fd,b'\x1bOQ');drain(fd)
             os.write(fd,b'\x01\x0btui-renamed\r');drain(fd,.3)
             until(lambda:ui.show(created)['spec']['name']=='tui-renamed')

@@ -66,3 +66,21 @@ func TestShadowScreenSmallChunkFloodStaysLinear(t *testing.T) {
 		t.Fatalf("expected final marker after 18 MiB flood, got %q", snap)
 	}
 }
+
+func TestShadowScreenShrinkBeforeAttachSnapshotFitsSmallViewport(t *testing.T) {
+	s := newShadowScreen(task.Size{Rows: 40, Cols: 120})
+	defer s.Close()
+
+	s.Write([]byte("\x1b[?1049h\x1b[1;1H" + strings.Repeat("=", 120) + "\x1b[40;1H" + strings.Repeat("-", 120) + "\x1b[40;90H"))
+	s.Resize(task.Size{Rows: 24, Cols: 80})
+	snap := string(s.AttachSnapshot())
+	if strings.Contains(snap, "\x1b[40;") || strings.Contains(snap, "\x1b[25;") {
+		t.Fatalf("shrunk snapshot exceeded 24 rows: %q", snap)
+	}
+	if strings.Contains(snap, strings.Repeat("=", 81)) || strings.Contains(snap, strings.Repeat("-", 81)) {
+		t.Fatalf("shrunk snapshot exceeded 80 columns: %q", snap)
+	}
+	if !strings.Contains(snap, "\x1b[24;") {
+		t.Fatalf("expected cursor clamped inside 24 rows, got %q", snap)
+	}
+}

@@ -329,16 +329,24 @@ func (s *server) accept(listener *net.UnixListener) {
 		}()
 	}
 }
+func (s *server) applyResize(size task.Size, notify bool) error {
+	if err := s.process.Resize(size); err != nil {
+		return err
+	}
+	s.size = size
+	s.shadow.Resize(size)
+	if notify {
+		s.hub.NotifySize()
+	}
+	return nil
+}
+
 func (s *server) detach(sub *broker.Subscription) {
 	s.attachMu.Lock()
 	defer s.attachMu.Unlock()
 	s.hub.Detach(sub)
 	if effective, ok := s.hub.EffectiveSize(); ok && effective != s.size {
-		if s.process.Resize(effective) == nil {
-			s.size = effective
-			s.shadow.Resize(effective)
-			s.hub.NotifySize()
-		}
+		_ = s.applyResize(effective, true)
 	}
 }
 func (s *server) serve(conn *net.UnixConn) {
@@ -389,6 +397,27 @@ func (s *server) serve(conn *net.UnixConn) {
 			reject("invalid_request", errors.New("attach requires terminal size"))
 			return
 		}
+		effective, hasSize, prepErr := s.hub.PrepareAttachSize(mode, *hello.Size)
+		if prepErr != nil {
+			s.attachMu.Unlock()
+			code := "busy"
+			if errors.Is(prepErr, broker.ErrClosed) {
+				code = "internal"
+			} else if !errors.Is(prepErr, broker.ErrBusy) {
+				code = "invalid_request"
+			}
+			reject(code, prepErr)
+			return
+		}
+		// Resize the PTY and shadow screen before attaching so initial snapshots
+		// match the smallest active writer rather than a larger prior terminal.
+		if hasSize && effective != s.size {
+			if err = s.applyResize(effective, false); err != nil {
+				s.attachMu.Unlock()
+				reject("internal", err)
+				return
+			}
+		}
 		sub, err = s.hub.AttachModeWithSnapshot(mode, modern, hello.Snapshot)
 		if err != nil {
 			s.attachMu.Unlock()
@@ -396,15 +425,12 @@ func (s *server) serve(conn *net.UnixConn) {
 			return
 		}
 		defer s.detach(sub)
-		if effective, ok := s.hub.SetSize(sub, *hello.Size); ok && effective != s.size {
-			if err = s.process.Resize(effective); err != nil {
+		if effectiveAfter, ok := s.hub.SetSize(sub, *hello.Size); ok && effectiveAfter != s.size {
+			if err = s.applyResize(effectiveAfter, true); err != nil {
 				s.attachMu.Unlock()
 				reject("internal", err)
 				return
 			}
-			s.size = effective
-			s.shadow.Resize(effective)
-			s.hub.NotifySize()
 		}
 	}
 	replay := "none"
@@ -580,12 +606,7 @@ func (s *server) serve(conn *net.UnixConn) {
 			allowed := s.hub.CanInput(sub)
 			if allowed {
 				if effective, ok := s.hub.SetSize(sub, size); ok && effective != s.size {
-					err = s.process.Resize(effective)
-					if err == nil {
-						s.size = effective
-						s.shadow.Resize(effective)
-						s.hub.NotifySize()
-					}
+					err = s.applyResize(effective, true)
 				}
 			}
 			s.attachMu.Unlock()

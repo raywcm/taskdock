@@ -222,6 +222,56 @@ def check_shared_smallest_window_and_title(h):
     print("PASS smallest-writer sizing, read-only isolation, live OSC 2 shared title, and size restoration on detach", flush=True)
 
 
+def check_small_join_snapshot_resizes_first(h):
+    # Ensure a smaller writer joining an existing large alt-screen session does not
+    # receive a pre-resize 40x120 snapshot that wraps onto its 24x80 viewport.
+    script = r"""
+import os, tty, signal
+tty.setraw(0)
+full = [True]
+def paint(*a):
+    s = os.get_terminal_size(0)
+    if full[0]:
+        full[0] = False
+        out = "\x1b[?1049h\x1b[2J\x1b[1;1HHDR:" + f"{s.lines}x{s.columns} " + ("=" * max(0, s.columns - 14))
+        out += f"\x1b[{s.lines};1HFTR:{s.lines}x{s.columns} " + ("-" * max(0, s.columns - 14))
+        os.write(1, out.encode())
+    else:
+        os.write(1, f"\x1b[1;1HHDR:{s.lines}x{s.columns}\x1b[K\x1b[{s.lines};1HFTR:{s.lines}x{s.columns}\x1b[K".encode())
+signal.signal(signal.SIGWINCH, paint)
+paint()
+while True:
+    p = os.read(0, 1024)
+    if not p:
+        break
+    if p == b"R":
+        full[0] = True
+        paint()
+"""
+    ref = h.create("small-snap", sys.executable, "-c", script)
+    until(lambda: b"HDR:" in h.cli("logs", ref, "--raw").stdout)
+    p1, f1 = h.spawn_tty("attach", ref)
+    t1 = Terminal(120, 40)
+    resize(p1, f1, t1, 40, 120)
+    os.write(f1, b"R")
+    wait_view(f1, t1, lambda s: "FTR:40x120" in s)
+
+    p2, f2 = h.spawn_tty("attach", ref)
+    t2 = Terminal(80, 24)
+    wait_view(f2, t2, lambda s: "FTR:24x80" in s)
+    assert t2.display[0].startswith("HDR:24x80"), t2.display[0]
+    assert t2.display[23].startswith("FTR:24x80"), t2.display[22:24]
+    assert not t2.display[22].strip(), t2.display[22]
+
+    os.write(f2, b"\x11")
+    assert h.join(p2) == 0
+    os.write(f1, b"\x11")
+    assert h.join(p1) == 0
+    h.cli("stop", ref)
+    h.cli("delete", ref)
+    print("PASS small-window join resizes shadow snapshot before rendering onto 24x80", flush=True)
+
+
 def main():
     binary = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "bin/tdock").resolve()
     with tempfile.TemporaryDirectory(prefix="tdock-native-") as root:
@@ -232,6 +282,7 @@ def main():
             check_shell_prompt_prefix(h)
             check_overflow_self_healing(h)
             check_shared_smallest_window_and_title(h)
+            check_small_join_snapshot_resizes_first(h)
         finally:
             h.cleanup()
 

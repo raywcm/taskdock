@@ -226,6 +226,35 @@ func (h *Hub) OwnsSize(s *Subscription) bool {
 	return s != nil && h.owner == s
 }
 
+// PrepareAttachSize validates attachment eligibility and returns the effective
+// writer viewport size if a connection joins with size. It must be called with
+// broker attachment serialization held before resizing the PTY and attaching.
+func (h *Hub) PrepareAttachSize(mode string, size task.Size) (task.Size, bool, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return task.Size{}, false, ErrClosed
+	}
+	if !protocol.ValidAttachMode(mode) {
+		return task.Size{}, false, errors.New("invalid attachment mode")
+	}
+	if mode == protocol.AttachExclusive && h.owner != nil {
+		return task.Size{}, false, ErrBusy
+	}
+	if mode == protocol.AttachReadOnly || size.Validate() != nil {
+		eff, ok := h.effectiveSizeLocked()
+		return eff, ok, nil
+	}
+	minSize := size
+	if mode != protocol.AttachTakeover {
+		if existing, ok := h.effectiveSizeLocked(); ok {
+			minSize.Rows = min(minSize.Rows, existing.Rows)
+			minSize.Cols = min(minSize.Cols, existing.Cols)
+		}
+	}
+	return minSize, true, nil
+}
+
 // SetSize records a writable subscriber's viewport size and returns the
 // minimum dimensions across all active writers.
 func (h *Hub) SetSize(s *Subscription, size task.Size) (task.Size, bool) {

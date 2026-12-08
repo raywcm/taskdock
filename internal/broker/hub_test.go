@@ -313,3 +313,29 @@ func TestOverflowResyncKeepsSnapshotSubscriberAlive(t *testing.T) {
 	}
 	h.Close()
 }
+
+func TestPrepareAttachSizeHonorsModeAndExistingWriters(t *testing.T) {
+	var h Hub
+	large, err := h.AttachMode(protocol.AttachShared, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.SetSize(large, task.Size{Rows: 40, Cols: 120})
+
+	eff, ok, err := h.PrepareAttachSize(protocol.AttachShared, task.Size{Rows: 24, Cols: 80})
+	if err != nil || !ok || eff != (task.Size{Rows: 24, Cols: 80}) {
+		t.Fatalf("shared smaller join got (%+v, %v, %v), want (24x80, true, nil)", eff, ok, err)
+	}
+	eff, ok, err = h.PrepareAttachSize(protocol.AttachReadOnly, task.Size{Rows: 10, Cols: 30})
+	if err != nil || !ok || eff != (task.Size{Rows: 40, Cols: 120}) {
+		t.Fatalf("readonly join should preserve 40x120, got (%+v, %v, %v)", eff, ok, err)
+	}
+	if _, _, err := h.PrepareAttachSize(protocol.AttachExclusive, task.Size{Rows: 24, Cols: 80}); !errors.Is(err, ErrBusy) {
+		t.Fatalf("exclusive while owned got err=%v, want ErrBusy", err)
+	}
+	eff, ok, err = h.PrepareAttachSize(protocol.AttachTakeover, task.Size{Rows: 24, Cols: 80})
+	if err != nil || !ok || eff != (task.Size{Rows: 24, Cols: 80}) {
+		t.Fatalf("takeover should use taker size 24x80, got (%+v, %v, %v)", eff, ok, err)
+	}
+	h.Close()
+}

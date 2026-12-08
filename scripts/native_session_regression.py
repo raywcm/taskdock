@@ -96,7 +96,24 @@ def check_env_and_indicators(h):
         detach_out = bytearray()
         assert h.join(pid2, on_output=detach_out.extend) == 0
         assert b"\x1b[23;2t" in detach_out, detach_out
+        assert b"\x1b[?1049l" not in detach_out, detach_out
         assert b"Detached" in detach_out, detach_out
+
+        # Repeated TUI enter/detach on a main-screen task must not emit ?1049l
+        # (which jumps cursor back) or pollute the outer shell with Detached lines.
+        tui_pid, tui_fd = h.spawn_tty()
+        tui_term = Terminal()
+        tui_term.feed(b"OUTER-LINE-0\r\n")
+        wait_view(tui_fd, tui_term, lambda s: "native-env" in s and "Memory" in s)
+        for _ in range(3):
+            os.write(tui_fd, b"\r")
+            wait_view(tui_fd, tui_term, lambda s: "NAME=native-env" in s and "Ctrl+Q" in s)
+            os.write(tui_fd, b"\x11")
+            wait_view(tui_fd, tui_term, lambda s: "native-env" in s and "Memory" in s)
+        os.write(tui_fd, b"q")
+        assert h.join(tui_pid, on_output=tui_term.feed) == 0
+        main_text = "\n".join(tui_term.main.display)
+        assert "Detached" not in main_text, main_text
         h.cli("stop", ref)
         h.cli("delete", ref)
     finally:

@@ -278,8 +278,8 @@ def test_attach(h):
     assert h.join(pid2) == 0
     os.write(fd, b'\x11')
     end = wait_output(fd, b'\x1b[23;2t')
-    assert b'\x1b[?1049l' in end and b'\x1b[?25h' in end
-    assert end.rfind(b'\x1b[23;2t') > end.rfind(b'\x1b[?1049l'), end
+    assert b'\x1b[?1049l' not in end and b'\x1b[?25h' in end, end
+    assert end.rfind(b'\x1b[23;2t') > end.rfind(b'\x1b[?25h'), end
     # Slave termios are visible from the master after attach restores them.
     restored = termios.tcgetattr(fd)
     assert restored[3] & termios.ICANON and restored[3] & termios.ECHO, (initial_state, restored)

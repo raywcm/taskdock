@@ -15,6 +15,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/charmbracelet/x/ansi"
+	"github.com/charmbracelet/x/ansi/parser"
 	"github.com/raywcm/taskdock/internal/config"
 	"github.com/raywcm/taskdock/internal/i18n"
 	"github.com/raywcm/taskdock/internal/ipc"
@@ -37,6 +39,7 @@ var ErrConnect = errors.New("could not attach to broker")
 type AttachOptions struct {
 	NoEscape bool
 	NoStatus bool // Retained for CLI flag compatibility; native forwarding is always used.
+	FromTUI  bool
 	Mode     string
 }
 
@@ -119,6 +122,7 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 	var result AttachResult
 	var submittedInput bool
 	titleActive := false
+	altTracker := newAltScreenTracker()
 	err = WithRaw(tty, func() error {
 		attachCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
@@ -165,7 +169,9 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 		var pending []Incoming
 		if restore != nil {
 			if session.Welcome.Replay != "initial" {
-				if err := writeTTY(attachCtx, fd, []byte(restore.prefix())); err != nil {
+				prefix := []byte(restore.prefix())
+				altTracker.Feed(prefix)
+				if err := writeTTY(attachCtx, fd, prefix); err != nil {
 					return err
 				}
 			}
@@ -248,6 +254,7 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 				frame := next.Frame
 				switch frame.Kind {
 				case protocol.Output:
+					altTracker.Feed(frame.Payload)
 					if err := writeTTY(attachCtx, fd, frame.Payload); err != nil {
 						events <- event{err: err}
 						return
@@ -345,13 +352,15 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 	})
 	result.submittedInput = submittedInput
 	// termios restoration must precede this ANSI cleanup. TUI will start only after
-	// all readers exit. These cover common app modes without parsing live output.
-	cleanupErr := ResetModes(output)
+	// all readers exit. Only emit ?1049l when the attached session actually left
+	// the terminal in alternate screen; emitting ?1049l on the main screen triggers
+	// DECRC in xterm-compatible terminals and jumps the cursor back up into history.
+	cleanupErr := resetModes(output, altTracker.Active())
 	if titleActive {
 		_, titleErr := io.WriteString(output, restoreWindowTitle)
 		cleanupErr = errors.Join(cleanupErr, titleErr)
 	}
-	if result.Detached {
+	if result.Detached && !options.FromTUI {
 		_, detachErr := io.WriteString(output, identity.detached(locale))
 		cleanupErr = errors.Join(cleanupErr, detachErr)
 	}
@@ -359,8 +368,81 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 }
 
 func ResetModes(output io.Writer) error {
-	_, err := io.WriteString(output, "\x1b[0m\x1b[?9l\x1b[?1000l\x1b[?1001l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l\x1b[?1004l\x1b[?2004l\x1b[?1l\x1b>\x1b[4l\x1b[?7h\x1b[<u\x1b[>4;0m\x1b[?1049l\x1b[0 q\x1b[?25h")
+	return resetModes(output, true)
+}
+
+func resetModes(output io.Writer, leaveAltScreen bool) error {
+	seq := "\x1b[0m\x1b[?9l\x1b[?1000l\x1b[?1001l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l\x1b[?1004l\x1b[?2004l\x1b[?1l\x1b>\x1b[4l\x1b[?7h\x1b[<u\x1b[>4;0m"
+	if leaveAltScreen {
+		seq += "\x1b[?1049l"
+	}
+	seq += "\x1b[0 q\x1b[?25h"
+	_, err := io.WriteString(output, seq)
 	return err
+}
+
+// altScreenTracker passively observes outgoing session bytes to track whether
+// the terminal is currently in an alternate screen buffer without altering output.
+type altScreenTracker struct {
+	mu     sync.Mutex
+	parser *ansi.Parser
+	active bool
+}
+
+func newAltScreenTracker() *altScreenTracker {
+	t := &altScreenTracker{}
+	p := ansi.NewParser()
+	p.SetDataSize(1)
+	p.SetHandler(ansi.Handler{
+		HandleEsc: func(cmd ansi.Cmd) {
+			if cmd.Prefix() == 0 && cmd.Intermediate() == 0 && cmd.Final() == 'c' {
+				t.active = false
+			}
+		},
+		HandleCsi: func(cmd ansi.Cmd, params ansi.Params) {
+			if cmd.Prefix() != '?' || cmd.Intermediate() != 0 || (cmd.Final() != 'h' && cmd.Final() != 'l') {
+				return
+			}
+			set := cmd.Final() == 'h'
+			params.ForEach(0, func(_ int, mode int, more bool) {
+				if more {
+					return
+				}
+				if mode == 47 || mode == 1047 || mode == 1049 {
+					t.active = set
+				}
+			})
+		},
+	})
+	t.parser = p
+	return t
+}
+
+func (t *altScreenTracker) Feed(p []byte) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for i := 0; i < len(p); {
+		if t.parser.State() == parser.GroundState {
+			esc := bytes.IndexByte(p[i:], 0x1b)
+			csi := bytes.IndexByte(p[i:], 0x9b)
+			next := esc
+			if csi >= 0 && (next < 0 || csi < next) {
+				next = csi
+			}
+			if next < 0 {
+				return
+			}
+			i += next
+		}
+		t.parser.Advance(p[i])
+		i++
+	}
+}
+
+func (t *altScreenTracker) Active() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.active
 }
 
 // Bounded native waits allow cancellation without closing the descriptor

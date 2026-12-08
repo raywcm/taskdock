@@ -68,9 +68,9 @@ func (i identity) titleForMode(label string) string {
 }
 
 func (i identity) banner() string {
-	return "\r\n\x1b[2m" + i.line + "\x1b[0m\r\n"
+	return "\r\n\x1b[2m" + i.line + "\x1b[0m\x1b[K\r\n"
 }
 
 func (i identity) detached(locale i18n.Locale) string {
-	return "\r\n\x1b[2m" + i.baseTitle + " · " + locale.Text("detach_notice") + "\x1b[0m\r\n"
+	return "\r\n\x1b[2m" + i.baseTitle + " · " + locale.Text("detach_notice") + "\x1b[0m\x1b[K\r\n"
 }

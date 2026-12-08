@@ -391,6 +391,7 @@ func (s *shadowScreen) renderLocked(fullReset bool) []byte {
 			b.WriteString("\r\n")
 		}
 		b.WriteString(rows[y])
+		b.WriteString("\x1b[K")
 	}
 	if curY < endRow {
 		fmt.Fprintf(&b, "\x1b[%dA", endRow-curY)

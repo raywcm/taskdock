@@ -82,7 +82,7 @@ func NewRoot() *cobra.Command {
 						notice = errors.New("task has not started")
 						continue
 					}
-					_, err = terminal.AttachWithOptions(cmd.Context(), manager.Store.Root(), r, input, output, terminal.AttachOptions{Mode: action.Mode, NoStatus: noStatus})
+					_, err = terminal.AttachWithOptions(cmd.Context(), manager.Store.Root(), r, input, output, terminal.AttachOptions{Mode: action.Mode, NoStatus: noStatus, FromTUI: true})
 					if err != nil {
 						notice = fmt.Errorf("attach: %w", err)
 						var remote *ipc.RemoteError
@@ -104,7 +104,7 @@ func NewRoot() *cobra.Command {
 						continue
 					}
 					viewState = tui.State{Tab: "running", Selected: r.Spec.ID}
-					_, notice = attachCreated(cmd.Context(), manager, r, input, output, noStatus)
+					_, notice = attachCreated(cmd.Context(), manager, r, input, output, noStatus, true)
 				case "agents":
 					executable := agentctlPath()
 					if executable == "" {
@@ -116,7 +116,7 @@ func NewRoot() *cobra.Command {
 						notice = err
 						continue
 					}
-					_, err = terminal.AttachWithOptions(cmd.Context(), manager.Store.Root(), r, input, output, terminal.AttachOptions{Mode: protocol.AttachShared})
+					_, err = terminal.AttachWithOptions(cmd.Context(), manager.Store.Root(), r, input, output, terminal.AttachOptions{Mode: protocol.AttachShared, FromTUI: true})
 					if err != nil {
 						notice = fmt.Errorf("agents: %w", err)
 					}
@@ -247,7 +247,7 @@ func NewRoot() *cobra.Command {
 		if r.Runtime == nil {
 			return errors.New("broker did not write runtime state")
 		}
-		result, err := attachCreated(cmd.Context(), m, r, input, output, noStatus)
+		result, err := attachCreated(cmd.Context(), m, r, input, output, noStatus, false)
 		if err == nil && result.ExitCode != 0 {
 			return &ExitError{result.ExitCode}
 		}
@@ -481,7 +481,7 @@ func workingDir() string {
 	return dir
 }
 
-func attachCreated(ctx context.Context, m *service.Manager, r task.Record, input, output *os.File, noStatus bool) (terminal.AttachResult, error) {
+func attachCreated(ctx context.Context, m *service.Manager, r task.Record, input, output *os.File, noStatus, fromTUI bool) (terminal.AttachResult, error) {
 	showFinished := func(r task.Record) (terminal.AttachResult, error) {
 		data, err := m.Logs(ctx, string(r.Spec.ID), true, 0)
 		if err != nil {
@@ -502,7 +502,7 @@ func attachCreated(ctx context.Context, m *service.Manager, r task.Record, input
 	if r.Runtime != nil && (r.Runtime.State == task.Exited || r.Runtime.State == task.Failed) {
 		return showFinished(r)
 	}
-	result, err := terminal.AttachWithOptions(ctx, m.Store.Root(), r, input, output, terminal.AttachOptions{NoStatus: noStatus})
+	result, err := terminal.AttachWithOptions(ctx, m.Store.Root(), r, input, output, terminal.AttachOptions{NoStatus: noStatus, FromTUI: fromTUI})
 	if errors.Is(err, terminal.ErrConnect) {
 		latest, loadErr := m.Store.Load(ctx, r.Spec.ID)
 		if loadErr == nil && latest.Runtime != nil && (latest.Runtime.State == task.Exited || latest.Runtime.State == task.Failed) {

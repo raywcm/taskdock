@@ -67,6 +67,10 @@ type loaded struct {
 	generation uint64
 }
 type changed struct{ err error }
+type stopFinished struct {
+	id  task.ID
+	err error
+}
 type saved struct {
 	settings config.Settings
 	err      error
@@ -97,6 +101,7 @@ type model struct {
 	quitting                             bool
 	input                                textinput.Model
 	busy, loading                        bool
+	stopping                             map[task.ID]bool
 	settings, draft                      config.Settings
 	settingRow                           int
 	settingsEditing                      bool
@@ -169,7 +174,8 @@ func (m model) locale() i18n.Locale {
 func active(r task.Record) bool {
 	return r.Runtime != nil && (r.Runtime.State == task.Running || r.Runtime.State == task.Starting || r.Runtime.State == task.Stopping)
 }
-func (m model) tooSmall() bool { return m.width < 26 || m.height < 9 }
+func (m model) isStopping(id task.ID) bool { return m.stopping[id] }
+func (m model) tooSmall() bool             { return m.width < 26 || m.height < 9 }
 
 func (m model) rows(tab int) []task.Record {
 	if tab != tabRunning {
@@ -366,6 +372,12 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.err = nil
 		}
 		return m, m.startLoad()
+	case stopFinished:
+		delete(m.stopping, msg.id)
+		if msg.err != nil {
+			m.err = msg.err
+		}
+		return m, m.startLoad()
 	case saved:
 		m.busy = false
 		m.err = msg.err
@@ -502,8 +514,16 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			id := m.target
-			m.busy = true
-			return m, func() tea.Msg { return changed{m.catalog.Stop(m.ctx, string(id))} }
+			if m.stopping == nil {
+				m.stopping = make(map[task.ID]bool)
+			}
+			m.stopping[id] = true
+			m.err = nil
+			m.message = ""
+			// Decouple from TUI lifetime once confirmed so attaching to another
+			// task or quitting does not cancel an in-flight stop request.
+			stopCtx := context.WithoutCancel(m.ctx)
+			return m, func() tea.Msg { return stopFinished{id: id, err: m.catalog.Stop(stopCtx, string(id))} }
 		}
 		if m.mode == "name-conflict" {
 			yes, done := m.confirmKey(k)
@@ -629,6 +649,10 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					return m, nil
 				}
 				if !active(r) {
+					return m, nil
+				}
+				if m.isStopping(r.Spec.ID) {
+					m.message = m.locale().Text("stopping") + "…"
 					return m, nil
 				}
 				m.mode = "stop"

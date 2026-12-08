@@ -221,6 +221,8 @@ func (m model) detail(width int) string {
 	}
 	if r.Health == "unreachable" {
 		state = "unreachable"
+	} else if m.isStopping(r.Spec.ID) && (r.Runtime == nil || !r.Runtime.State.Finished()) {
+		state = string(task.Stopping)
 	}
 	command := ""
 	if len(r.Spec.Command) > 0 {
@@ -251,7 +253,13 @@ func (m model) status(width int) string {
 	if m.busy {
 		return m.locale().Text("working")
 	}
-	return ansi.Truncate(m.message, width, "…")
+	if m.message != "" {
+		return ansi.Truncate(m.message, width, "…")
+	}
+	if len(m.stopping) > 0 {
+		return ansi.Truncate(m.locale().Text("stopping")+"…", width, "…")
+	}
+	return ""
 }
 func (m model) footer(width int) []string {
 	p := m.palette()

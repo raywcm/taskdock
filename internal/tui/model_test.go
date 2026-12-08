@@ -102,6 +102,25 @@ func press(m model, code rune) (model, tea.Cmd) {
 	next, cmd := m.Update(tea.KeyPressMsg{Code: code})
 	return next.(model), cmd
 }
+func runCmd(cmd tea.Cmd) tea.Msg {
+	if cmd == nil {
+		return nil
+	}
+	msg := cmd()
+	if batch, ok := msg.(tea.BatchMsg); ok {
+		var result tea.Msg
+		for _, nested := range batch {
+			if m := runCmd(nested); m != nil {
+				if _, isStop := m.(stopFinished); isStop || result == nil {
+					result = m
+				}
+			}
+		}
+		return result
+	}
+	return msg
+}
+
 func noAction(t *testing.T, cmd tea.Cmd) {
 	t.Helper()
 	if cmd == nil {
@@ -112,7 +131,7 @@ func noAction(t *testing.T, cmd tea.Cmd) {
 		for _, nested := range msg {
 			noAction(t, nested)
 		}
-	case changed, saved, checkedName, tea.QuitMsg:
+	case changed, stopFinished, saved, checkedName, tea.QuitMsg:
 		t.Fatalf("confirmation scheduled an application action: %T", msg)
 	}
 }
@@ -225,7 +244,7 @@ func TestStopAndDeleteTabs(t *testing.T) {
 	if cmd == nil {
 		t.Fatal("missing stop action")
 	}
-	cmd()
+	runCmd(cmd)
 	if m.catalog.(*fakeBackend).stopped != m.tasks[0].Spec.ID {
 		t.Fatal("stopped the wrong task")
 	}
@@ -251,7 +270,7 @@ func TestUnreachableRunningSessionCanBeStoppedWithConfirmation(t *testing.T) {
 	if cmd == nil {
 		t.Fatal("confirmed Stop did not reach the backend")
 	}
-	cmd()
+	runCmd(cmd)
 	if m.catalog.(*fakeBackend).stopped != id {
 		t.Fatal("stopped the wrong unreachable session")
 	}
@@ -292,18 +311,67 @@ func TestStopConfirmationKeepsOriginalTargetAcrossRefresh(t *testing.T) {
 		t.Fatal("confirmation no longer identifies the original target")
 	}
 	m, cmd := press(m, 'y')
-	if cmd == nil || !m.busy || m.mode != "" {
-		t.Fatal("confirmation did not schedule stop")
+	if cmd == nil || m.busy || !m.isStopping(original.Spec.ID) || m.mode != "" {
+		t.Fatal("confirmation did not schedule non-blocking per-task stop")
 	}
-	msg := cmd()
+	msg := runCmd(cmd)
 	f := m.catalog.(*fakeBackend)
 	if f.stopped != original.Spec.ID || f.deleted != "" {
 		t.Fatal("confirmation stopped the wrong session or deleted its history")
 	}
 	next, _ = m.Update(msg)
 	m = next.(model)
-	if m.busy {
+	if m.isStopping(original.Spec.ID) || m.busy {
 		t.Fatal("stop did not finish")
+	}
+	m.cancelLoad()
+}
+
+func TestStopAllowsConcurrentOperationsOnOtherTasks(t *testing.T) {
+	m := readyModel(t)
+	first := m.tasks[0]
+	second := m.tasks[1]
+	m, _ = press(m, 's')
+	m, cmd := press(m, 'y')
+	if cmd == nil || !m.isStopping(first.Spec.ID) || m.busy {
+		t.Fatal("expected first task stopping without global busy lock")
+	}
+	// Duplicate stop on the already-stopping task is ignored cleanly.
+	m, dupCmd := press(m, 's')
+	noAction(t, dupCmd)
+	if m.mode == "stop" {
+		t.Fatal("should not reopen stop confirmation while task is already stopping")
+	}
+	// Other tasks remain fully operable: select second task and open stop or attach.
+	m, _ = press(m, tea.KeyDown)
+	m, _ = press(m, 's')
+	if m.mode != "stop" || m.target != second.Spec.ID {
+		t.Fatalf("could not operate on second task while first was stopping: mode=%q target=%s", m.mode, m.target)
+	}
+	m, cmd2 := press(m, 'y')
+	if cmd2 == nil || !m.isStopping(second.Spec.ID) {
+		t.Fatal("could not confirm stop on second task concurrently")
+	}
+	// Tab navigation and attaching to another task also remain available.
+	m, _ = press(m, tea.KeyRight)
+	if m.tab != tabSettings {
+		t.Fatal("could not switch tabs while stops are pending")
+	}
+	m, _ = press(m, tea.KeyLeft)
+	m, attachCmd := press(m, tea.KeyEnter)
+	if attachCmd == nil || m.selected.Kind != "attach" || m.selected.ID != second.Spec.ID {
+		t.Fatalf("could not attach while stop was in flight: %+v", m.selected)
+	}
+	// Completing first stop removes only first ID from stopping set.
+	next, _ := m.Update(stopFinished{id: first.Spec.ID})
+	m = next.(model)
+	if m.isStopping(first.Spec.ID) || !m.isStopping(second.Spec.ID) {
+		t.Fatalf("unexpected stopping set after first completion: %+v", m.stopping)
+	}
+	next, _ = m.Update(stopFinished{id: second.Spec.ID})
+	m = next.(model)
+	if len(m.stopping) != 0 {
+		t.Fatalf("expected stopping set empty, got %+v", m.stopping)
 	}
 	m.cancelLoad()
 }
@@ -657,7 +725,7 @@ func TestConfirmationButtonsDefaultCancelAndCanSelectAction(t *testing.T) {
 	if cmd == nil {
 		t.Fatal("Enter did not activate the selected button")
 	}
-	cmd()
+	runCmd(cmd)
 	if m.catalog.(*fakeBackend).stopped != m.tasks[0].Spec.ID {
 		t.Fatal("confirmed the wrong session")
 	}

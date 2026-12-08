@@ -11,7 +11,7 @@ import sys
 import tempfile
 import time
 
-from integration import Harness,drain
+from integration import Harness, drain, until
 from screen_regression import Terminal
 
 
@@ -125,8 +125,28 @@ def main():
                     os.write(fd,b'y');h.finished(live)
                     wait_view(fd,terminal,lambda text:'live-work' not in text)
                 os.write(fd,b'q');drain(fd);assert h.join(pid)==0
+            # Stopping a slow-exiting session must not block operating other sessions.
+            h.cli('settings','set','language','en')
+            slow=h.create('slow-stop',sys.executable,'-c','import signal,time; signal.signal(signal.SIGTERM,lambda *a: None); print("SLOW-READY",flush=True); time.sleep(60)')
+            other=h.create('fast-other',sys.executable,'-c','print("OTHER-READY",flush=True); import sys; sys.stdin.read()')
+            until(lambda:b'SLOW-READY' in h.cli('logs',slow).stdout and b'OTHER-READY' in h.cli('logs',other).stdout)
+            pid,fd=h.spawn_tty();terminal=Terminal()
+            wait_view(fd,terminal,lambda text:'slow-stop' in text and 'fast-other' in text)
+            slow_row=next(i for i,l in enumerate(terminal.display) if '● slow-stop' in l)
+            other_row=next(i for i,l in enumerate(terminal.display) if '● fast-other' in l)
+            if not any('slow-stop · ' in l for l in terminal.display):
+                os.write(fd,b'\x1b[A' if slow_row<other_row else b'\x1b[B')
+                wait_view(fd,terminal,lambda text:'slow-stop · ' in text)
+            os.write(fd,b's');wait_view(fd,terminal,lambda text:'Stop this session' in text)
+            os.write(fd,b'y')
+            wait_view(fd,terminal,lambda text:'Stop this session' not in text and 'Stopping' in text)
+            os.write(fd,(b'\x1b[B' if other_row>slow_row else b'\x1b[A')+b'\r')
+            wait_view(fd,terminal,lambda text:'OTHER-READY' in text,timeout=2.5)
+            os.write(fd,b'\x11');wait_view(fd,terminal,lambda text:'fast-other' in text)
+            os.write(fd,b'q');drain(fd);assert h.join(pid)==0
+            h.cli('stop',other);h.finished(slow)
             print('PASS TaskDock/version, single-line arrow selection, short ID, sampled child CPU/RSS, tab filtering, F1/? help, F5 refresh, three-tab navigation/settings editor, one-line shortcuts, five languages, no metrics explanation, saved retention policy and default tab')
-            print('PASS five-language stop confirmation with name/ID, Enter cancellation protects process, explicit y stops')
+            print('PASS five-language stop confirmation with name/ID, Enter cancellation protects process, explicit y stops, and stop does not block other tasks')
         finally:h.cleanup()
 
 if __name__=='__main__':main()

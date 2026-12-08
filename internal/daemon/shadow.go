@@ -17,6 +17,11 @@ import (
 
 const maxShadowPending = 256 * 1024
 
+type shadowResizeOp struct {
+	bytes []byte
+	size  task.Size
+}
+
 type shadowRing struct {
 	buf  []byte
 	head int
@@ -111,6 +116,8 @@ type shadowScreen struct {
 	mu           sync.Mutex
 	parser       *ansi.Parser
 	pending      shadowRing
+	resizeOps    []shadowResizeOp
+	opsBytes     int
 	wake         chan struct{}
 	stop         chan struct{}
 	workerDone   chan struct{}
@@ -174,11 +181,32 @@ func (s *shadowScreen) runWorker() {
 
 func (s *shadowScreen) flushPendingLocked() {
 	s.mu.Lock()
+	ops := s.resizeOps
+	s.resizeOps = nil
+	s.opsBytes = 0
 	chunk := s.pending.take()
 	s.mu.Unlock()
-	if len(chunk) > 0 && !s.closing.Load() {
+	if s.closing.Load() {
+		return
+	}
+	for _, op := range ops {
+		if len(op.bytes) > 0 {
+			_, _ = s.e.Write(op.bytes)
+		}
+		s.applyEmulatorResizeLocked(op.size)
+	}
+	if len(chunk) > 0 {
 		_, _ = s.e.Write(chunk)
 	}
+}
+
+func (s *shadowScreen) applyEmulatorResizeLocked(size task.Size) {
+	cols := min(512, max(1, int(size.Cols)))
+	rows := min(256, max(1, int(size.Rows)))
+	if s.e.Width() == cols && s.e.Height() == rows {
+		return
+	}
+	s.e.Resize(cols, rows)
 }
 
 func (s *shadowScreen) newModeParser() *ansi.Parser {
@@ -296,19 +324,39 @@ func (s *shadowScreen) Write(p []byte) {
 	}
 }
 
+// Resize enqueues a non-blocking viewport resize at the current stream boundary
+// so rapid window drags never stall PTY input or socket control frames behind
+// synchronous VT emulation. Snapshots flush any pending resizes before render.
 func (s *shadowScreen) Resize(size task.Size) {
 	if size.Validate() != nil || s.closing.Load() {
 		return
 	}
-	s.emuMu.Lock()
-	defer s.emuMu.Unlock()
-	s.flushPendingLocked()
-	cols := min(512, max(1, int(size.Cols)))
-	rows := min(256, max(1, int(size.Rows)))
-	if s.e.Width() == cols && s.e.Height() == rows {
+	s.mu.Lock()
+	if s.closing.Load() {
+		s.mu.Unlock()
 		return
 	}
-	s.e.Resize(cols, rows)
+	tail := s.pending.take()
+	if len(tail) == 0 && len(s.resizeOps) > 0 {
+		s.resizeOps[len(s.resizeOps)-1].size = size
+	} else {
+		for len(s.resizeOps) > 0 && s.opsBytes+len(tail) > maxShadowPending {
+			s.opsBytes -= len(s.resizeOps[0].bytes)
+			s.resizeOps[0].bytes = nil
+			if len(s.resizeOps) > 1 {
+				s.resizeOps = s.resizeOps[1:]
+			} else {
+				s.resizeOps = s.resizeOps[:0]
+			}
+		}
+		s.opsBytes += len(tail)
+		s.resizeOps = append(s.resizeOps, shadowResizeOp{bytes: tail, size: size})
+	}
+	s.mu.Unlock()
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
 }
 
 // AttachSnapshot renders the current terminal screen and active modes for a

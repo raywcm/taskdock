@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/raywcm/taskdock/internal/task"
 )
@@ -82,5 +83,32 @@ func TestShadowScreenShrinkBeforeAttachSnapshotFitsSmallViewport(t *testing.T) {
 	}
 	if !strings.Contains(snap, "\x1b[24;") {
 		t.Fatalf("expected cursor clamped inside 24 rows, got %q", snap)
+	}
+}
+
+func TestShadowScreenAsyncResizePreservesStreamOrderAndDoesNotBlockOnEmulation(t *testing.T) {
+	s := newShadowScreen(task.Size{Rows: 40, Cols: 120})
+	defer s.Close()
+
+	// Simulate runWorker actively parsing inside emuMu; Resize must not stall on it.
+	s.emuMu.Lock()
+	s.Write([]byte("\x1b[?1049h\x1b[40;1HOLD-ROW"))
+	done := make(chan struct{})
+	go func() {
+		s.Resize(task.Size{Rows: 24, Cols: 80})
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		s.emuMu.Unlock()
+		t.Fatal("shadowScreen.Resize blocked on emuMu")
+	}
+	s.Write([]byte("\x1b[2J\x1b[24;1HNEW-ROW-24"))
+	s.emuMu.Unlock()
+
+	snap := string(s.AttachSnapshot())
+	if !strings.Contains(snap, "NEW-ROW-24") || !strings.Contains(snap, "\x1b[24;1H") || strings.Contains(snap, "OLD-ROW") {
+		t.Fatalf("expected post-resize frame positioned at row 24, got %q", snap)
 	}
 }

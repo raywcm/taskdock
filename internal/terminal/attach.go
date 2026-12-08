@@ -324,20 +324,10 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 			}
 		})
 		wg.Go(func() {
-			applySize := func() {
-				if !readOnly {
-					_ = session.Send(ipc.JSON(protocol.Resize, CurrentSize(tty)))
-				}
-			}
-			applySize()
-			for {
-				select {
-				case <-attachCtx.Done():
-					return
-				case <-resize:
-					applySize()
-				}
-			}
+			const resizeDebounce = 80 * time.Millisecond
+			runResizeLoop(attachCtx, readOnly, resizeDebounce, resize, func() {
+				_ = session.Send(ipc.JSON(protocol.Resize, CurrentSize(tty)))
+			})
 		})
 
 		var failure error
@@ -369,6 +359,44 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 
 func ResetModes(output io.Writer) error {
 	return resetModes(output, true)
+}
+
+func runResizeLoop(ctx context.Context, readOnly bool, delay time.Duration, resize <-chan os.Signal, send func()) {
+	if !readOnly {
+		send()
+	}
+	var timer *time.Timer
+	var fire <-chan time.Time
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-resize:
+			if readOnly {
+				continue
+			}
+			if timer == nil {
+				timer = time.NewTimer(delay)
+			} else {
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(delay)
+			}
+			fire = timer.C
+		case <-fire:
+			fire = nil
+			send()
+		}
+	}
 }
 
 func resetModes(output io.Writer, leaveAltScreen bool) error {

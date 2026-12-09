@@ -79,17 +79,17 @@ func TestThemeAndColorModeCommands(t *testing.T) {
 }
 
 func TestBurstLimitSettingsAndDefaults(t *testing.T) {
-	if Defaults().BurstLimitKB != 512 {
-		t.Fatalf("expected default burst limit 512 KB, got %d", Defaults().BurstLimitKB)
+	if Defaults().BurstLimitKB != 1024 {
+		t.Fatalf("expected default burst limit 1024 KB (1 MB), got %d", Defaults().BurstLimitKB)
 	}
 	var legacy Settings
 	if err := json.Unmarshal([]byte(`{"schema_version":1,"language":"en","theme":"terminal","color_mode":"auto","refresh_seconds":2,"show_resources":true,"default_tab":"running"}`), &legacy); err != nil {
 		t.Fatal(err)
 	}
-	if legacy.BurstLimitKB != 512 || legacy.Validate() != nil {
-		t.Fatalf("legacy settings did not default burst limit to 512 KB: %+v", legacy)
+	if legacy.BurstLimitKB != 1024 || legacy.Validate() != nil {
+		t.Fatalf("legacy settings did not default burst limit to 1024 KB: %+v", legacy)
 	}
-	for input, want := range map[string]int{"256k": 256, "512KB": 512, "1024": 1024, "2m": 2048, "8MB": 8192} {
+	for input, want := range map[string]int{"256k": 256, "512KB": 512, "1024": 1024, "1m": 1024, "2m": 2048, "8MB": 8192} {
 		s, err := With(Defaults(), "burst-limit", input)
 		if err != nil || s.BurstLimitKB != want {
 			t.Fatalf("burst-limit %q got (%d, %v), want %d", input, s.BurstLimitKB, err, want)
@@ -100,7 +100,7 @@ func TestBurstLimitSettingsAndDefaults(t *testing.T) {
 			t.Fatalf("expected error for burst-limit %q", bad)
 		}
 	}
-	if FormatBurstLimit(512) != "512 KB" || FormatBurstLimit(2048) != "2 MB" {
-		t.Fatalf("unexpected formatting: %q / %q", FormatBurstLimit(512), FormatBurstLimit(2048))
+	if FormatBurstLimit(512) != "512 KB" || FormatBurstLimit(1024) != "1 MB" || FormatBurstLimit(2048) != "2 MB" {
+		t.Fatalf("unexpected formatting: %q / %q / %q", FormatBurstLimit(512), FormatBurstLimit(1024), FormatBurstLimit(2048))
 	}
 }

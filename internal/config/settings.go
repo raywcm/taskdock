@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	DefaultBurstLimitKB = 512
+	DefaultBurstLimitKB = 1024
 	MinBurstLimitKB     = 64
 	MaxBurstLimitKB     = 8192
 )
@@ -90,7 +90,7 @@ func Defaults() Settings {
 
 func Themes() []string        { return []string{"classic", "terminal"} }
 func ColorModes() []string    { return []string{"auto", "dark", "light"} }
-func BurstLimitOptions() []int { return []int{256, 512, 2048, 8192} }
+func BurstLimitOptions() []int { return []int{256, 512, 1024, 2048, 8192} }
 
 func FormatBurstLimit(kb int) string {
 	if kb <= 0 {

@@ -34,6 +34,7 @@ type MainSessionCursor struct {
 	Valid      bool
 	TaskID     task.ID
 	InstanceID task.ID
+	AttachMode string
 	Seq        uint64
 	DeltaEpoch uint64
 	Size       task.Size
@@ -96,7 +97,7 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 		return AttachResult{}, err
 	}
 	var resume *ipc.ResumeCursor
-	if options.Resume.Valid && options.Resume.TaskID == r.TaskID && options.Resume.InstanceID == r.InstanceID && options.Resume.Size == size {
+	if options.Resume.Valid && options.Resume.TaskID == r.TaskID && options.Resume.InstanceID == r.InstanceID && options.Resume.AttachMode == options.Mode && options.Resume.Size == size {
 		resume = &ipc.ResumeCursor{Seq: options.Resume.Seq, Epoch: options.Resume.DeltaEpoch}
 	}
 	session, err := ipc.ConnectAttachmentWithResume(ctx, state, r, &size, options.Mode, resume)
@@ -432,6 +433,7 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 			Valid:      true,
 			TaskID:     r.TaskID,
 			InstanceID: r.InstanceID,
+			AttachMode: options.Mode,
 			Seq:        seq,
 			DeltaEpoch: session.Welcome.DeltaEpoch,
 			Size:       size,

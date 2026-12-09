@@ -220,7 +220,7 @@ def test_settings_and_session_controls(h):
     finally:
         h.cli('settings','reset')
     defaults = json.loads(h.cli('settings','--json').stdout)
-    assert (defaults['theme'], defaults['color_mode'], defaults['burst_limit_kb']) == ('terminal', 'auto', 1024)
+    assert (defaults['theme'], defaults['color_mode'], defaults['burst_limit_kb']) == ('terminal', 'auto', 512)
     h.cli('delete', task)
     print('PASS concurrent settings updates, session control with unreadable preferences, explicit reset', flush=True)
 

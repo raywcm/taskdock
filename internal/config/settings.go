@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	DefaultBurstLimitKB = 1024
+	DefaultBurstLimitKB = 512
 	MinBurstLimitKB     = 64
 	MaxBurstLimitKB     = 8192
 )

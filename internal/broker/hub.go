@@ -5,15 +5,19 @@ import (
 	"errors"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/raywcm/taskdock/internal/protocol"
 	"github.com/raywcm/taskdock/internal/task"
 )
 
 const (
-	OutputChunkSize  = 32 * 1024
-	outputQueueBytes = 8 * 1024 * 1024
-	deltaRingBytes   = 512 * 1024
+	OutputChunkSize     = 32 * 1024
+	outputQueueBytes    = 8 * 1024 * 1024
+	minResyncLimitBytes = 64 * 1024
+	deltaRingBytes      = 512 * 1024
+	burstCoalesceSettle = 100 * time.Millisecond
+	burstCoalesceMax    = 350 * time.Millisecond
 )
 
 type deltaRing struct {
@@ -106,6 +110,12 @@ type Subscription struct {
 	needsResync   bool
 	resyncPending atomic.Bool
 	resyncEnabled bool
+	resyncLimit   int
+	burstBytes    int
+	burstLastAt   time.Time
+	coalescing    bool
+	coalesceStart time.Time
+	coalesceTimer *time.Timer
 	notices       chan protocol.NoticeMessage
 	size          task.Size
 	done          chan struct{}
@@ -175,22 +185,97 @@ func (s *Subscription) popLocked() []byte {
 	return data
 }
 
+func (s *Subscription) stopCoalesceLocked(flushResync bool) {
+	if s.coalesceTimer != nil {
+		s.coalesceTimer.Stop()
+		s.coalesceTimer = nil
+	}
+	if s.coalescing {
+		s.coalescing = false
+		s.burstBytes = 0
+		if flushResync {
+			s.needsResync = true
+			s.resyncPending.Store(true)
+			s.signalOutput()
+		}
+	}
+}
+
+func (s *Subscription) armCoalesceLocked(d time.Duration) {
+	if s.coalesceTimer != nil {
+		s.coalesceTimer.Reset(d)
+		return
+	}
+	s.coalesceTimer = time.AfterFunc(d, s.finishCoalesce)
+}
+
+func (s *Subscription) finishCoalesce() {
+	s.outputMu.Lock()
+	if !s.coalescing {
+		s.outputMu.Unlock()
+		return
+	}
+	s.coalescing = false
+	s.coalesceTimer = nil
+	s.burstBytes = 0
+	s.needsResync = true
+	s.resyncPending.Store(true)
+	s.signalOutput()
+	s.outputMu.Unlock()
+}
+
 func (s *Subscription) enqueue(data []byte, canResync bool) bool {
 	s.outputMu.Lock()
 	defer s.outputMu.Unlock()
 	if s.needsResync {
 		return true
 	}
-	if len(data) > outputQueueBytes-s.queuedBytes {
+	limit := outputQueueBytes
+	if canResync && s.resyncEnabled && s.resyncLimit > 0 {
+		limit = s.resyncLimit
+	}
+	if len(data) > limit-s.queuedBytes {
 		if canResync && s.resyncEnabled {
+			s.stopCoalesceLocked(false)
 			s.queue = nil
 			s.queuedBytes = 0
+			s.burstBytes = 0
 			s.needsResync = true
 			s.resyncPending.Store(true)
 			s.signalOutput()
 			return true
 		}
 		return false
+	}
+	// Active burst cap for fast-draining pipes (e.g. Linux sshd with multi-MiB
+	// kernel TCP buffers): a leaky bucket keeps normal interactive and LLM
+	// streaming 100% raw passthrough while coalescing multi-MiB bursts (such as
+	// full-history resize redraws) into one clean shadow resync snapshot.
+	if canResync && s.resyncEnabled && s.resyncLimit > 0 && s.resyncLimit < outputQueueBytes {
+		now := time.Now()
+		if !s.burstLastAt.IsZero() {
+			if elapsed := now.Sub(s.burstLastAt); elapsed > 0 {
+				drainPerSec := max(64*1024, s.resyncLimit/4)
+				drained := int(int64(drainPerSec) * int64(elapsed) / int64(time.Second))
+				s.burstBytes = max(0, s.burstBytes-drained)
+			}
+		}
+		s.burstLastAt = now
+		if s.coalescing {
+			if remaining := burstCoalesceMax - now.Sub(s.coalesceStart); remaining > 0 {
+				s.armCoalesceLocked(min(burstCoalesceSettle, remaining))
+			}
+			return true
+		}
+		s.burstBytes += len(data)
+		if s.burstBytes > s.resyncLimit {
+			s.queue = nil
+			s.queuedBytes = 0
+			s.coalescing = true
+			s.coalesceStart = now
+			s.armCoalesceLocked(burstCoalesceSettle)
+			return true
+		}
 	}
 	s.queuedBytes += len(data)
 	s.queue = appendOutput(s.queue, data)
@@ -232,10 +317,11 @@ type Hub struct {
 }
 
 type AttachOptions struct {
-	Snapshot   bool
-	HasCursor  bool
-	SinceSeq   uint64
-	DeltaEpoch uint64
+	Snapshot        bool
+	HasCursor       bool
+	SinceSeq        uint64
+	DeltaEpoch      uint64
+	BurstLimitBytes int
 }
 
 // SetShadow installs passive shadow-terminal callbacks invoked atomically
@@ -292,6 +378,10 @@ func (h *Hub) AttachModeWithOptions(mode string, modern bool, opts AttachOptions
 			}
 		}
 	}
+	resyncLimit := outputQueueBytes
+	if opts.BurstLimitBytes > 0 {
+		resyncLimit = min(outputQueueBytes, max(minResyncLimitBytes, opts.BurstLimitBytes))
+	}
 	ready, notices, done := make(chan struct{}, 1), make(chan protocol.NoticeMessage, 8), make(chan struct{})
 	h.serial++
 	s := &Subscription{
@@ -299,6 +389,7 @@ func (h *Hub) AttachModeWithOptions(mode string, modern bool, opts AttachOptions
 		hub: h, ready: ready, notices: notices, done: done,
 		queue: h.pending, queuedBytes: h.pendingSize,
 		resyncEnabled: opts.Snapshot,
+		resyncLimit:   resyncLimit,
 		Mode:          mode, serial: h.serial, modern: modern, Initial: h.pendingSize > 0,
 		Seq:        h.totalSeq,
 		DeltaEpoch: h.deltaEpoch,
@@ -521,6 +612,9 @@ func (h *Hub) Close() {
 }
 func (h *Hub) disconnect(s *Subscription, code, message string) {
 	delete(h.members, s)
+	s.outputMu.Lock()
+	s.stopCoalesceLocked(h.closed)
+	s.outputMu.Unlock()
 	s.reason = protocol.ErrorMessage{Code: code, Message: message}
 	close(s.done)
 	if h.owner == s {

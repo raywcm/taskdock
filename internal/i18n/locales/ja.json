@@ -86,6 +86,7 @@
     "color_mode": "配色モード",
     "interval": "更新間隔",
     "resources": "CPU / メモリ",
+    "burst_limit": "出力バースト上限",
     "default_tab": "起動時のタブ",
     "auto": "自動",
     "dark": "ダーク",

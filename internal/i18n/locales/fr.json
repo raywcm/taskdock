@@ -86,6 +86,7 @@
     "color_mode": "Mode de couleur",
     "interval": "Actualisation",
     "resources": "CPU / mémoire",
+    "burst_limit": "Limite de rafale",
     "default_tab": "Onglet initial",
     "auto": "Automatique",
     "dark": "Sombre",

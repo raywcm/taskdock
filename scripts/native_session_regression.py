@@ -3,6 +3,7 @@
 server-side snapshot recovery, overflow self-healing, and smallest-writer sizing."""
 
 import fcntl
+import json
 import os
 import pathlib
 import re
@@ -150,6 +151,13 @@ def check_shell_prompt_prefix(h):
 
 
 def check_overflow_self_healing(h):
+    # Verify default 512 KB burst limit caps a 2.5 MiB resize-style burst without transferring all 2.5 MiB.
+    assert json.loads(h.cli("settings", "--json").stdout)["burst_limit_kb"] == 512
+    h.cli("settings", "set", "burst-limit", "2m")
+    assert json.loads(h.cli("settings", "--json").stdout)["burst_limit_kb"] == 2048
+    h.cli("settings", "set", "burst-limit", "512k")
+    assert json.loads(h.cli("settings", "--json").stdout)["burst_limit_kb"] == 512
+
     burst = r"""
 import os, sys, tty
 tty.setraw(0)
@@ -157,8 +165,12 @@ os.write(1, b"START-BURST\r\n")
 line = ("X" * 1000 + "\r\n").encode()
 while True:
     cmd = os.read(0, 64)
-    if b"GO" in cmd:
-        for _ in range(11000):  # ~11 MiB > 8 MiB outputQueueBytes
+    if b"SMALL" in cmd:
+        for _ in range(2500):  # ~2.5 MiB > 512 KiB default burst limit
+            os.write(1, line)
+        os.write(1, b"AFTER-SMALL-OK\r\n")
+    elif b"GO" in cmd:
+        for _ in range(11000):  # ~11 MiB > 8 MiB max outputQueueBytes
             os.write(1, line)
         os.write(1, b"AFTER-BURST-OK\r\n")
     elif b"PING" in cmd:
@@ -169,6 +181,12 @@ while True:
     pid, fd = h.spawn_tty("attach", ref)
     term = Terminal()
     wait_view(fd, term, lambda s: "START-BURST" in s)
+    # Trigger a 2.5 MiB burst while actively reading (simulating Linux sshd's
+    # multi-MiB TCP send buffer): leaky-bucket cap must still coalesce >512 KB.
+    os.write(fd, b"SMALL")
+    small_raw = wait_output(fd, b"AFTER-SMALL-OK", timeout=10)
+    term.feed(small_raw)
+    assert len(small_raw) < 750 * 1024, f"512 KB active burst cap did not drop 2.5 MiB burst: got {len(small_raw)} bytes"
     # Trigger an >11 MiB burst and pause reading from fd until the child finishes.
     os.write(fd, b"GO")
     until(lambda: b"AFTER-BURST-OK" in h.cli("logs", ref).stdout, seconds=15)
@@ -180,7 +198,7 @@ while True:
     assert h.join(pid) == 0
     h.cli("stop", ref)
     h.cli("delete", ref)
-    print("PASS >11 MiB output burst resyncs slow native client via shadow snapshot without eviction", flush=True)
+    print(f"PASS 512 KB burst limit skipped 2.5 MiB backlog ({len(small_raw)//1024} KiB wire) and >11 MiB burst resyncs without eviction", flush=True)
 
 
 def check_shared_smallest_window_and_title(h):

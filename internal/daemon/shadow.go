@@ -453,27 +453,21 @@ func (s *shadowScreen) renderLocked(fullReset bool) []byte {
 			lastRow = y
 		}
 	}
-	if fullReset {
-		b.WriteString("\x1b[?1049l\x1b[?25l\x1b[0m\x1b[r\x1b[H\x1b[2J")
-		for y := 0; y <= lastRow; y++ {
-			if rows[y] != "" {
-				fmt.Fprintf(&b, "\x1b[%d;1H%s", y+1, rows[y])
-			}
-		}
-		fmt.Fprintf(&b, "\x1b[%d;%dH", curY+1, curX+1)
-		s.writeModesLocked(&b)
-		return b.Bytes()
-	}
-
-	// Main-screen attach: stream retained scrollback followed by the visible
-	// viewport so native scrollback, history, and the attach banner are preserved.
+	// Main-screen attach & overflow resync: stream bounded retained scrollback
+	// followed by the visible viewport inside Synchronized Output. Overflow resync
+	// first leaves any alternate screen and clears both viewport and scrollback so
+	// partial leaked burst prefixes are wiped cleanly.
 	sbRows := s.scrollbackRowsLocked()
 	endRow := max(lastRow, curY)
-	if len(sbRows) == 0 && lastRow < 0 && curY == 0 && curX == 0 {
+	if !fullReset && len(sbRows) == 0 && lastRow < 0 && curY == 0 && curX == 0 {
 		s.writeModesLocked(&b)
 		return b.Bytes()
 	}
-	b.WriteString("\x1b[?2026h\x1b[?25l\x1b[0m")
+	if fullReset {
+		b.WriteString("\x1b[?2026h\x1b[?1049l\x1b[?25l\x1b[0m\x1b[r\x1b[H\x1b[2J\x1b[3J")
+	} else {
+		b.WriteString("\x1b[?2026h\x1b[?25l\x1b[0m")
+	}
 	emitted := 0
 	for _, line := range sbRows {
 		if emitted > 0 {

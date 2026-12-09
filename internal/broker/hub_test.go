@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/raywcm/taskdock/internal/protocol"
 	"github.com/raywcm/taskdock/internal/task"
@@ -433,6 +434,94 @@ func TestDeltaReplayResumesIncrementallyAndFallsBackCleanly(t *testing.T) {
 	}
 	if s5.Delta || !s5.Snapshot {
 		t.Fatalf("expected snapshot fallback after ring overflow, got %+v", s5)
+	}
+	h.Close()
+}
+
+func TestPerClientBurstLimitTriggersResyncAtConfiguredThreshold(t *testing.T) {
+	var h Hub
+	var last string
+	h.SetShadow(
+		func(p []byte) { last = string(p) },
+		func() []byte { return []byte("ATTACH") },
+		func() []byte { return []byte("RESYNC:" + last) },
+	)
+	small, err := h.AttachModeWithOptions(protocol.AttachShared, true, AttachOptions{
+		Snapshot:        true,
+		BurstLimitBytes: 512 * 1024,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	large, err := h.AttachModeWithOptions(protocol.AttachShared, true, AttachOptions{
+		Snapshot:        true,
+		BurstLimitBytes: 2 * 1024 * 1024,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunk := bytes.Repeat([]byte("B"), OutputChunkSize)
+	for range 20 { // 640 KiB: exceeds 512 KiB small limit, fits in 2 MiB large limit.
+		h.Publish(chunk)
+	}
+	h.Publish([]byte("TAIL-OK"))
+
+	if got := string(small.TakeOutput()); got != "RESYNC:TAIL-OK" {
+		t.Fatalf("expected 512 KiB subscriber to resync cleanly, got len=%d %q", len(got), got[:min(len(got), 40)])
+	}
+	var largeOut bytes.Buffer
+	for d := large.TakeOutput(); len(d) > 0; d = large.TakeOutput() {
+		largeOut.Write(d)
+	}
+	if !bytes.HasSuffix(largeOut.Bytes(), []byte("TAIL-OK")) || bytes.Contains(largeOut.Bytes(), []byte("RESYNC:")) {
+		t.Fatalf("expected 2 MiB subscriber to receive raw bytes without resync, got len=%d", largeOut.Len())
+	}
+	h.Close()
+}
+
+func TestActiveBurstCapCoalescesEvenWhenReaderDrainsFast(t *testing.T) {
+	var h Hub
+	var last string
+	h.SetShadow(
+		func(p []byte) { last = string(p) },
+		func() []byte { return []byte("ATTACH") },
+		func() []byte { return []byte("RESYNC:" + last) },
+	)
+	s, err := h.AttachModeWithOptions(protocol.AttachShared, true, AttachOptions{
+		Snapshot:        true,
+		BurstLimitBytes: 512 * 1024,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = s.TakeOutput() // consume initial ATTACH snapshot
+	// Simulate a fast-draining sshd TCP buffer: drain every chunk immediately as it
+	// is published while publishing 2.5 MiB continuously.
+	chunk := bytes.Repeat([]byte("R"), OutputChunkSize)
+	totalDrained := 0
+	for range 80 { // 80 * 32 KiB = 2.5 MiB
+		h.Publish(chunk)
+		for d := s.TakeOutput(); len(d) > 0; d = s.TakeOutput() {
+			totalDrained += len(d)
+		}
+	}
+	h.Publish([]byte("RESIZE-DONE"))
+	// Wait for the 100ms settle timer to emit the final shadow resync snapshot.
+	var final string
+	deadline := time.After(time.Second)
+	for final == "" {
+		select {
+		case <-s.OutputReady:
+			final = string(s.TakeOutput())
+		case <-deadline:
+			t.Fatal("timed out waiting for burst coalesce resync")
+		}
+	}
+	if final != "RESYNC:RESIZE-DONE" {
+		t.Fatalf("expected coalesced resync snapshot, got %q", final)
+	}
+	if totalDrained > 512*1024 {
+		t.Fatalf("active burst cap leaked %d bytes (> 512 KiB) before coalescing", totalDrained)
 	}
 	h.Close()
 }

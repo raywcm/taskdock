@@ -116,17 +116,18 @@ func writeAll(w io.Writer, p []byte) error {
 
 // Control payloads are UTF-8 JSON. Input and Output payloads are opaque bytes.
 type HelloMessage struct {
-	Preview      bool       `json:"preview,omitempty"`
-	Snapshot     bool       `json:"snapshot,omitempty"`
-	HasCursor    bool       `json:"has_cursor,omitempty"`
-	SinceSeq     uint64     `json:"since_seq,omitempty"`
-	DeltaEpoch   uint64     `json:"delta_epoch,omitempty"`
-	TaskID       task.ID    `json:"task_id"`
-	InstanceID   task.ID    `json:"instance_id"`
-	Mode         string     `json:"mode"` // "attach" or "control"
-	Size         *task.Size `json:"size,omitempty"`
-	AttachMode   string     `json:"attach_mode,omitempty"`
-	Capabilities []string   `json:"capabilities,omitempty"`
+	Preview         bool       `json:"preview,omitempty"`
+	Snapshot        bool       `json:"snapshot,omitempty"`
+	HasCursor       bool       `json:"has_cursor,omitempty"`
+	SinceSeq        uint64     `json:"since_seq,omitempty"`
+	DeltaEpoch      uint64     `json:"delta_epoch,omitempty"`
+	BurstLimitBytes int        `json:"burst_limit_bytes,omitempty"`
+	TaskID          task.ID    `json:"task_id"`
+	InstanceID      task.ID    `json:"instance_id"`
+	Mode            string     `json:"mode"` // "attach" or "control"
+	Size            *task.Size `json:"size,omitempty"`
+	AttachMode      string     `json:"attach_mode,omitempty"`
+	Capabilities    []string   `json:"capabilities,omitempty"`
 }
 
 type WelcomeMessage struct {

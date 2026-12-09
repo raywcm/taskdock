@@ -89,6 +89,7 @@
     "color_mode": "配色",
     "interval": "刷新间隔",
     "resources": "CPU / 内存",
+    "burst_limit": "突发输出上限",
     "default_tab": "默认标签",
     "auto": "自动",
     "dark": "深色",

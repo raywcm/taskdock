@@ -420,11 +420,17 @@ func (s *server) serve(conn *net.UnixConn) {
 				return
 			}
 		}
+		if hello.BurstLimitBytes > 0 && hello.BurstLimitBytes <= 1024*1024 {
+			// Keep kernel socket buffering small so slow-link backpressure reaches
+			// the broker's burst resync queue instead of accumulating megabytes.
+			_ = conn.SetWriteBuffer(64 * 1024)
+		}
 		sub, err = s.hub.AttachModeWithOptions(mode, modern, broker.AttachOptions{
-			Snapshot:   hello.Snapshot,
-			HasCursor:  hello.HasCursor,
-			SinceSeq:   hello.SinceSeq,
-			DeltaEpoch: hello.DeltaEpoch,
+			Snapshot:        hello.Snapshot,
+			HasCursor:       hello.HasCursor,
+			SinceSeq:        hello.SinceSeq,
+			DeltaEpoch:      hello.DeltaEpoch,
+			BurstLimitBytes: hello.BurstLimitBytes,
 		})
 		if err != nil {
 			s.attachMu.Unlock()

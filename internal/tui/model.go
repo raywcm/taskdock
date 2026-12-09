@@ -27,7 +27,7 @@ const (
 
 const tabAgents = tabCount
 
-const settingsCount = 5
+const settingsCount = 6
 
 var tabNames = [...]string{"running", "settings", "Agents"}
 
@@ -755,6 +755,8 @@ func (m *model) adjustSetting(step int) {
 		m.draft.RefreshSeconds = cycle(m.draft.RefreshSeconds, []int{1, 2, 5}, step)
 	case 4:
 		m.draft.ShowResources = !m.draft.ShowResources
+	case 5:
+		m.draft.BurstLimitKB = cycle(m.draft.BurstLimitKB, config.BurstLimitOptions(), step)
 	}
 }
 

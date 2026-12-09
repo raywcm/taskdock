@@ -85,6 +85,7 @@
     "color_mode": "Color mode",
     "interval": "Refresh interval",
     "resources": "CPU / memory",
+    "burst_limit": "Burst limit",
     "default_tab": "Default tab",
     "auto": "Automatic",
     "dark": "Dark",

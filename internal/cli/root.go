@@ -451,7 +451,7 @@ func NewRoot() *cobra.Command {
 			return json.NewEncoder(cmd.OutOrStdout()).Encode(settings)
 		}
 		l := i18n.New(settings.Language)
-		_, err = fmt.Fprintf(cmd.OutOrStdout(), "TaskDock · %s\n%s: %s (%s)\n%s: %s\n%s: %s\n%s: %ds\n%s: %t\n%s: %s\n", l.Text("settings"), l.Text("language"), settings.Language, l.Language, l.Text("theme"), settings.Theme, l.Text("color_mode"), settings.ColorMode, l.Text("interval"), settings.RefreshSeconds, l.Text("resources"), settings.ShowResources, l.Text("default_tab"), settings.DefaultTab)
+		_, err = fmt.Fprintf(cmd.OutOrStdout(), "TaskDock · %s\n%s: %s (%s)\n%s: %s\n%s: %s\n%s: %ds\n%s: %t\n%s: %s\n%s: %s\n", l.Text("settings"), l.Text("language"), settings.Language, l.Language, l.Text("theme"), settings.Theme, l.Text("color_mode"), settings.ColorMode, l.Text("interval"), settings.RefreshSeconds, l.Text("resources"), settings.ShowResources, l.Text("burst_limit"), config.FormatBurstLimit(settings.BurstLimitKB), l.Text("default_tab"), settings.DefaultTab)
 		return err
 	}}
 	preferences.Flags().Bool("json", false, "print JSON")

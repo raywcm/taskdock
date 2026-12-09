@@ -165,20 +165,25 @@ type ResumeCursor struct {
 	Epoch uint64
 }
 
+type AttachRequest struct {
+	Resume          *ResumeCursor
+	BurstLimitBytes int
+}
+
 // ConnectAttachment probes capabilities before requesting a non-default mode.
 // Older v1 brokers ignore unknown JSON fields; sending readonly blindly would
 // therefore accidentally grant input control, and takeover could be ignored.
 func ConnectAttachment(ctx context.Context, state string, r task.Runtime, size *task.Size, mode string) (*Session, error) {
-	return connectAttachment(ctx, state, r, size, mode, true, nil)
+	return connectAttachment(ctx, state, r, size, mode, true, AttachRequest{})
 }
 
-// ConnectAttachmentWithResume attaches with an optional incremental main-screen
-// stream cursor so returning to the same session can skip full snapshot replay.
-func ConnectAttachmentWithResume(ctx context.Context, state string, r task.Runtime, size *task.Size, mode string, resume *ResumeCursor) (*Session, error) {
-	return connectAttachment(ctx, state, r, size, mode, true, resume)
+// ConnectAttachmentWithOptions attaches with an optional incremental main-screen
+// cursor and per-client burst resync limit.
+func ConnectAttachmentWithOptions(ctx context.Context, state string, r task.Runtime, size *task.Size, mode string, req AttachRequest) (*Session, error) {
+	return connectAttachment(ctx, state, r, size, mode, true, req)
 }
 
-func connectAttachment(ctx context.Context, state string, r task.Runtime, size *task.Size, mode string, snapshot bool, resume *ResumeCursor) (*Session, error) {
+func connectAttachment(ctx context.Context, state string, r task.Runtime, size *task.Size, mode string, snapshot bool, req AttachRequest) (*Session, error) {
 	automatic := mode == ""
 	if !automatic && !protocol.ValidAttachMode(mode) {
 		return nil, errors.New("invalid attachment mode")
@@ -199,7 +204,7 @@ func connectAttachment(ctx context.Context, state string, r task.Runtime, size *
 			return nil, &RemoteError{Code: "unsupported_attach_mode", Message: "this broker predates connection modes; existing tasks keep running, new tasks support the new modes"}
 		}
 	}
-	s, err := connectWithResume(ctx, state, r, "attach", size, mode, snapshot, resume)
+	s, err := connectWithOptions(ctx, state, r, "attach", size, mode, snapshot, req)
 	if err != nil {
 		return nil, err
 	}
@@ -211,10 +216,10 @@ func connectAttachment(ctx context.Context, state string, r task.Runtime, size *
 }
 
 func connect(ctx context.Context, state string, r task.Runtime, mode string, size *task.Size, attachMode string, snapshot ...bool) (*Session, error) {
-	return connectWithResume(ctx, state, r, mode, size, attachMode, len(snapshot) > 0 && snapshot[0], nil)
+	return connectWithOptions(ctx, state, r, mode, size, attachMode, len(snapshot) > 0 && snapshot[0], AttachRequest{})
 }
 
-func connectWithResume(ctx context.Context, state string, r task.Runtime, mode string, size *task.Size, attachMode string, snapshot bool, resume *ResumeCursor) (*Session, error) {
+func connectWithOptions(ctx context.Context, state string, r task.Runtime, mode string, size *task.Size, attachMode string, snapshot bool, req AttachRequest) (*Session, error) {
 	name, err := SocketPath(state, r.TaskID)
 	if err != nil {
 		return nil, err
@@ -224,6 +229,9 @@ func connectWithResume(ctx context.Context, state string, r task.Runtime, mode s
 		return nil, err
 	}
 	u := conn.(*net.UnixConn)
+	if req.BurstLimitBytes > 0 && req.BurstLimitBytes <= 1024*1024 {
+		_ = u.SetReadBuffer(64 * 1024)
+	}
 	fail := func(err error) (*Session, error) { u.Close(); return nil, err }
 	cancel := context.AfterFunc(ctx, func() { u.Close() })
 	defer cancel()
@@ -234,10 +242,11 @@ func connectWithResume(ctx context.Context, state string, r task.Runtime, mode s
 	s := &Session{Conn: u, Encoder: protocol.NewEncoder(u)}
 	hello := protocol.HelloMessage{TaskID: r.TaskID, InstanceID: r.InstanceID, Mode: mode, Size: size}
 	hello.Snapshot = snapshot
-	if resume != nil {
+	hello.BurstLimitBytes = req.BurstLimitBytes
+	if req.Resume != nil {
 		hello.HasCursor = true
-		hello.SinceSeq = resume.Seq
-		hello.DeltaEpoch = resume.Epoch
+		hello.SinceSeq = req.Resume.Seq
+		hello.DeltaEpoch = req.Resume.Epoch
 	}
 	if mode == "attach" && attachMode != "" {
 		hello.AttachMode = attachMode

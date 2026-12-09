@@ -197,7 +197,7 @@ class Harness:
 def test_settings_and_session_controls(h):
     h.cli('settings', 'reset')
     changes = [('language','fr'), ('theme','terminal'), ('color-mode','light'), ('refresh','5'),
-               ('resources','off'), ('default-tab','running')]
+               ('resources','off'), ('default-tab','running'), ('burst-limit','2m')]
     with (h.state/'catalog.lock').open('r+') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         writers = [subprocess.Popen(h.base + ['settings','set',key,value], env=ENV)
@@ -205,7 +205,7 @@ def test_settings_and_session_controls(h):
     assert all(p.wait(timeout=5) == 0 for p in writers)
     saved = json.loads(h.cli('settings','--json').stdout)
     assert saved == dict(schema_version=1, language='fr', theme='terminal', color_mode='light', refresh_seconds=5,
-                         show_resources=False, default_tab='running'), saved
+                         show_resources=False, default_tab='running', burst_limit_kb=2048), saved
     task = h.create('settings-recovery', '/bin/sh', '-c', 'echo retained; read hold')
     settings = h.state/'settings.json'
     try:
@@ -220,7 +220,7 @@ def test_settings_and_session_controls(h):
     finally:
         h.cli('settings','reset')
     defaults = json.loads(h.cli('settings','--json').stdout)
-    assert (defaults['theme'], defaults['color_mode']) == ('terminal', 'auto')
+    assert (defaults['theme'], defaults['color_mode'], defaults['burst_limit_kb']) == ('terminal', 'auto', 512)
     h.cli('delete', task)
     print('PASS concurrent settings updates, session control with unreadable preferences, explicit reset', flush=True)
 

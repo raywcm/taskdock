@@ -5,9 +5,16 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/raywcm/taskdock/internal/i18n"
+)
+
+const (
+	DefaultBurstLimitKB = 512
+	MinBurstLimitKB     = 64
+	MaxBurstLimitKB     = 8192
 )
 
 type Settings struct {
@@ -18,6 +25,7 @@ type Settings struct {
 	RefreshSeconds int    `json:"refresh_seconds"`
 	ShowResources  bool   `json:"show_resources"`
 	DefaultTab     string `json:"default_tab"`
+	BurstLimitKB   int    `json:"burst_limit_kb,omitempty"`
 }
 
 // Older files stored the color mode in theme. An explicit color_mode wins.
@@ -38,6 +46,9 @@ func (s *Settings) UnmarshalJSON(data []byte) error {
 	}
 	if s.DefaultTab == "stop" || s.DefaultTab == "tmux" {
 		s.DefaultTab = "running"
+	}
+	if s.BurstLimitKB == 0 {
+		s.BurstLimitKB = DefaultBurstLimitKB
 	}
 	return nil
 }
@@ -66,16 +77,64 @@ func (draft Settings) EditsFrom(before Settings) SettingsEdit {
 		if draft.DefaultTab != before.DefaultTab {
 			current.DefaultTab = draft.DefaultTab
 		}
+		if draft.BurstLimitKB != before.BurstLimitKB {
+			current.BurstLimitKB = draft.BurstLimitKB
+		}
 		return current, nil
 	}
 }
 
 func Defaults() Settings {
-	return Settings{SchemaVersion: 1, Language: "auto", Theme: "terminal", ColorMode: "auto", RefreshSeconds: 2, ShowResources: true, DefaultTab: "running"}
+	return Settings{SchemaVersion: 1, Language: "auto", Theme: "terminal", ColorMode: "auto", RefreshSeconds: 2, ShowResources: true, DefaultTab: "running", BurstLimitKB: DefaultBurstLimitKB}
 }
 
-func Themes() []string     { return []string{"classic", "terminal"} }
-func ColorModes() []string { return []string{"auto", "dark", "light"} }
+func Themes() []string        { return []string{"classic", "terminal"} }
+func ColorModes() []string    { return []string{"auto", "dark", "light"} }
+func BurstLimitOptions() []int { return []int{256, 512, 2048, 8192} }
+
+func FormatBurstLimit(kb int) string {
+	if kb <= 0 {
+		kb = DefaultBurstLimitKB
+	}
+	if kb >= 1024 && kb%1024 == 0 {
+		return fmt.Sprintf("%d MB", kb/1024)
+	}
+	return fmt.Sprintf("%d KB", kb)
+}
+
+func ParseBurstLimitKB(value string) (int, error) {
+	v := strings.TrimSpace(strings.ToLower(value))
+	if v == "" {
+		return 0, errors.New("burst-limit must be between 64 KB and 8 MB (e.g. 256k, 512k, 2m, 8m)")
+	}
+	mult := 1
+	switch {
+	case strings.HasSuffix(v, "mib"):
+		mult = 1024
+		v = strings.TrimSuffix(v, "mib")
+	case strings.HasSuffix(v, "mb"):
+		mult = 1024
+		v = strings.TrimSuffix(v, "mb")
+	case strings.HasSuffix(v, "m"):
+		mult = 1024
+		v = strings.TrimSuffix(v, "m")
+	case strings.HasSuffix(v, "kib"):
+		v = strings.TrimSuffix(v, "kib")
+	case strings.HasSuffix(v, "kb"):
+		v = strings.TrimSuffix(v, "kb")
+	case strings.HasSuffix(v, "k"):
+		v = strings.TrimSuffix(v, "k")
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil || n <= 0 {
+		return 0, errors.New("burst-limit must be between 64 KB and 8 MB (e.g. 256k, 512k, 2m, 8m)")
+	}
+	kb := n * mult
+	if kb < MinBurstLimitKB || kb > MaxBurstLimitKB {
+		return 0, fmt.Errorf("burst-limit must be between %d KB and %d KB", MinBurstLimitKB, MaxBurstLimitKB)
+	}
+	return kb, nil
+}
 
 func (s Settings) Validate() error {
 	if s.SchemaVersion != 1 {
@@ -95,6 +154,9 @@ func (s Settings) Validate() error {
 	}
 	if s.DefaultTab != "running" {
 		return errors.New("default tab must be running")
+	}
+	if s.BurstLimitKB < MinBurstLimitKB || s.BurstLimitKB > MaxBurstLimitKB {
+		return fmt.Errorf("burst limit must be between %d KB and %d KB", MinBurstLimitKB, MaxBurstLimitKB)
 	}
 	return nil
 }
@@ -141,6 +203,12 @@ func With(s Settings, key, value string) (Settings, error) {
 		}
 	case "default-tab":
 		s.DefaultTab = value
+	case "burst-limit":
+		kb, err := ParseBurstLimitKB(value)
+		if err != nil {
+			return s, err
+		}
+		s.BurstLimitKB = kb
 	default:
 		return s, fmt.Errorf("unknown setting %q", key)
 	}

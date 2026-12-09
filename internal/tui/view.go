@@ -300,6 +300,7 @@ func (m model) settingsView(width int) []string {
 	options := [settingsCount][2]string{
 		{t("language"), language}, {t("theme"), t(m.draft.Theme)}, {t("color_mode"), t(m.draft.ColorMode)},
 		{t("interval"), m.retentionLabel(int64(m.draft.RefreshSeconds))}, {t("resources"), on},
+		{t("burst_limit"), config.FormatBurstLimit(m.draft.BurstLimitKB)},
 	}
 	version := t("version") + "  v" + strings.TrimPrefix(m.version, "v")
 	lines := []string{m.header(width), "", m.tabs(width), p.rule(width), p.muted.Render(version), ""}

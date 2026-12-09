@@ -132,8 +132,8 @@ func TestShadowScreenMainScreenAttachRestoresScrollbackHistory(t *testing.T) {
 		t.Fatalf("expected full scrollback history in order, indices=%d,%d,%d,%d", i1, i60, i120, ip)
 	}
 	resync := string(s.ResyncSnapshot())
-	if strings.Contains(resync, "HISTORY-001") || !strings.Contains(resync, "LIVE-PROMPT>") {
-		t.Fatalf("resync snapshot should stay bounded to visible viewport, got %q", resync)
+	if !strings.Contains(resync, "\x1b[H\x1b[2J\x1b[3J") || !strings.Contains(resync, "HISTORY-120") || !strings.Contains(resync, "LIVE-PROMPT>") {
+		t.Fatalf("resync snapshot should reset cleanly and keep recent history + live prompt, got %q", resync)
 	}
 }
 

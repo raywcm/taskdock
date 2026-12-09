@@ -42,10 +42,29 @@ func Rows(e *vt.Emulator) []string {
 // RenderRowTrimmed renders row y while trimming trailing empty cells with default
 // attributes so snapshots do not pad lines with spaces or break copy/paste.
 func RenderRowTrimmed(e *vt.Emulator, y int) (string, bool) {
-	width := e.Width()
+	return renderLineTrimmed(e.Width(), func(x int) *uv.Cell { return e.CellAt(x, y) })
+}
+
+// RenderScrollbackRowTrimmed renders scrollback line y with trailing default-style
+// spaces trimmed.
+func RenderScrollbackRowTrimmed(e *vt.Emulator, y int) (string, bool) {
+	sb := e.Scrollback()
+	if sb == nil || y < 0 || y >= sb.Len() {
+		return "", false
+	}
+	line := sb.Line(y)
+	return renderLineTrimmed(len(line), func(x int) *uv.Cell {
+		if x < 0 || x >= len(line) {
+			return nil
+		}
+		return &line[x]
+	})
+}
+
+func renderLineTrimmed(width int, at func(int) *uv.Cell) (string, bool) {
 	end := 0
 	for x := width - 1; x >= 0; x-- {
-		cell := e.CellAt(x, y)
+		cell := at(x)
 		if cell == nil {
 			continue
 		}
@@ -62,7 +81,7 @@ func RenderRowTrimmed(e *vt.Emulator, y int) (string, bool) {
 	if end == 0 {
 		return "", false
 	}
-	return renderRow(end, func(x int) *uv.Cell { return e.CellAt(x, y) }), true
+	return renderRow(end, at), true
 }
 
 func renderRow(width int, at func(int) *uv.Cell) string {

@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"bytes"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -110,5 +111,28 @@ func TestShadowScreenAsyncResizePreservesStreamOrderAndDoesNotBlockOnEmulation(t
 	snap := string(s.AttachSnapshot())
 	if !strings.Contains(snap, "NEW-ROW-24") || !strings.Contains(snap, "\x1b[24;1H") || strings.Contains(snap, "OLD-ROW") {
 		t.Fatalf("expected post-resize frame positioned at row 24, got %q", snap)
+	}
+}
+
+func TestShadowScreenMainScreenAttachRestoresScrollbackHistory(t *testing.T) {
+	s := newShadowScreen(task.Size{Rows: 10, Cols: 40})
+	defer s.Close()
+
+	for i := 1; i <= 120; i++ {
+		s.Write([]byte(fmt.Sprintf("HISTORY-%03d\r\n", i)))
+	}
+	s.Write([]byte("LIVE-PROMPT> "))
+
+	snap := string(s.AttachSnapshot())
+	i1 := strings.Index(snap, "HISTORY-001")
+	i60 := strings.Index(snap, "HISTORY-060")
+	i120 := strings.Index(snap, "HISTORY-120")
+	ip := strings.Index(snap, "LIVE-PROMPT>")
+	if i1 < 0 || i60 < 0 || i120 < 0 || ip < 0 || !(i1 < i60 && i60 < i120 && i120 < ip) {
+		t.Fatalf("expected full scrollback history in order, indices=%d,%d,%d,%d", i1, i60, i120, ip)
+	}
+	resync := string(s.ResyncSnapshot())
+	if strings.Contains(resync, "HISTORY-001") || !strings.Contains(resync, "LIVE-PROMPT>") {
+		t.Fatalf("resync snapshot should stay bounded to visible viewport, got %q", resync)
 	}
 }

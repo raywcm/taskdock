@@ -15,7 +15,11 @@ import (
 	"github.com/raywcm/taskdock/internal/vtscreen"
 )
 
-const maxShadowPending = 256 * 1024
+const (
+	maxShadowPending         = 256 * 1024
+	shadowScrollbackLines    = 4000
+	maxAttachScrollbackBytes = 2 * 1024 * 1024
+)
 
 type shadowResizeOp struct {
 	bytes []byte
@@ -137,8 +141,7 @@ func newShadowScreen(size task.Size) *shadowScreen {
 	cols := min(512, max(1, int(size.Cols)))
 	rows := min(256, max(1, int(size.Rows)))
 	e := vtscreen.New(cols, rows)
-	// Snapshots only render the visible screen, never scrollback history.
-	e.SetScrollbackSize(0)
+	e.SetScrollbackSize(shadowScrollbackLines)
 	s := &shadowScreen{
 		e:           e,
 		wake:        make(chan struct{}, 1),
@@ -426,20 +429,31 @@ func (s *shadowScreen) renderLocked(fullReset bool) []byte {
 		return b.Bytes()
 	}
 
-	// Main-screen attach: stream lines sequentially so the outer terminal's
-	// native scrollback and attach banner are preserved.
+	// Main-screen attach: stream retained scrollback followed by the visible
+	// viewport so native scrollback, history, and the attach banner are preserved.
+	sbRows := s.scrollbackRowsLocked()
 	endRow := max(lastRow, curY)
-	if lastRow < 0 && curY == 0 && curX == 0 {
+	if len(sbRows) == 0 && lastRow < 0 && curY == 0 && curX == 0 {
 		s.writeModesLocked(&b)
 		return b.Bytes()
 	}
 	b.WriteString("\x1b[?25l\x1b[0m")
+	emitted := 0
+	for _, line := range sbRows {
+		if emitted > 0 {
+			b.WriteString("\r\n")
+		}
+		b.WriteString(line)
+		b.WriteString("\x1b[K")
+		emitted++
+	}
 	for y := 0; y <= endRow; y++ {
-		if y > 0 {
+		if emitted > 0 {
 			b.WriteString("\r\n")
 		}
 		b.WriteString(rows[y])
 		b.WriteString("\x1b[K")
+		emitted++
 	}
 	if curY < endRow {
 		fmt.Fprintf(&b, "\x1b[%dA", endRow-curY)
@@ -447,6 +461,35 @@ func (s *shadowScreen) renderLocked(fullReset bool) []byte {
 	fmt.Fprintf(&b, "\x1b[%dG", curX+1)
 	s.writeModesLocked(&b)
 	return b.Bytes()
+}
+
+func (s *shadowScreen) scrollbackRowsLocked() []string {
+	sbLen := s.e.ScrollbackLen()
+	if sbLen <= 0 {
+		return nil
+	}
+	// Walk backwards from the most recent scrollback line so we always retain
+	// the newest history within the snapshot byte budget.
+	rev := make([]string, 0, min(sbLen, 256))
+	totalBytes := 0
+	for y := sbLen - 1; y >= 0; y-- {
+		line, _ := vtscreen.RenderScrollbackRowTrimmed(s.e, y)
+		lineBytes := len(line) + 5 // "\r\n" + "\x1b[K"
+		if totalBytes+lineBytes > maxAttachScrollbackBytes {
+			break
+		}
+		totalBytes += lineBytes
+		rev = append(rev, line)
+	}
+	// Reverse into chronological order and drop leading blank lines.
+	for i, j := 0, len(rev)-1; i < j; i, j = i+1, j-1 {
+		rev[i], rev[j] = rev[j], rev[i]
+	}
+	firstNonEmpty := 0
+	for firstNonEmpty < len(rev) && rev[firstNonEmpty] == "" {
+		firstNonEmpty++
+	}
+	return rev[firstNonEmpty:]
 }
 
 func (s *shadowScreen) writeModesLocked(b *bytes.Buffer) {

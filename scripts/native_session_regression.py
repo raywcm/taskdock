@@ -272,6 +272,28 @@ while True:
     print("PASS small-window join resizes shadow snapshot before rendering onto 24x80", flush=True)
 
 
+def check_main_screen_scrollback_restored_on_reconnect(h):
+    script = (
+        "import sys; "
+        "[sys.stdout.write(f'TURN-{i:03d}\\n') for i in range(1, 121)]; "
+        "sys.stdout.write('AGENT-PROMPT> '); sys.stdout.flush(); input()"
+    )
+    ref = h.create("scrollback-agent", sys.executable, "-c", script)
+    until(lambda: b"AGENT-PROMPT>" in h.cli("logs", ref).stdout)
+    pid, fd = h.spawn_tty("attach", ref)
+    raw = wait_output(fd, b"AGENT-PROMPT>")
+    i1 = raw.find(b"TURN-001")
+    i60 = raw.find(b"TURN-060")
+    i120 = raw.find(b"TURN-120")
+    ip = raw.find(b"AGENT-PROMPT>")
+    assert i1 >= 0 and i60 > i1 and i120 > i60 and ip > i120, (i1, i60, i120, ip)
+    os.write(fd, b"\x11")
+    assert h.join(pid) == 0
+    h.cli("stop", ref)
+    h.cli("delete", ref)
+    print("PASS main-screen reconnect restores full retained scrollback history before viewport", flush=True)
+
+
 def main():
     binary = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "bin/tdock").resolve()
     with tempfile.TemporaryDirectory(prefix="tdock-native-") as root:
@@ -283,6 +305,7 @@ def main():
             check_overflow_self_healing(h)
             check_shared_smallest_window_and_title(h)
             check_small_join_snapshot_resizes_first(h)
+            check_main_screen_scrollback_restored_on_reconnect(h)
         finally:
             h.cleanup()
 

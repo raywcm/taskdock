@@ -25,8 +25,8 @@ func TestShadowScreenMainScreenSnapshotPreservesScrollbackAndCursor(t *testing.T
 	if !strings.Contains(snap, "line-one") || !strings.Contains(snap, "prompt>") {
 		t.Fatalf("expected visible text in snapshot, got %q", snap)
 	}
-	if !strings.HasSuffix(snap, "\x1b[?25h") {
-		t.Fatalf("expected cursor visible restore, got %q", snap)
+	if !strings.HasSuffix(snap, "\x1b[?25h\x1b[?2026l") {
+		t.Fatalf("expected cursor visible and sync end restore, got %q", snap)
 	}
 }
 
@@ -134,5 +134,34 @@ func TestShadowScreenMainScreenAttachRestoresScrollbackHistory(t *testing.T) {
 	resync := string(s.ResyncSnapshot())
 	if strings.Contains(resync, "HISTORY-001") || !strings.Contains(resync, "LIVE-PROMPT>") {
 		t.Fatalf("resync snapshot should stay bounded to visible viewport, got %q", resync)
+	}
+}
+
+func TestShadowScreenMainScreenED2DoesNotPolluteScrollback(t *testing.T) {
+	s := newShadowScreen(task.Size{Rows: 10, Cols: 40})
+	defer s.Close()
+
+	for i := 1; i <= 50; i++ {
+		s.Write([]byte(fmt.Sprintf("\x1b[2J\x1b[HFRAME-%02d\r\n", i)))
+	}
+	snap := string(s.AttachSnapshot())
+	if strings.Contains(snap, "FRAME-01") || !strings.Contains(snap, "FRAME-50") {
+		t.Fatalf("ED 2 redraws should not accumulate stale frames in scrollback, got %q", snap)
+	}
+}
+
+func TestShadowScreenScrollbackStaysBoundedForFastAttach(t *testing.T) {
+	s := newShadowScreen(task.Size{Rows: 10, Cols: 40})
+	defer s.Close()
+
+	for i := 1; i <= 600; i++ {
+		s.Write([]byte(fmt.Sprintf("LINE-%03d\r\n", i)))
+	}
+	snap := string(s.AttachSnapshot())
+	if !strings.Contains(snap, "\x1b[?2026h") || !strings.Contains(snap, "\x1b[?2026l") {
+		t.Fatalf("expected synchronized output markers around snapshot")
+	}
+	if strings.Contains(snap, "LINE-001") || !strings.Contains(snap, "LINE-600") {
+		t.Fatalf("expected scrollback capped to recent lines, got len=%d", len(snap))
 	}
 }

@@ -87,6 +87,7 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 	defer session.Close()
 
 	hasSnapshot := slices.Contains(session.Welcome.Capabilities, protocol.SnapshotCapability)
+	hasAltScreenState := slices.Contains(session.Welcome.Capabilities, protocol.AltScreenStateCapability)
 	var restore *recovery
 	if !hasSnapshot {
 		cached, _ := repository.LoadTerminalModes(r.TaskID)
@@ -188,6 +189,17 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 				}
 			}
 		} else {
+			clearMain := false
+			if hasAltScreenState {
+				clearMain = !session.Welcome.AltScreen && (options.FromTUI || session.Welcome.Replay == "snapshot")
+			} else {
+				clearMain = options.FromTUI && session.Welcome.Replay != "snapshot"
+			}
+			if clearMain {
+				if err := writeTTY(attachCtx, fd, []byte("\x1b[3J\x1b[2J\x1b[H")); err != nil {
+					return err
+				}
+			}
 			if err := writeTTY(attachCtx, fd, []byte(identity.banner())); err != nil {
 				return err
 			}
@@ -400,7 +412,7 @@ func runResizeLoop(ctx context.Context, readOnly bool, delay time.Duration, resi
 }
 
 func resetModes(output io.Writer, leaveAltScreen bool) error {
-	seq := "\x1b[0m\x1b[?9l\x1b[?1000l\x1b[?1001l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l\x1b[?1004l\x1b[?2004l\x1b[?1l\x1b>\x1b[4l\x1b[?7h\x1b[<u\x1b[>4;0m"
+	seq := "\x1b[?2026l\x1b[0m\x1b[?9l\x1b[?1000l\x1b[?1001l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l\x1b[?1004l\x1b[?2004l\x1b[?1l\x1b>\x1b[4l\x1b[?7h\x1b[<u\x1b[>4;0m"
 	if leaveAltScreen {
 		seq += "\x1b[?1049l"
 	}

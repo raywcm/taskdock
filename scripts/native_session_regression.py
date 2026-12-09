@@ -282,6 +282,8 @@ def check_main_screen_scrollback_restored_on_reconnect(h):
     until(lambda: b"AGENT-PROMPT>" in h.cli("logs", ref).stdout)
     pid, fd = h.spawn_tty("attach", ref)
     raw = wait_output(fd, b"AGENT-PROMPT>")
+    assert b"\x1b[3J\x1b[2J\x1b[H" in raw, raw[:120]
+    assert b"\x1b[?2026h" in raw and b"\x1b[?2026l" in raw, raw[:120]
     i1 = raw.find(b"TURN-001")
     i60 = raw.find(b"TURN-060")
     i120 = raw.find(b"TURN-120")
@@ -291,7 +293,37 @@ def check_main_screen_scrollback_restored_on_reconnect(h):
     assert h.join(pid) == 0
     h.cli("stop", ref)
     h.cli("delete", ref)
-    print("PASS main-screen reconnect restores full retained scrollback history before viewport", flush=True)
+    print("PASS main-screen reconnect restores bounded scrollback with clean clear and sync output", flush=True)
+
+
+def check_tui_session_switch_clears_previous_history(h):
+    a_ref = h.create("sess-a", sys.executable, "-c", "import sys; print('OLD-SESSION-LEFTOVER', flush=True); input()")
+    b_ref = h.create("sess-b", sys.executable, "-c", "import sys; print('NEW-SESSION-CLEAN', flush=True); input()")
+    until(lambda: b"OLD-SESSION-LEFTOVER" in h.cli("logs", a_ref).stdout)
+    until(lambda: b"NEW-SESSION-CLEAN" in h.cli("logs", b_ref).stdout)
+
+    tui_pid, tui_fd = h.spawn_tty()
+    tui_term = Terminal()
+    wait_view(tui_fd, tui_term, lambda s: "sess-a" in s and "sess-b" in s)
+    # Enter the first session (most recent = sess-b or sess-a), then switch to the other.
+    os.write(tui_fd, b"\r")
+    first_seen = wait_view(tui_fd, tui_term, lambda s: "OLD-SESSION-LEFTOVER" in s or "NEW-SESSION-CLEAN" in s)
+    first_marker = "OLD-SESSION-LEFTOVER" if "OLD-SESSION-LEFTOVER" in first_seen else "NEW-SESSION-CLEAN"
+    second_marker = "NEW-SESSION-CLEAN" if first_marker == "OLD-SESSION-LEFTOVER" else "OLD-SESSION-LEFTOVER"
+    os.write(tui_fd, b"\x11")
+    wait_view(tui_fd, tui_term, lambda s: "sess-a" in s and "sess-b" in s and "Memory" in s)
+    os.write(tui_fd, b"j\r")
+    second_view = wait_view(tui_fd, tui_term, lambda s: second_marker in s)
+    assert first_marker not in second_view, second_view
+    os.write(tui_fd, b"\x11")
+    wait_view(tui_fd, tui_term, lambda s: "sess-a" in s and "sess-b" in s and "Memory" in s)
+    os.write(tui_fd, b"q")
+    assert h.join(tui_pid, on_output=tui_term.feed) == 0
+    h.cli("stop", a_ref)
+    h.cli("stop", b_ref)
+    h.cli("delete", a_ref)
+    h.cli("delete", b_ref)
+    print("PASS TUI session switch clears previous session screen and scrollback", flush=True)
 
 
 def main():
@@ -306,6 +338,7 @@ def main():
             check_shared_smallest_window_and_title(h)
             check_small_join_snapshot_resizes_first(h)
             check_main_screen_scrollback_restored_on_reconnect(h)
+            check_tui_session_switch_clears_previous_history(h)
         finally:
             h.cleanup()
 

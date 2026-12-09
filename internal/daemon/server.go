@@ -442,12 +442,13 @@ func (s *server) serve(conn *net.UnixConn) {
 	size := s.size
 	welcome := protocol.WelcomeMessage{
 		TaskID: current.TaskID, InstanceID: current.InstanceID, Replay: replay, Size: &size,
-		Capabilities: []string{protocol.AttachModesCapability, protocol.OutputByteQueueCapability, protocol.GuardedInputCapability, protocol.IdleInputCapability, protocol.SnapshotCapability},
+		Capabilities: []string{protocol.AttachModesCapability, protocol.OutputByteQueueCapability, protocol.GuardedInputCapability, protocol.IdleInputCapability, protocol.SnapshotCapability, protocol.AltScreenStateCapability},
 	}
 	if sub != nil {
 		welcome.AttachMode = mode
 		welcome.SizeOwner = s.hub.OwnsSize(sub)
 		welcome.Writers = s.hub.Writers()
+		welcome.AltScreen = s.shadow.AltScreen()
 	}
 	err = wire.Send(ipc.JSON(protocol.Welcome, welcome))
 	s.attachMu.Unlock()

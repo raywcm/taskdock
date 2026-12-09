@@ -17,8 +17,8 @@ import (
 
 const (
 	maxShadowPending         = 256 * 1024
-	shadowScrollbackLines    = 4000
-	maxAttachScrollbackBytes = 2 * 1024 * 1024
+	shadowScrollbackLines    = 400
+	maxAttachScrollbackBytes = 128 * 1024
 )
 
 type shadowResizeOp struct {
@@ -142,6 +142,20 @@ func newShadowScreen(size task.Size) *shadowScreen {
 	rows := min(256, max(1, int(size.Rows)))
 	e := vtscreen.New(cols, rows)
 	e.SetScrollbackSize(shadowScrollbackLines)
+	// Match standard xterm ED 2 on the main screen: clear the viewport without
+	// pushing full-screen redraw frames into scrollback on every repaint.
+	e.RegisterCsiHandler('J', func(params ansi.Params) bool {
+		n, _, _ := params.Param(0, 0)
+		if n != 2 || e.IsAltScreen() {
+			return false
+		}
+		for y := 0; y < e.Height(); y++ {
+			for x := 0; x < e.Width(); x++ {
+				e.SetCell(x, y, nil)
+			}
+		}
+		return true
+	})
 	s := &shadowScreen{
 		e:           e,
 		wake:        make(chan struct{}, 1),
@@ -362,6 +376,14 @@ func (s *shadowScreen) Resize(size task.Size) {
 	}
 }
 
+// AltScreen reports whether the observed PTY stream is currently in an
+// alternate screen buffer (?47/?1047/?1049).
+func (s *shadowScreen) AltScreen() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.altScreen
+}
+
 // AttachSnapshot renders the current terminal screen and active modes for a
 // newly attached native client. On the main screen it avoids clearing the
 // caller's outer scrollback so the attach banner and history remain intact.
@@ -398,7 +420,7 @@ func (s *shadowScreen) renderLocked(fullReset bool) []byte {
 	curX := min(max(0, pos.X), max(0, s.e.Width()-1))
 
 	if s.altScreen {
-		b.WriteString("\x1b[?1049h\x1b[?25l\x1b[0m\x1b[r\x1b[H\x1b[2J")
+		b.WriteString("\x1b[?2026h\x1b[?1049h\x1b[?25l\x1b[0m\x1b[r\x1b[H\x1b[2J")
 		for y := 0; y < height; y++ {
 			if row, ok := vtscreen.RenderRowTrimmed(s.e, y); ok {
 				fmt.Fprintf(&b, "\x1b[%d;1H%s", y+1, row)
@@ -406,6 +428,7 @@ func (s *shadowScreen) renderLocked(fullReset bool) []byte {
 		}
 		fmt.Fprintf(&b, "\x1b[%d;%dH", curY+1, curX+1)
 		s.writeModesLocked(&b)
+		b.WriteString("\x1b[?2026l")
 		return b.Bytes()
 	}
 
@@ -437,7 +460,7 @@ func (s *shadowScreen) renderLocked(fullReset bool) []byte {
 		s.writeModesLocked(&b)
 		return b.Bytes()
 	}
-	b.WriteString("\x1b[?25l\x1b[0m")
+	b.WriteString("\x1b[?2026h\x1b[?25l\x1b[0m")
 	emitted := 0
 	for _, line := range sbRows {
 		if emitted > 0 {
@@ -460,6 +483,7 @@ func (s *shadowScreen) renderLocked(fullReset bool) []byte {
 	}
 	fmt.Fprintf(&b, "\x1b[%dG", curX+1)
 	s.writeModesLocked(&b)
+	b.WriteString("\x1b[?2026l")
 	return b.Bytes()
 }
 

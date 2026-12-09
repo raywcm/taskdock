@@ -133,6 +133,7 @@ type WelcomeMessage struct {
 	AttachMode   string     `json:"attach_mode,omitempty"`
 	SizeOwner    bool       `json:"size_owner,omitempty"`
 	Writers      int        `json:"writers,omitempty"`
+	AltScreen    bool       `json:"alt_screen,omitempty"`
 	Size         *task.Size `json:"size,omitempty"`
 	Capabilities []string   `json:"capabilities,omitempty"`
 }
@@ -143,6 +144,7 @@ const (
 	GuardedInputCapability    = "guarded-input-v1"
 	IdleInputCapability       = "idle-input-v1"
 	SnapshotCapability        = "snapshot-v1"
+	AltScreenStateCapability  = "alt-screen-state-v1"
 	AttachExclusive           = "exclusive"
 	AttachTakeover            = "takeover"
 	AttachReadOnly            = "readonly"

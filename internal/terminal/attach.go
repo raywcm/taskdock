@@ -308,13 +308,6 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 		})
 		wg.Go(func() {
 			currentSharedLabel := sharedLabel
-			progress := newSnapshotProgress(session.Welcome.Replay, session.Welcome.SnapshotBytes)
-			if start := progress.startSeq(); len(start) > 0 {
-				if err := writeTTY(attachCtx, fd, start); err != nil {
-					events <- event{err: err}
-					return
-				}
-			}
 			for {
 				var next Incoming
 				if len(pending) > 0 {
@@ -338,7 +331,6 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 				switch frame.Kind {
 				case protocol.Output:
 					n := uint64(len(frame.Payload))
-					snapPart := min(skip, n)
 					if skip >= n {
 						skip -= n
 					} else {
@@ -349,20 +341,7 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 					if !altTracker.Active() && len(frame.Payload) > 0 {
 						touchedMain = true
 					}
-					if snapPart > 0 && progress != nil && progress.active {
-						if err := progress.writeChunk(frame.Payload[:snapPart], func(p []byte) error {
-							return writeTTY(attachCtx, fd, p)
-						}); err != nil {
-							events <- event{err: err}
-							return
-						}
-						if snapPart < n {
-							if err := writeTTY(attachCtx, fd, frame.Payload[snapPart:]); err != nil {
-								events <- event{err: err}
-								return
-							}
-						}
-					} else if err := writeTTY(attachCtx, fd, frame.Payload); err != nil {
+					if err := writeTTY(attachCtx, fd, frame.Payload); err != nil {
 						events <- event{err: err}
 						return
 					}
@@ -523,82 +502,13 @@ func runResizeLoop(ctx context.Context, readOnly bool, delay time.Duration, resi
 	}
 }
 
-const (
-	snapshotProgressThreshold = 8 * 1024
-	snapshotProgressSlice     = 8 * 1024
-	clearTabProgress          = "\x1b]9;4;0\x07"
-)
-
-type snapshotProgress struct {
-	total   uint64
-	sent    uint64
-	lastPct int
-	active  bool
-}
-
-func newSnapshotProgress(replay string, total uint64) *snapshotProgress {
-	if replay != "snapshot" || total < snapshotProgressThreshold {
-		return nil
-	}
-	return &snapshotProgress{total: total, lastPct: -1}
-}
-
-func (p *snapshotProgress) startSeq() []byte {
-	if p == nil || p.active {
-		return nil
-	}
-	p.active = true
-	p.lastPct = 0
-	return []byte("\x1b]9;4;1;0\x07")
-}
-
-func (p *snapshotProgress) writeChunk(chunk []byte, write func([]byte) error) error {
-	if p == nil || !p.active {
-		return write(chunk)
-	}
-	for len(chunk) > 0 {
-		step := min(len(chunk), snapshotProgressSlice)
-		if step < len(chunk) {
-			if nl := bytes.LastIndexByte(chunk[:step], '\n'); nl >= 0 {
-				step = nl + 1
-			}
-		}
-		piece := chunk[:step]
-		chunk = chunk[step:]
-		if err := write(piece); err != nil {
-			return err
-		}
-		p.sent = min(p.total, p.sent+uint64(len(piece)))
-		// Only inject OSC 9;4 at guaranteed GroundState boundaries: right after
-		// a newline or at the very end of the snapshot (never mid-CSI/UTF-8).
-		if p.sent >= p.total {
-			p.active = false
-			p.lastPct = 100
-			if err := write([]byte("\x1b]9;4;1;100\x07" + clearTabProgress)); err != nil {
-				return err
-			}
-			continue
-		}
-		if piece[len(piece)-1] == '\n' {
-			pct := min(99, int((p.sent*100)/p.total))
-			if pct > p.lastPct {
-				p.lastPct = pct
-				if err := write([]byte(fmt.Sprintf("\x1b]9;4;1;%d\x07", pct))); err != nil {
-					return err
-				}
-			}
-		}
-	}
-	return nil
-}
-
 func startsWithAltScreen(p []byte) bool {
 	p = bytes.TrimPrefix(p, []byte("\x1b[?2026h"))
 	return bytes.HasPrefix(p, []byte("\x1b[?1049h")) || bytes.HasPrefix(p, []byte("\x1b[?1047h")) || bytes.HasPrefix(p, []byte("\x1b[?47h"))
 }
 
 func resetModes(output io.Writer, leaveAltScreen bool) error {
-	seq := "\x1b[?2026l" + clearTabProgress + "\x1b[0m\x1b[?9l\x1b[?1000l\x1b[?1001l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l\x1b[?1004l\x1b[?2004l\x1b[?1l\x1b>\x1b[4l\x1b[?7h\x1b[<u\x1b[>4;0m"
+	seq := "\x1b[?2026l\x1b[0m\x1b[?9l\x1b[?1000l\x1b[?1001l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l\x1b[?1004l\x1b[?2004l\x1b[?1l\x1b>\x1b[4l\x1b[?7h\x1b[<u\x1b[>4;0m"
 	if leaveAltScreen {
 		seq += "\x1b[?1049l"
 	}

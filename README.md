@@ -4,33 +4,45 @@
   <tr>
     <td width="50%" align="center">
       <strong>TaskDock</strong><br>
-      <img src="docs/assets/sessions.png" width="100%" alt="TaskDock session list with CPU and memory usage">
+      <img src="docs/assets/sessions.png" width="100%" alt="TaskDock session list with live CPU and memory usage">
     </td>
     <td width="50%" align="center">
-      <strong>Claude Code</strong><br>
-      <img src="docs/assets/claude.png" width="100%" alt="Claude Code with TaskDock's session name and memory status row">
+      <strong>Native Shell</strong><br>
+      <img src="docs/assets/native-shell.png" width="100%" alt="Native bash session with TaskDock prompt prefix, attach/detach banners, and OSC 2 title">
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
       <strong>OpenCode</strong><br>
-      <img src="docs/assets/opencode.png" width="100%" alt="OpenCode in TaskDock's split monitor">
+      <img src="docs/assets/opencode.png" width="100%" alt="OpenCode running natively full-screen inside TaskDock">
     </td>
     <td width="50%" align="center">
       <strong>htop</strong><br>
-      <img src="docs/assets/htop.png" width="100%" alt="htop monitoring real processes in TaskDock">
+      <img src="docs/assets/htop.png" width="100%" alt="htop running natively full-screen inside TaskDock">
     </td>
   </tr>
 </table>
 
-Keep terminal programs running after you close the terminal or lose SSH.
-Reconnect from a task list, monitor output, or share control from another
-terminal. Linux and macOS, one binary.
+Keep terminal programs running after you close your terminal or lose SSH.
+Reconnect from a lightweight task list or share control from multiple terminals.
+Linux and macOS, single binary, zero external dependencies.
 
-Use it for shells, editors, development servers and long-running commands.
-Coding agents such as **Codex, Claude Code and OpenCode** work the same way:
-they run as their native CLI programs, with their own interface. No plugins,
-wrappers or tmux setup.
+TaskDock uses **pure native TTY passthrough** instead of wrapping applications
+in a client-side VT emulator. Native scrollback, touch scrolling and selection
+(including mobile SSH clients such as Termius), Kitty keyboard shortcuts
+(`Shift+Enter`), truecolor, mouse, and OSC sequences go straight to your real
+terminal. Coding agents such as **Codex, Claude Code, and OpenCode**, shells,
+editors, and TUIs run natively without plugins, wrappers, or tmux configuration.
+
+## Highlights
+
+- **Pure native TTY passthrough**: Zero client-side VT redraw layer, zero `TERM` / `TMUX_PANE` spoofing, near-zero idle CPU.
+- **Instant reconnect & burst self-healing**: Each task daemon runs a passive shadow screen off the hot path to restore screen contents and terminal modes immediately on reconnect—and automatically resyncs slow SSH connections during multi-megabyte output bursts instead of disconnecting.
+- **Non-intrusive session indicators**:
+  - Localized attach/detach banners (`Ctrl+Q` / `F12` to detach).
+  - Automatic `(<name>)` shell prompt prefix for interactive `bash` and `zsh` (updates live on `tdock rename`; set `TDOCK_NO_PROMPT=1` to disable).
+  - Dynamic `OSC 2` window/tab title (`TaskDock · <name> [id]`), updating when multiple controllers share a session and restoring on detach.
+- **Cooperative multi-terminal control**: Shared control by default, with PTY dimensions automatically adapting to the **smallest** active controller (`min(rows), min(cols)`) and restoring larger dimensions when smaller controllers detach. Read-only viewers never resize or send input.
 
 ## Install
 
@@ -39,14 +51,14 @@ curl -fsSL https://github.com/raywcm/taskdock/releases/latest/download/install.s
 ```
 
 Installs to `~/.local/bin` after SHA-256 verification. Supports Linux and macOS
-on amd64/arm64. Add `~/.local/bin` to PATH. Existing tasks keep running on upgrade.
-See [releases](https://github.com/raywcm/taskdock/releases) for archives and Deb/RPM
-packages, or [installation options](docs/installation.md) for a specific version
-or installation directory.
+on `amd64`/`arm64`. Add `~/.local/bin` to `PATH`. Existing tasks keep running on
+upgrade. See [releases](https://github.com/raywcm/taskdock/releases) for archives
+and Deb/RPM packages, or [installation options](docs/installation.md) for a
+specific version or installation directory.
 
 ### From source
 
-Requires Go 1.26+, Git and make. Go is not needed at runtime.
+Requires Go 1.26+, Git, and `make`. Go is not needed at runtime.
 
 ```sh
 git clone https://github.com/raywcm/taskdock.git
@@ -55,11 +67,11 @@ make build
 ./scripts/install.sh --prefix "$HOME/.local" ./bin/tdock
 ```
 
-Add `~/.local/bin` to PATH, or run `./bin/tdock` directly.
+Add `~/.local/bin` to `PATH`, or run `./bin/tdock` directly.
 
 ## Use
 
-For coding agents, use the tools you already have installed:
+Start coding agents, shells, or long-running tools in detached or foreground sessions:
 
 ```sh
 tdock new -ds codex -- codex
@@ -68,63 +80,43 @@ tdock new -ds opencode -- opencode
 tdock
 ```
 
-Select a session and press Enter to open it, or `v` to control it
-beside the session list. Sessions keep running when you leave TaskDock.
-See [compatibility](docs/compatibility.md) for tested versions and terminal limits.
-
-Shells and other terminal programs work the same way:
+Select a session and press **Enter** to attach natively. Press **Ctrl+Q** or
+**F12** at any time to detach and return to the task list while the program keeps
+running in the background.
 
 ```sh
 tdock new -s work -- bash
-tdock new -s project -n review -- codex
-# Press Ctrl+Q to detach. The task keeps running.
+# Prompt shows (work) ...; press Ctrl+Q or F12 to detach.
 tdock
-# Select work and press Enter to reconnect.
+# Select work and press Enter to reconnect with your screen restored.
 ```
 
-When using SSH, run tdock on the remote host. Reconnect to the same host and
+When using SSH, run `tdock` on the remote host. Reconnect to the same host and
 account after a dropped connection. Tasks do not survive a host reboot.
 
 | In the task list | Action |
 | --- | --- |
-| ↑/↓, Enter | Select and enter a task; stopped tasks open history |
-| Tab / Shift+Tab | Switch Running, History and Settings tabs |
-| n, F2, s, Delete | Create, rename, stop or delete; stop/delete require confirmation |
-| v | Open monitor control |
-| Shift+↑/↓ | Move the selected session; order is saved across terminals |
-| Ctrl+F | Search all sessions by name, ID, directory or command |
-| c | Choose takeover, read-only or shared control |
-| t | Browse existing tmux sessions and preview their active panes |
-| F5, F1/? | Refresh or show help |
-| q / Ctrl+C | Exit the manager without stopping tasks |
+| `↑/↓`, `Enter` | Select and attach natively to a running session |
+| `Tab` / `Shift+Tab`, `←/→` | Switch between **Running** and **Settings** tabs |
+| `n`, `F2`/`e`, `s`, `Delete`/`x` | Create, rename, stop, or delete (stop/delete require confirmation) |
+| `Shift+↑/↓` | Reorder sessions (saved across terminals) |
+| `Ctrl+F` | Search running sessions by name, ID, directory, or command |
+| `c` | Choose shared control, read-only, or confirmed takeover |
+| `F5`/`r`, `,`, `F1`/`?` | Refresh, open settings, or show keyboard help |
+| `q` / `Ctrl+C` | Exit the manager without stopping tasks |
 
-Press `,` to change **Theme** and **Color mode** independently.
-Classic highlights the selected row. The default Terminal theme uses your terminal’s background for the list
-and marks the selection with a colored `›`. Both support automatic, dark, and
-light colors. Press Enter to save or Esc to cancel.
+Press `,` to change **Language**, **Theme** (`Terminal` or `Classic`), **Color
+mode** (`Automatic`, `Dark`, or `Light`), **Refresh interval**, and **CPU /
+memory** display. The default **Terminal** theme inherits your terminal's own
+background and marks selection with a colored `›`. Press `Enter` to save or
+`Esc` to cancel.
 
-Fullscreen sessions have a bottom row with the session name and process-tree
-memory use. In the Terminal theme, a soft blue background spans the full row
-and follows the light or dark color mode.
-Use `tdock --no-status` for native forwarding and terminal scrollback.
-Starting a nested manager or session inside TaskDock is blocked; `ls`, `logs` and
-other management commands remain available.
-
-Inside a task, **Ctrl+Q** or **F12** returns to the list.
-On Mac, use Control+Q. F12 may require Fn. Standalone **Ctrl+D** and **Ctrl+C**
-go to the application. Use `tdock attach --no-escape TASK` to send all keys,
-including Ctrl+Q and F12, to the application.
-
-New sessions created from the TUI open fullscreen. Ctrl+Q or F12 returns to the
-list with the new session selected. Press `v` to open the monitor, with a narrow
-session list and a wide control pane. Type
-directly, including Enter; use **Ctrl+F** to search, **↑/↓** to switch tasks, and
-**Ctrl+Q/F12** to return to the list. Esc also returns from the monitor.
-Shift+↑/↓ sends ordinary arrow keys to the application. Enter opens a session
-from the list, and `v` opens the monitor. The monitor has no fullscreen shortcut. Ctrl+Enter is ignored.
-Default connections share control automatically. Use `c` to choose read-only,
-shared control or a confirmed takeover. The first controller sets the size;
-followers do not resize the application.
+Inside a session, **Ctrl+Q** or **F12** detaches (on macOS, use `Control+Q`;
+`F12` may require `Fn`). Standalone **Ctrl+D** and **Ctrl+C** go directly to the
+application. Use `tdock attach --no-escape TASK` to forward every key, including
+`Ctrl+Q` and `F12`, to the application. Starting a nested session inside TaskDock
+is blocked, while management commands (`ls`, `logs`, `rename`, `stop`, etc.)
+remain available.
 
 ## CLI
 
@@ -132,26 +124,21 @@ followers do not resize the application.
 tdock new -ds build -- make test
 tdock ls --json
 tdock logs --follow build
+tdock rename build release-build
 tdock stop build
 tdock delete build
-tdock attach -t work -r     # Or --shared / --takeover
-tdock settings set history-retention off
+tdock attach -t work -r          # Read-only; or --shared / --takeover
+tdock settings set theme classic
 ```
 
-Common tmux session commands and flags are supported: `new-session`/`new`,
-`list-sessions`/`ls`, `attach-session`/`attach`/`a`, `rename-session`/`rename`,
-`has-session`/`has`, and `kill-session`. See [usage](docs/usage.md) for the supported
-subset and migration notes. Use `tdock tmux ls` to list sessions on an existing
-tmux server and `tdock tmux view -t NAME` to open one read-only.
+Common tmux-style session commands and flags are supported:
+`new-session`/`new` (`-s`, `-d`, `-A`, `-c`, `-n`), `list-sessions`/`ls`,
+`attach-session`/`attach`/`a` (`-t`, `-r`, `-d`), `rename-session`/`rename`,
+`has-session`/`has`, and `kill-session`/`kill`. See [usage](docs/usage.md) for
+the complete CLI reference.
 
-Stopped records and logs expire after **one hour** by default. Each task retains
-two output files of about 8 MiB. All connections use the same Unix account.
-
-The status view reconstructs a bounded screen from retained output. Native
-`--no-status` reattach restores terminal modes and requests an application redraw.
-Host-terminal scrollback belongs to that terminal. Monitoring
-shares input across terminals. The oldest controller owns the PTY size; other
-monitors fit that screen into their panes without resizing the application.
+Each task retains bounded output logs (two rotating files of ~8 MiB) on disk, and
+all IPC sockets authenticate the same Unix user account.
 
 ## Documentation
 

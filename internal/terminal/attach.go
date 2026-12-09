@@ -27,9 +27,23 @@ import (
 	"golang.org/x/term"
 )
 
+// MainSessionCursor identifies the exact main-screen byte stream already
+// rendered on this terminal so returning to the same session from the TUI can
+// resume incrementally without clearing or replaying scrollback history.
+type MainSessionCursor struct {
+	Valid      bool
+	TaskID     task.ID
+	InstanceID task.ID
+	Seq        uint64
+	DeltaEpoch uint64
+	Size       task.Size
+}
+
 type AttachResult struct {
-	Detached bool
-	ExitCode int
+	Detached    bool
+	ExitCode    int
+	TouchedMain bool
+	MainCursor  MainSessionCursor
 
 	submittedInput bool
 }
@@ -41,6 +55,7 @@ type AttachOptions struct {
 	NoStatus bool // Retained for CLI flag compatibility; native forwarding is always used.
 	FromTUI  bool
 	Mode     string
+	Resume   MainSessionCursor
 }
 
 func CurrentSize(input *os.File) task.Size {
@@ -80,7 +95,11 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 	if err != nil {
 		return AttachResult{}, err
 	}
-	session, err := ipc.ConnectAttachment(ctx, state, r, &size, options.Mode)
+	var resume *ipc.ResumeCursor
+	if options.Resume.Valid && options.Resume.TaskID == r.TaskID && options.Resume.InstanceID == r.InstanceID && options.Resume.Size == size {
+		resume = &ipc.ResumeCursor{Seq: options.Resume.Seq, Epoch: options.Resume.DeltaEpoch}
+	}
+	session, err := ipc.ConnectAttachmentWithResume(ctx, state, r, &size, options.Mode, resume)
 	if err != nil {
 		return AttachResult{}, fmt.Errorf("%w: %w", ErrConnect, err)
 	}
@@ -88,6 +107,7 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 
 	hasSnapshot := slices.Contains(session.Welcome.Capabilities, protocol.SnapshotCapability)
 	hasAltScreenState := slices.Contains(session.Welcome.Capabilities, protocol.AltScreenStateCapability)
+	hasDeltaReplay := slices.Contains(session.Welcome.Capabilities, protocol.DeltaReplayCapability)
 	var restore *recovery
 	if !hasSnapshot {
 		cached, _ := repository.LoadTerminalModes(r.TaskID)
@@ -122,6 +142,10 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 
 	var result AttachResult
 	var submittedInput bool
+	var touchedMain bool
+	seq := session.Welcome.Seq
+	skip := session.Welcome.SnapshotBytes
+	var resized atomic.Bool
 	titleActive := false
 	altTracker := newAltScreenTracker()
 	err = WithRaw(tty, func() error {
@@ -169,6 +193,7 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 		titleActive = true
 		var pending []Incoming
 		if restore != nil {
+			touchedMain = true
 			if session.Welcome.Replay != "initial" {
 				prefix := []byte(restore.prefix())
 				altTracker.Feed(prefix)
@@ -188,15 +213,48 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 					return err
 				}
 			}
-		} else {
-			clearMain := false
-			if hasAltScreenState {
-				clearMain = !session.Welcome.AltScreen && (options.FromTUI || session.Welcome.Replay == "snapshot")
-			} else {
-				clearMain = options.FromTUI && session.Welcome.Replay != "snapshot"
+		} else if session.Welcome.Replay == "delta" {
+			// Incremental resume of the main-screen session already rendered on
+			// this terminal: preserve existing screen/scrollback without flicker.
+			touchedMain = true
+		} else if hasAltScreenState {
+			if !session.Welcome.AltScreen {
+				touchedMain = true
+				if options.FromTUI || session.Welcome.Replay == "snapshot" {
+					// Clear viewport (2J) BEFORE scrollback (3J) so terminals
+					// that push cleared lines into scrollback also erase them.
+					if err := writeTTY(attachCtx, fd, []byte("\x1b[H\x1b[2J\x1b[3J")); err != nil {
+						return err
+					}
+				}
+				if err := writeTTY(attachCtx, fd, []byte(identity.banner())); err != nil {
+					return err
+				}
 			}
-			if clearMain {
-				if err := writeTTY(attachCtx, fd, []byte("\x1b[3J\x1b[2J\x1b[H")); err != nil {
+		} else if session.Welcome.Replay == "snapshot" {
+			// Older snapshot broker without alt-screen state: inspect the first
+			// already-queued snapshot frame before deciding whether to clear.
+			select {
+			case <-attachCtx.Done():
+				return attachCtx.Err()
+			case first, ok := <-frames:
+				if ok {
+					pending = append(pending, first)
+					if first.Err == nil && first.Frame.Kind == protocol.Output && !startsWithAltScreen(first.Frame.Payload) {
+						touchedMain = true
+						if err := writeTTY(attachCtx, fd, []byte("\x1b[H\x1b[2J\x1b[3J")); err != nil {
+							return err
+						}
+						if err := writeTTY(attachCtx, fd, []byte(identity.banner())); err != nil {
+							return err
+						}
+					}
+				}
+			}
+		} else {
+			touchedMain = true
+			if options.FromTUI {
+				if err := writeTTY(attachCtx, fd, []byte("\x1b[H\x1b[2J\x1b[3J")); err != nil {
 					return err
 				}
 			}
@@ -266,7 +324,17 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 				frame := next.Frame
 				switch frame.Kind {
 				case protocol.Output:
+					n := uint64(len(frame.Payload))
+					if skip >= n {
+						skip -= n
+					} else {
+						seq += n - skip
+						skip = 0
+					}
 					altTracker.Feed(frame.Payload)
+					if !altTracker.Active() && len(frame.Payload) > 0 {
+						touchedMain = true
+					}
 					if err := writeTTY(attachCtx, fd, frame.Payload); err != nil {
 						events <- event{err: err}
 						return
@@ -338,7 +406,11 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 		wg.Go(func() {
 			const resizeDebounce = 80 * time.Millisecond
 			runResizeLoop(attachCtx, readOnly, resizeDebounce, resize, func() {
-				_ = session.Send(ipc.JSON(protocol.Resize, CurrentSize(tty)))
+				cur := CurrentSize(tty)
+				if cur != size {
+					resized.Store(true)
+				}
+				_ = session.Send(ipc.JSON(protocol.Resize, cur))
 			})
 		})
 
@@ -353,6 +425,18 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 		return failure
 	})
 	result.submittedInput = submittedInput
+	result.TouchedMain = touchedMain
+	sameSize := session.Welcome.Size == nil || *session.Welcome.Size == size
+	if err == nil && result.Detached && hasDeltaReplay && touchedMain && !altTracker.Active() && skip == 0 && !resized.Load() && sameSize && CurrentSize(tty) == size {
+		result.MainCursor = MainSessionCursor{
+			Valid:      true,
+			TaskID:     r.TaskID,
+			InstanceID: r.InstanceID,
+			Seq:        seq,
+			DeltaEpoch: session.Welcome.DeltaEpoch,
+			Size:       size,
+		}
+	}
 	// termios restoration must precede this ANSI cleanup. TUI will start only after
 	// all readers exit. Only emit ?1049l when the attached session actually left
 	// the terminal in alternate screen; emitting ?1049l on the main screen triggers
@@ -409,6 +493,11 @@ func runResizeLoop(ctx context.Context, readOnly bool, delay time.Duration, resi
 			send()
 		}
 	}
+}
+
+func startsWithAltScreen(p []byte) bool {
+	p = bytes.TrimPrefix(p, []byte("\x1b[?2026h"))
+	return bytes.HasPrefix(p, []byte("\x1b[?1049h")) || bytes.HasPrefix(p, []byte("\x1b[?1047h")) || bytes.HasPrefix(p, []byte("\x1b[?47h"))
 }
 
 func resetModes(output io.Writer, leaveAltScreen bool) error {

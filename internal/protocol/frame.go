@@ -118,6 +118,9 @@ func writeAll(w io.Writer, p []byte) error {
 type HelloMessage struct {
 	Preview      bool       `json:"preview,omitempty"`
 	Snapshot     bool       `json:"snapshot,omitempty"`
+	HasCursor    bool       `json:"has_cursor,omitempty"`
+	SinceSeq     uint64     `json:"since_seq,omitempty"`
+	DeltaEpoch   uint64     `json:"delta_epoch,omitempty"`
 	TaskID       task.ID    `json:"task_id"`
 	InstanceID   task.ID    `json:"instance_id"`
 	Mode         string     `json:"mode"` // "attach" or "control"
@@ -127,15 +130,18 @@ type HelloMessage struct {
 }
 
 type WelcomeMessage struct {
-	TaskID       task.ID    `json:"task_id"`
-	InstanceID   task.ID    `json:"instance_id"`
-	Replay       string     `json:"replay"` // "none", or "initial" for a new foreground task
-	AttachMode   string     `json:"attach_mode,omitempty"`
-	SizeOwner    bool       `json:"size_owner,omitempty"`
-	Writers      int        `json:"writers,omitempty"`
-	AltScreen    bool       `json:"alt_screen,omitempty"`
-	Size         *task.Size `json:"size,omitempty"`
-	Capabilities []string   `json:"capabilities,omitempty"`
+	TaskID        task.ID    `json:"task_id"`
+	InstanceID    task.ID    `json:"instance_id"`
+	Replay        string     `json:"replay"` // "none", "initial", "snapshot", or "delta"
+	AttachMode    string     `json:"attach_mode,omitempty"`
+	SizeOwner     bool       `json:"size_owner,omitempty"`
+	Writers       int        `json:"writers,omitempty"`
+	AltScreen     bool       `json:"alt_screen,omitempty"`
+	Seq           uint64     `json:"seq,omitempty"`
+	DeltaEpoch    uint64     `json:"delta_epoch,omitempty"`
+	SnapshotBytes uint64     `json:"snapshot_bytes,omitempty"`
+	Size          *task.Size `json:"size,omitempty"`
+	Capabilities  []string   `json:"capabilities,omitempty"`
 }
 
 const (
@@ -145,6 +151,7 @@ const (
 	IdleInputCapability       = "idle-input-v1"
 	SnapshotCapability        = "snapshot-v1"
 	AltScreenStateCapability  = "alt-screen-state-v1"
+	DeltaReplayCapability     = "delta-replay-v1"
 	AttachExclusive           = "exclusive"
 	AttachTakeover            = "takeover"
 	AttachReadOnly            = "readonly"

@@ -160,14 +160,25 @@ func Connect(ctx context.Context, state string, r task.Runtime, mode string, siz
 	return connect(ctx, state, r, mode, size, "")
 }
 
+type ResumeCursor struct {
+	Seq   uint64
+	Epoch uint64
+}
+
 // ConnectAttachment probes capabilities before requesting a non-default mode.
 // Older v1 brokers ignore unknown JSON fields; sending readonly blindly would
 // therefore accidentally grant input control, and takeover could be ignored.
 func ConnectAttachment(ctx context.Context, state string, r task.Runtime, size *task.Size, mode string) (*Session, error) {
-	return connectAttachment(ctx, state, r, size, mode, true)
+	return connectAttachment(ctx, state, r, size, mode, true, nil)
 }
 
-func connectAttachment(ctx context.Context, state string, r task.Runtime, size *task.Size, mode string, snapshot bool) (*Session, error) {
+// ConnectAttachmentWithResume attaches with an optional incremental main-screen
+// stream cursor so returning to the same session can skip full snapshot replay.
+func ConnectAttachmentWithResume(ctx context.Context, state string, r task.Runtime, size *task.Size, mode string, resume *ResumeCursor) (*Session, error) {
+	return connectAttachment(ctx, state, r, size, mode, true, resume)
+}
+
+func connectAttachment(ctx context.Context, state string, r task.Runtime, size *task.Size, mode string, snapshot bool, resume *ResumeCursor) (*Session, error) {
 	automatic := mode == ""
 	if !automatic && !protocol.ValidAttachMode(mode) {
 		return nil, errors.New("invalid attachment mode")
@@ -188,7 +199,7 @@ func connectAttachment(ctx context.Context, state string, r task.Runtime, size *
 			return nil, &RemoteError{Code: "unsupported_attach_mode", Message: "this broker predates connection modes; existing tasks keep running, new tasks support the new modes"}
 		}
 	}
-	s, err := connect(ctx, state, r, "attach", size, mode, snapshot)
+	s, err := connectWithResume(ctx, state, r, "attach", size, mode, snapshot, resume)
 	if err != nil {
 		return nil, err
 	}
@@ -200,6 +211,10 @@ func connectAttachment(ctx context.Context, state string, r task.Runtime, size *
 }
 
 func connect(ctx context.Context, state string, r task.Runtime, mode string, size *task.Size, attachMode string, snapshot ...bool) (*Session, error) {
+	return connectWithResume(ctx, state, r, mode, size, attachMode, len(snapshot) > 0 && snapshot[0], nil)
+}
+
+func connectWithResume(ctx context.Context, state string, r task.Runtime, mode string, size *task.Size, attachMode string, snapshot bool, resume *ResumeCursor) (*Session, error) {
 	name, err := SocketPath(state, r.TaskID)
 	if err != nil {
 		return nil, err
@@ -218,10 +233,15 @@ func connect(ctx context.Context, state string, r task.Runtime, mode string, siz
 	_ = u.SetDeadline(time.Now().Add(Timeout))
 	s := &Session{Conn: u, Encoder: protocol.NewEncoder(u)}
 	hello := protocol.HelloMessage{TaskID: r.TaskID, InstanceID: r.InstanceID, Mode: mode, Size: size}
-	hello.Snapshot = len(snapshot) > 0 && snapshot[0]
+	hello.Snapshot = snapshot
+	if resume != nil {
+		hello.HasCursor = true
+		hello.SinceSeq = resume.Seq
+		hello.DeltaEpoch = resume.Epoch
+	}
 	if mode == "attach" && attachMode != "" {
 		hello.AttachMode = attachMode
-		hello.Capabilities = []string{protocol.AttachModesCapability, protocol.SnapshotCapability}
+		hello.Capabilities = []string{protocol.AttachModesCapability, protocol.SnapshotCapability, protocol.DeltaReplayCapability}
 	}
 	if err := s.Send(JSON(protocol.Hello, hello)); err != nil {
 		return fail(err)

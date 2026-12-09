@@ -149,6 +149,7 @@ func Run(ctx context.Context, state string, id task.ID, ready io.Writer) (result
 	s.shadow = newShadowScreen(size)
 	defer s.shadow.Close()
 	s.hub.SetShadow(s.shadow.Write, s.shadow.AttachSnapshot, s.shadow.ResyncSnapshot)
+	s.hub.SetDeltaHooks(s.shadow.AltScreen, s.shadow.ModesSnapshot)
 	if record.Spec.CaptureInitial {
 		s.hub.CaptureInitial()
 	}
@@ -335,6 +336,7 @@ func (s *server) applyResize(size task.Size, notify bool) error {
 	}
 	s.size = size
 	s.shadow.Resize(size)
+	s.hub.InvalidateDelta()
 	if notify {
 		s.hub.NotifySize()
 	}
@@ -418,7 +420,12 @@ func (s *server) serve(conn *net.UnixConn) {
 				return
 			}
 		}
-		sub, err = s.hub.AttachModeWithSnapshot(mode, modern, hello.Snapshot)
+		sub, err = s.hub.AttachModeWithOptions(mode, modern, broker.AttachOptions{
+			Snapshot:   hello.Snapshot,
+			HasCursor:  hello.HasCursor,
+			SinceSeq:   hello.SinceSeq,
+			DeltaEpoch: hello.DeltaEpoch,
+		})
 		if err != nil {
 			s.attachMu.Unlock()
 			reject("busy", err)
@@ -436,19 +443,24 @@ func (s *server) serve(conn *net.UnixConn) {
 	replay := "none"
 	if sub != nil && sub.Initial {
 		replay = "initial"
+	} else if sub != nil && sub.Delta {
+		replay = "delta"
 	} else if sub != nil && sub.Snapshot {
 		replay = "snapshot"
 	}
 	size := s.size
 	welcome := protocol.WelcomeMessage{
 		TaskID: current.TaskID, InstanceID: current.InstanceID, Replay: replay, Size: &size,
-		Capabilities: []string{protocol.AttachModesCapability, protocol.OutputByteQueueCapability, protocol.GuardedInputCapability, protocol.IdleInputCapability, protocol.SnapshotCapability, protocol.AltScreenStateCapability},
+		Capabilities: []string{protocol.AttachModesCapability, protocol.OutputByteQueueCapability, protocol.GuardedInputCapability, protocol.IdleInputCapability, protocol.SnapshotCapability, protocol.AltScreenStateCapability, protocol.DeltaReplayCapability},
 	}
 	if sub != nil {
 		welcome.AttachMode = mode
 		welcome.SizeOwner = s.hub.OwnsSize(sub)
 		welcome.Writers = s.hub.Writers()
 		welcome.AltScreen = s.shadow.AltScreen()
+		welcome.Seq = sub.Seq
+		welcome.DeltaEpoch = sub.DeltaEpoch
+		welcome.SnapshotBytes = sub.SnapshotBytes
 	}
 	err = wire.Send(ipc.JSON(protocol.Welcome, welcome))
 	s.attachMu.Unlock()

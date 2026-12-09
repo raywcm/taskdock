@@ -17,8 +17,8 @@ import (
 
 const (
 	maxShadowPending         = 256 * 1024
-	shadowScrollbackLines    = 400
-	maxAttachScrollbackBytes = 128 * 1024
+	shadowScrollbackLines    = 300
+	maxAttachScrollbackBytes = 96 * 1024
 )
 
 type shadowResizeOp struct {
@@ -382,6 +382,19 @@ func (s *shadowScreen) AltScreen() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.altScreen
+}
+
+// ModesSnapshot returns only the escape sequences needed to restore active
+// terminal modes, cursor visibility/style, and pen without rewriting cells.
+func (s *shadowScreen) ModesSnapshot() []byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.hasOutput {
+		return nil
+	}
+	var b bytes.Buffer
+	s.writeModesLocked(&b)
+	return b.Bytes()
 }
 
 // AttachSnapshot renders the current terminal screen and active modes for a

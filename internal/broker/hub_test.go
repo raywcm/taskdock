@@ -339,3 +339,100 @@ func TestPrepareAttachSizeHonorsModeAndExistingWriters(t *testing.T) {
 	}
 	h.Close()
 }
+
+func TestDeltaReplayResumesIncrementallyAndFallsBackCleanly(t *testing.T) {
+	var h Hub
+	alt := false
+	h.SetShadow(
+		func([]byte) {},
+		func() []byte { return []byte("FULL-SNAP") },
+		func() []byte { return []byte("RESYNC") },
+	)
+	h.SetDeltaHooks(
+		func() bool { return alt },
+		func() []byte { return []byte("\x1b[?25h") },
+	)
+	h.Publish([]byte("hello "))
+
+	// First attach has no cursor -> full snapshot.
+	s1, err := h.AttachModeWithOptions(protocol.AttachShared, true, AttachOptions{Snapshot: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s1.Snapshot || s1.Delta || s1.Seq != 6 || s1.SnapshotBytes != 9 {
+		t.Fatalf("unexpected first attach state: %+v", s1)
+	}
+	if got := string(s1.TakeOutput()); got != "FULL-SNAP" {
+		t.Fatalf("got %q, want FULL-SNAP", got)
+	}
+	h.Detach(s1)
+
+	// New output while detached -> incremental delta replay.
+	h.Publish([]byte("world"))
+	s2, err := h.AttachModeWithOptions(protocol.AttachShared, true, AttachOptions{
+		Snapshot:   true,
+		HasCursor:  true,
+		SinceSeq:   s1.Seq,
+		DeltaEpoch: s1.DeltaEpoch,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s2.Delta || s2.Snapshot || s2.Seq != 11 {
+		t.Fatalf("expected delta attach at seq=11, got %+v", s2)
+	}
+	if got := string(s2.TakeOutput()); got != "\x1b[?2026hworld\x1b[?25h\x1b[?2026l" {
+		t.Fatalf("unexpected delta payload: %q", got)
+	}
+	h.Detach(s2)
+
+	// Zero new output -> modes-only delta with no full snapshot.
+	s3, err := h.AttachModeWithOptions(protocol.AttachShared, true, AttachOptions{
+		Snapshot:   true,
+		HasCursor:  true,
+		SinceSeq:   s2.Seq,
+		DeltaEpoch: s2.DeltaEpoch,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s3.Delta || string(s3.TakeOutput()) != "\x1b[?25h" {
+		t.Fatalf("expected modes-only delta, got delta=%v", s3.Delta)
+	}
+	h.Detach(s3)
+
+	// Resize invalidation -> falls back to full snapshot.
+	h.InvalidateDelta()
+	s4, err := h.AttachModeWithOptions(protocol.AttachShared, true, AttachOptions{
+		Snapshot:   true,
+		HasCursor:  true,
+		SinceSeq:   s3.Seq,
+		DeltaEpoch: s3.DeltaEpoch,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s4.Delta || !s4.Snapshot || string(s4.TakeOutput()) != "FULL-SNAP" {
+		t.Fatalf("expected snapshot fallback after InvalidateDelta, got %+v", s4)
+	}
+	h.Detach(s4)
+
+	// Overflow past deltaRingBytes -> falls back to full snapshot.
+	chunk := bytes.Repeat([]byte("Z"), 64*1024)
+	for range deltaRingBytes/(64*1024) + 2 {
+		h.Publish(chunk)
+	}
+	s5, err := h.AttachModeWithOptions(protocol.AttachShared, true, AttachOptions{
+		Snapshot:   true,
+		HasCursor:  true,
+		SinceSeq:   s4.Seq,
+		DeltaEpoch: s4.DeltaEpoch,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s5.Delta || !s5.Snapshot {
+		t.Fatalf("expected snapshot fallback after ring overflow, got %+v", s5)
+	}
+	h.Close()
+}

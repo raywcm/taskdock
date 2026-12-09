@@ -282,7 +282,7 @@ def check_main_screen_scrollback_restored_on_reconnect(h):
     until(lambda: b"AGENT-PROMPT>" in h.cli("logs", ref).stdout)
     pid, fd = h.spawn_tty("attach", ref)
     raw = wait_output(fd, b"AGENT-PROMPT>")
-    assert b"\x1b[3J\x1b[2J\x1b[H" in raw, raw[:120]
+    assert b"\x1b[H\x1b[2J\x1b[3J" in raw, raw[:120]
     assert b"\x1b[?2026h" in raw and b"\x1b[?2026l" in raw, raw[:120]
     i1 = raw.find(b"TURN-001")
     i60 = raw.find(b"TURN-060")
@@ -296,34 +296,80 @@ def check_main_screen_scrollback_restored_on_reconnect(h):
     print("PASS main-screen reconnect restores bounded scrollback with clean clear and sync output", flush=True)
 
 
-def check_tui_session_switch_clears_previous_history(h):
-    a_ref = h.create("sess-a", sys.executable, "-c", "import sys; print('OLD-SESSION-LEFTOVER', flush=True); input()")
-    b_ref = h.create("sess-b", sys.executable, "-c", "import sys; print('NEW-SESSION-CLEAN', flush=True); input()")
-    until(lambda: b"OLD-SESSION-LEFTOVER" in h.cli("logs", a_ref).stdout)
-    until(lambda: b"NEW-SESSION-CLEAN" in h.cli("logs", b_ref).stdout)
+def check_tui_session_switch_and_delta_resume(h):
+    # Main-screen session with scrollback + live updates via file trigger, plus an alt-screen session.
+    trigger = pathlib.Path(h.root) / "delta-trigger"
+    main_script = "\n".join([
+        "import os, sys, time",
+        "for i in range(1, 81): sys.stdout.write(f'HIST-{i:03d}\\n')",
+        "sys.stdout.write('MAIN-LIVE-1\\n'); sys.stdout.flush()",
+        f"path = {str(trigger)!r}",
+        "while not os.path.exists(path): time.sleep(0.05)",
+        "sys.stdout.write('MAIN-DELTA-2\\n'); sys.stdout.flush()",
+        "input()",
+    ])
+    alt_script = (
+        "import sys; sys.stdout.write('\\x1b[?1049h\\x1b[2J\\x1b[HALT-ONLY-SCREEN'); "
+        "sys.stdout.flush(); input()"
+    )
+    a_ref = h.create("sess-main", sys.executable, "-c", main_script)
+    alt_ref = h.create("sess-alt", sys.executable, "-c", alt_script)
+    b_ref = h.create("sess-other", sys.executable, "-c", "import sys; print('OTHER-SESSION-CLEAN', flush=True); input()")
+    until(lambda: b"MAIN-LIVE-1" in h.cli("logs", a_ref).stdout)
+    until(lambda: b"ALT-ONLY-SCREEN" in h.cli("logs", alt_ref).stdout)
+    until(lambda: b"OTHER-SESSION-CLEAN" in h.cli("logs", b_ref).stdout)
 
     tui_pid, tui_fd = h.spawn_tty()
     tui_term = Terminal()
-    wait_view(tui_fd, tui_term, lambda s: "sess-a" in s and "sess-b" in s)
-    # Enter the first session (most recent = sess-b or sess-a), then switch to the other.
-    os.write(tui_fd, b"\r")
-    first_seen = wait_view(tui_fd, tui_term, lambda s: "OLD-SESSION-LEFTOVER" in s or "NEW-SESSION-CLEAN" in s)
-    first_marker = "OLD-SESSION-LEFTOVER" if "OLD-SESSION-LEFTOVER" in first_seen else "NEW-SESSION-CLEAN"
-    second_marker = "NEW-SESSION-CLEAN" if first_marker == "OLD-SESSION-LEFTOVER" else "OLD-SESSION-LEFTOVER"
+    wait_view(tui_fd, tui_term, lambda s: "sess-main" in s and "sess-alt" in s and "sess-other" in s)
+
+    def select_and_enter(target_name):
+        os.write(tui_fd, b"\x06" + target_name.encode() + b"\r")
+
+    # 1. Enter sess-main first time -> receives clear + scrollback + MAIN-LIVE-1.
+    select_and_enter("sess-main")
+    first_raw = wait_output(tui_fd, b"MAIN-LIVE-1")
+    tui_term.feed(first_raw)
+    assert b"\x1b[H\x1b[2J\x1b[3J" in first_raw, first_raw[:120]
+    assert b"HIST-001" in first_raw, "first attach should restore scrollback"
     os.write(tui_fd, b"\x11")
-    wait_view(tui_fd, tui_term, lambda s: "sess-a" in s and "sess-b" in s and "Memory" in s)
-    os.write(tui_fd, b"j\r")
-    second_view = wait_view(tui_fd, tui_term, lambda s: second_marker in s)
-    assert first_marker not in second_view, second_view
+    wait_view(tui_fd, tui_term, lambda s: "Memory" in s and "sess-main" in s)
+
+    # 2. Visit alt-screen session -> must NOT clear main screen or print main banner.
+    select_and_enter("sess-alt")
+    alt_raw = wait_output(tui_fd, b"ALT-ONLY-SCREEN")
+    tui_term.feed(alt_raw)
+    assert b"\x1b[2J\x1b[3J" not in alt_raw, alt_raw[:120]
     os.write(tui_fd, b"\x11")
-    wait_view(tui_fd, tui_term, lambda s: "sess-a" in s and "sess-b" in s and "Memory" in s)
+    wait_view(tui_fd, tui_term, lambda s: "Memory" in s and "sess-alt" in s)
+
+    # 3. Trigger new output in sess-main while detached, then re-enter sess-main:
+    # must resume via delta WITHOUT clearing screen or replaying HIST-001!
+    trigger.write_text("go")
+    until(lambda: b"MAIN-DELTA-2" in h.cli("logs", a_ref).stdout)
+    select_and_enter("sess-main")
+    delta_raw = wait_output(tui_fd, b"MAIN-DELTA-2")
+    tui_term.feed(delta_raw)
+    assert b"\x1b[2J\x1b[3J" not in delta_raw, delta_raw[:120]
+    assert b"HIST-001" not in delta_raw, "delta resume unexpectedly replayed scrollback history"
+    os.write(tui_fd, b"\x11")
+    wait_view(tui_fd, tui_term, lambda s: "Memory" in s and "sess-main" in s)
+
+    # 4. Switch to different main-screen session sess-other -> must clear sess-main completely!
+    select_and_enter("sess-other")
+    other_raw = wait_output(tui_fd, b"OTHER-SESSION-CLEAN")
+    tui_term.feed(other_raw)
+    assert b"\x1b[H\x1b[2J\x1b[3J" in other_raw, other_raw[:120]
+    main_display = "\n".join(tui_term.main.display)
+    assert "OTHER-SESSION-CLEAN" in main_display and "MAIN-LIVE-1" not in main_display and "MAIN-DELTA-2" not in main_display, main_display
+    os.write(tui_fd, b"\x11")
+    wait_view(tui_fd, tui_term, lambda s: "Memory" in s and "sess-other" in s)
     os.write(tui_fd, b"q")
     assert h.join(tui_pid, on_output=tui_term.feed) == 0
-    h.cli("stop", a_ref)
-    h.cli("stop", b_ref)
-    h.cli("delete", a_ref)
-    h.cli("delete", b_ref)
-    print("PASS TUI session switch clears previous session screen and scrollback", flush=True)
+    for ref in (a_ref, alt_ref, b_ref):
+        h.cli("stop", ref)
+        h.cli("delete", ref)
+    print("PASS TUI delta resume skips history reload across alt-screen visits and clears on session switch", flush=True)
 
 
 def main():
@@ -338,7 +384,7 @@ def main():
             check_shared_smallest_window_and_title(h)
             check_small_join_snapshot_resizes_first(h)
             check_main_screen_scrollback_restored_on_reconnect(h)
-            check_tui_session_switch_clears_previous_history(h)
+            check_tui_session_switch_and_delta_resume(h)
         finally:
             h.cleanup()
 

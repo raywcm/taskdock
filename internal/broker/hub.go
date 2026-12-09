@@ -13,7 +13,80 @@ import (
 const (
 	OutputChunkSize  = 32 * 1024
 	outputQueueBytes = 8 * 1024 * 1024
+	deltaRingBytes   = 512 * 1024
 )
+
+type deltaRing struct {
+	buf  []byte
+	head int
+	full bool
+}
+
+func (r *deltaRing) len() int {
+	if r.full {
+		return len(r.buf)
+	}
+	return r.head
+}
+
+func (r *deltaRing) write(p []byte) {
+	if len(p) == 0 {
+		return
+	}
+	if len(p) >= deltaRingBytes {
+		if len(r.buf) < deltaRingBytes {
+			r.buf = make([]byte, deltaRingBytes)
+		}
+		copy(r.buf, p[len(p)-deltaRingBytes:])
+		r.head = 0
+		r.full = true
+		return
+	}
+	if !r.full && len(r.buf)+len(p) <= deltaRingBytes {
+		r.buf = append(r.buf, p...)
+		r.head = len(r.buf)
+		return
+	}
+	if len(r.buf) < deltaRingBytes {
+		next := make([]byte, deltaRingBytes)
+		copy(next, r.buf)
+		r.head = len(r.buf)
+		r.buf = next
+	}
+	n := copy(r.buf[r.head:], p)
+	r.head += n
+	if r.head == deltaRingBytes {
+		r.head = 0
+		r.full = true
+	}
+	if n < len(p) {
+		r.head = copy(r.buf, p[n:])
+		r.full = true
+	}
+}
+
+func (r *deltaRing) sliceSince(since, total uint64) ([]byte, bool) {
+	n := uint64(r.len())
+	if since > total || total-since > n {
+		return nil, false
+	}
+	want := int(total - since)
+	if want == 0 {
+		return nil, true
+	}
+	out := make([]byte, want)
+	if !r.full {
+		start := r.head - want
+		copy(out, r.buf[start:r.head])
+		return out, true
+	}
+	start := (r.head - want + len(r.buf)) % len(r.buf)
+	first := copy(out, r.buf[start:])
+	if first < want {
+		copy(out[first:], r.buf[:want-first])
+	}
+	return out, true
+}
 
 var (
 	ErrBusy   = errors.New("task already has a controlling client")
@@ -40,6 +113,10 @@ type Subscription struct {
 	Mode          string
 	Initial       bool
 	Snapshot      bool
+	Delta         bool
+	Seq           uint64
+	DeltaEpoch    uint64
+	SnapshotBytes uint64
 	serial        uint64
 	modern        bool
 }
@@ -62,6 +139,7 @@ func (s *Subscription) TakeOutput() []byte {
 		if s.needsResync {
 			s.needsResync = false
 			s.resyncPending.Store(false)
+			s.hub.deltaEpoch++
 			s.queue = nil
 			s.queuedBytes = 0
 			if s.hub.resyncSnap != nil {
@@ -146,6 +224,18 @@ type Hub struct {
 	onPublish   func([]byte)
 	attachSnap  func() []byte
 	resyncSnap  func() []byte
+	altScreen   func() bool
+	modesSnap   func() []byte
+	totalSeq    uint64
+	deltaEpoch  uint64
+	delta       deltaRing
+}
+
+type AttachOptions struct {
+	Snapshot   bool
+	HasCursor  bool
+	SinceSeq   uint64
+	DeltaEpoch uint64
 }
 
 // SetShadow installs passive shadow-terminal callbacks invoked atomically
@@ -158,12 +248,32 @@ func (h *Hub) SetShadow(onPublish func([]byte), attachSnap, resyncSnap func() []
 	h.resyncSnap = resyncSnap
 }
 
+// SetDeltaHooks installs callbacks used to decide whether a returning main-screen
+// client can resume incrementally via raw delta bytes instead of a full snapshot.
+func (h *Hub) SetDeltaHooks(altScreen func() bool, modesSnap func() []byte) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.altScreen = altScreen
+	h.modesSnap = modesSnap
+}
+
+// InvalidateDelta advances the delta epoch so returning clients fall back to a
+// fresh screen snapshot after viewport resizes or screen transitions.
+func (h *Hub) InvalidateDelta() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.deltaEpoch++
+}
+
 func (h *Hub) CaptureInitial()                { h.mu.Lock(); defer h.mu.Unlock(); h.capture = true }
 func (h *Hub) Attach() (*Subscription, error) { return h.AttachMode(protocol.AttachExclusive, false) }
 func (h *Hub) AttachMode(mode string, modern bool) (*Subscription, error) {
-	return h.AttachModeWithSnapshot(mode, modern, false)
+	return h.AttachModeWithOptions(mode, modern, AttachOptions{})
 }
 func (h *Hub) AttachModeWithSnapshot(mode string, modern, snapshot bool) (*Subscription, error) {
+	return h.AttachModeWithOptions(mode, modern, AttachOptions{Snapshot: snapshot})
+}
+func (h *Hub) AttachModeWithOptions(mode string, modern bool, opts AttachOptions) (*Subscription, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.closed {
@@ -188,17 +298,43 @@ func (h *Hub) AttachModeWithSnapshot(mode string, modern, snapshot bool) (*Subsc
 		OutputReady: ready, Notices: notices, Done: done,
 		hub: h, ready: ready, notices: notices, done: done,
 		queue: h.pending, queuedBytes: h.pendingSize,
-		resyncEnabled: snapshot,
+		resyncEnabled: opts.Snapshot,
 		Mode:          mode, serial: h.serial, modern: modern, Initial: h.pendingSize > 0,
+		Seq:        h.totalSeq,
+		DeltaEpoch: h.deltaEpoch,
 	}
-	if !s.Initial && snapshot && h.attachSnap != nil {
-		if snap := h.attachSnap(); len(snap) > 0 {
-			s.queue = appendOutput(nil, snap)
-			s.queuedBytes = len(snap)
-			s.Snapshot = true
+	if !s.Initial && opts.Snapshot {
+		alt := h.altScreen != nil && h.altScreen()
+		if opts.HasCursor && !alt && opts.DeltaEpoch == h.deltaEpoch {
+			if delta, ok := h.delta.sliceSince(opts.SinceSeq, h.totalSeq); ok {
+				s.Delta = true
+				var payload []byte
+				if len(delta) > 0 {
+					payload = append(payload, "\x1b[?2026h"...)
+					payload = append(payload, delta...)
+				}
+				if h.modesSnap != nil {
+					payload = append(payload, h.modesSnap()...)
+				}
+				if len(delta) > 0 {
+					payload = append(payload, "\x1b[?2026l"...)
+				}
+				if len(payload) > 0 {
+					s.queue = appendOutput(nil, payload)
+					s.queuedBytes = len(payload)
+				}
+			}
+		}
+		if !s.Delta && h.attachSnap != nil {
+			if snap := h.attachSnap(); len(snap) > 0 {
+				s.queue = appendOutput(nil, snap)
+				s.queuedBytes = len(snap)
+				s.Snapshot = true
+			}
 		}
 	}
-	if s.Initial || s.Snapshot {
+	s.SnapshotBytes = uint64(s.queuedBytes)
+	if s.queuedBytes > 0 {
 		s.signalOutput()
 	}
 	h.pending = nil
@@ -344,8 +480,13 @@ func (h *Hub) Publish(p []byte) {
 	if h.closed || len(p) == 0 {
 		return
 	}
+	h.totalSeq += uint64(len(p))
+	h.delta.write(p)
 	if h.onPublish != nil {
 		h.onPublish(p)
+	}
+	if h.altScreen != nil && h.altScreen() {
+		h.deltaEpoch++
 	}
 	if len(h.members) == 0 && h.capture {
 		if len(p) > outputQueueBytes-h.pendingSize {

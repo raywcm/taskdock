@@ -58,6 +58,7 @@ func NewRoot() *cobra.Command {
 			var viewState tui.State
 			var conflict *task.Spec
 			var nameConflict *service.NameConflictError
+			var lastMain terminal.MainSessionCursor
 			for {
 				action, err := tui.Run(cmd.Context(), manager, input, output, notice, tui.Options{AgentctlPath: agentctlPath(), Version: Version, State: viewState, Conflict: conflict, NameConflict: nameConflict})
 				notice = nil
@@ -82,7 +83,10 @@ func NewRoot() *cobra.Command {
 						notice = errors.New("task has not started")
 						continue
 					}
-					_, err = terminal.AttachWithOptions(cmd.Context(), manager.Store.Root(), r, input, output, terminal.AttachOptions{Mode: action.Mode, NoStatus: noStatus, FromTUI: true})
+					res, err := terminal.AttachWithOptions(cmd.Context(), manager.Store.Root(), r, input, output, terminal.AttachOptions{Mode: action.Mode, NoStatus: noStatus, FromTUI: true, Resume: lastMain})
+					if res.TouchedMain {
+						lastMain = res.MainCursor
+					}
 					if err != nil {
 						notice = fmt.Errorf("attach: %w", err)
 						var remote *ipc.RemoteError
@@ -104,7 +108,11 @@ func NewRoot() *cobra.Command {
 						continue
 					}
 					viewState = tui.State{Tab: "running", Selected: r.Spec.ID}
-					_, notice = attachCreated(cmd.Context(), manager, r, input, output, noStatus, true)
+					var res terminal.AttachResult
+					res, notice = attachCreated(cmd.Context(), manager, r, input, output, noStatus, true)
+					if res.TouchedMain {
+						lastMain = res.MainCursor
+					}
 				case "agents":
 					executable := agentctlPath()
 					if executable == "" {
@@ -116,7 +124,10 @@ func NewRoot() *cobra.Command {
 						notice = err
 						continue
 					}
-					_, err = terminal.AttachWithOptions(cmd.Context(), manager.Store.Root(), r, input, output, terminal.AttachOptions{Mode: protocol.AttachShared, FromTUI: true})
+					res, err := terminal.AttachWithOptions(cmd.Context(), manager.Store.Root(), r, input, output, terminal.AttachOptions{Mode: protocol.AttachShared, FromTUI: true, Resume: lastMain})
+					if res.TouchedMain {
+						lastMain = res.MainCursor
+					}
 					if err != nil {
 						notice = fmt.Errorf("agents: %w", err)
 					}

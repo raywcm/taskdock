@@ -148,7 +148,7 @@ func Run(ctx context.Context, state string, id task.ID, ready io.Writer) (result
 	s.size = size
 	s.shadow = newShadowScreen(size)
 	defer s.shadow.Close()
-	s.hub.SetShadow(s.shadow.Write, s.shadow.AttachSnapshot, s.shadow.ResyncSnapshot)
+	s.hub.SetShadow(s.shadow.Write, s.shadow.AttachSnapshotLimit, s.shadow.ResyncSnapshotLimit)
 	s.hub.SetDeltaHooks(s.shadow.AltScreen, s.shadow.ModesSnapshot)
 	if record.Spec.CaptureInitial {
 		s.hub.CaptureInitial()

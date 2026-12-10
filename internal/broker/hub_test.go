@@ -291,8 +291,8 @@ func TestOverflowResyncKeepsSnapshotSubscriberAlive(t *testing.T) {
 	var last string
 	h.SetShadow(
 		func(p []byte) { last = string(p) },
-		func() []byte { return []byte("ATTACH:" + last) },
-		func() []byte { return []byte("RESYNC:" + last) },
+		func(int) []byte { return []byte("ATTACH:" + last) },
+		func(int) []byte { return []byte("RESYNC:" + last) },
 	)
 	s, err := h.AttachModeWithSnapshot(protocol.AttachShared, true, true)
 	if err != nil {
@@ -346,8 +346,8 @@ func TestDeltaReplayResumesIncrementallyAndFallsBackCleanly(t *testing.T) {
 	alt := false
 	h.SetShadow(
 		func([]byte) {},
-		func() []byte { return []byte("FULL-SNAP") },
-		func() []byte { return []byte("RESYNC") },
+		func(int) []byte { return []byte("FULL-SNAP") },
+		func(int) []byte { return []byte("RESYNC") },
 	)
 	h.SetDeltaHooks(
 		func() bool { return alt },
@@ -418,9 +418,9 @@ func TestDeltaReplayResumesIncrementallyAndFallsBackCleanly(t *testing.T) {
 	}
 	h.Detach(s4)
 
-	// Overflow past deltaRingBytes -> falls back to full snapshot.
+	// Overflow past defaultReplayBytes -> falls back to full snapshot.
 	chunk := bytes.Repeat([]byte("Z"), 64*1024)
-	for range deltaRingBytes/(64*1024) + 2 {
+	for range defaultReplayBytes/(64*1024) + 2 {
 		h.Publish(chunk)
 	}
 	s5, err := h.AttachModeWithOptions(protocol.AttachShared, true, AttachOptions{
@@ -443,8 +443,8 @@ func TestPerClientBurstLimitTriggersResyncAtConfiguredThreshold(t *testing.T) {
 	var last string
 	h.SetShadow(
 		func(p []byte) { last = string(p) },
-		func() []byte { return []byte("ATTACH") },
-		func() []byte { return []byte("RESYNC:" + last) },
+		func(int) []byte { return []byte("ATTACH") },
+		func(int) []byte { return []byte("RESYNC:" + last) },
 	)
 	small, err := h.AttachModeWithOptions(protocol.AttachShared, true, AttachOptions{
 		Snapshot:        true,
@@ -484,8 +484,8 @@ func TestActiveBurstCapCoalescesEvenWhenReaderDrainsFast(t *testing.T) {
 	var last string
 	h.SetShadow(
 		func(p []byte) { last = string(p) },
-		func() []byte { return []byte("ATTACH") },
-		func() []byte { return []byte("RESYNC:" + last) },
+		func(int) []byte { return []byte("ATTACH") },
+		func(int) []byte { return []byte("RESYNC:" + last) },
 	)
 	s, err := h.AttachModeWithOptions(protocol.AttachShared, true, AttachOptions{
 		Snapshot:        true,
@@ -522,6 +522,96 @@ func TestActiveBurstCapCoalescesEvenWhenReaderDrainsFast(t *testing.T) {
 	}
 	if totalDrained > 512*1024 {
 		t.Fatalf("active burst cap leaked %d bytes (> 512 KiB) before coalescing", totalDrained)
+	}
+	h.Close()
+}
+
+func TestBurstLimitUnifiesDeltaAttachResyncAndInitialLimits(t *testing.T) {
+	var h Hub
+	var gotAttachLimit, gotResyncLimit int
+	h.SetShadow(
+		func([]byte) {},
+		func(limit int) []byte {
+			gotAttachLimit = limit
+			return bytes.Repeat([]byte("S"), min(limit, 64*1024))
+		},
+		func(limit int) []byte {
+			gotResyncLimit = limit
+			return []byte("RESYNC")
+		},
+	)
+	h.SetDeltaHooks(
+		func() bool { return false },
+		func() []byte { return []byte("\x1b[?25h") },
+	)
+
+	// 1. Oversized CaptureInitial falls back to bounded attach snapshot.
+	h.CaptureInitial()
+	chunk := bytes.Repeat([]byte("I"), 64*1024)
+	for range 12 { // 768 KiB > 256 KiB client limit
+		h.Publish(chunk)
+	}
+	sInit, err := h.AttachModeWithOptions(protocol.AttachShared, true, AttachOptions{
+		Snapshot:        true,
+		BurstLimitBytes: 256 * 1024,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sInit.Initial || !sInit.Snapshot || gotAttachLimit != 256*1024 {
+		t.Fatalf("expected oversized initial capture to fall back to 256 KiB snapshot, got initial=%v snap=%v limit=%d", sInit.Initial, sInit.Snapshot, gotAttachLimit)
+	}
+	baseSeq, baseEpoch := sInit.Seq, sInit.DeltaEpoch
+	h.Detach(sInit)
+
+	// 2. Publish 700 KiB while detached: 1 MiB client resumes via delta, 512 KiB client falls back to 512 KiB snapshot.
+	for range 11 { // 704 KiB
+		h.Publish(bytes.Repeat([]byte("D"), 64*1024))
+	}
+	sLarge, err := h.AttachModeWithOptions(protocol.AttachShared, true, AttachOptions{
+		Snapshot:        true,
+		HasCursor:       true,
+		SinceSeq:        baseSeq,
+		DeltaEpoch:      baseEpoch,
+		BurstLimitBytes: 1024 * 1024,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sLarge.Delta || sLarge.Snapshot {
+		t.Fatalf("expected 1 MiB client to receive 704 KiB delta, got delta=%v snap=%v", sLarge.Delta, sLarge.Snapshot)
+	}
+	// Live output arriving before the client drains its 704 KiB delta must NOT wipe the replay.
+	h.Publish([]byte("LIVE-AFTER-DELTA"))
+	var drained bytes.Buffer
+	for d := sLarge.TakeOutput(); len(d) > 0; d = sLarge.TakeOutput() {
+		drained.Write(d)
+	}
+	if !bytes.Contains(drained.Bytes(), []byte("LIVE-AFTER-DELTA")) || bytes.Contains(drained.Bytes(), []byte("RESYNC")) {
+		t.Fatalf("expected live output appended after delta without spurious resync, got len=%d", drained.Len())
+	}
+	h.Detach(sLarge)
+
+	sSmall, err := h.AttachModeWithOptions(protocol.AttachShared, true, AttachOptions{
+		Snapshot:        true,
+		HasCursor:       true,
+		SinceSeq:        baseSeq,
+		DeltaEpoch:      baseEpoch,
+		BurstLimitBytes: 512 * 1024,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sSmall.Delta || !sSmall.Snapshot || gotAttachLimit != 512*1024 {
+		t.Fatalf("expected 512 KiB client to fall back to 512 KiB snapshot on 704 KiB delta, got delta=%v snap=%v limit=%d", sSmall.Delta, sSmall.Snapshot, gotAttachLimit)
+	}
+
+	// 3. Overflow on sSmall passes its 512 KiB replayLimit to resyncSnap.
+	for range 20 { // > 512 KiB
+		h.Publish(bytes.Repeat([]byte("O"), OutputChunkSize))
+	}
+	if got := string(sSmall.TakeOutput()); got != "RESYNC" || gotResyncLimit != 512*1024 {
+		t.Fatalf("expected 512 KiB resync callback, got %q limit=%d", got, gotResyncLimit)
 	}
 	h.Close()
 }

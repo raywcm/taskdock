@@ -15,7 +15,8 @@ const (
 	OutputChunkSize     = 32 * 1024
 	outputQueueBytes    = 8 * 1024 * 1024
 	minResyncLimitBytes = 64 * 1024
-	deltaRingBytes      = 512 * 1024
+	defaultReplayBytes  = 512 * 1024
+	deltaRingBytes      = outputQueueBytes
 	burstCoalesceSettle = 100 * time.Millisecond
 	burstCoalesceMax    = 350 * time.Millisecond
 )
@@ -69,12 +70,15 @@ func (r *deltaRing) write(p []byte) {
 	}
 }
 
-func (r *deltaRing) sliceSince(since, total uint64) ([]byte, bool) {
+func (r *deltaRing) sliceSince(since, total uint64, maxBytes int) ([]byte, bool) {
 	n := uint64(r.len())
 	if since > total || total-since > n {
 		return nil, false
 	}
 	want := int(total - since)
+	if maxBytes >= 0 && want > maxBytes {
+		return nil, false
+	}
 	if want == 0 {
 		return nil, true
 	}
@@ -107,10 +111,12 @@ type Subscription struct {
 	ready         chan struct{}
 	queue         [][]byte
 	queuedBytes   int
+	replayBytes   int
 	needsResync   bool
 	resyncPending atomic.Bool
 	resyncEnabled bool
 	resyncLimit   int
+	replayLimit   int
 	burstBytes    int
 	burstLastAt   time.Time
 	coalescing    bool
@@ -152,10 +158,12 @@ func (s *Subscription) TakeOutput() []byte {
 			s.hub.deltaEpoch++
 			s.queue = nil
 			s.queuedBytes = 0
+			s.replayBytes = 0
 			if s.hub.resyncSnap != nil {
-				if snap := s.hub.resyncSnap(); len(snap) > 0 {
+				if snap := s.hub.resyncSnap(s.replayLimit); len(snap) > 0 {
 					s.queue = appendOutput(s.queue, snap)
 					s.queuedBytes = len(snap)
+					s.replayBytes = len(snap)
 				}
 			}
 		}
@@ -176,6 +184,9 @@ func (s *Subscription) popLocked() []byte {
 	data := s.queue[0]
 	s.queue[0] = nil
 	s.queuedBytes -= len(data)
+	if s.replayBytes > 0 {
+		s.replayBytes = max(0, s.replayBytes-len(data))
+	}
 	if len(s.queue) == 1 {
 		s.queue = s.queue[:0]
 	} else {
@@ -234,11 +245,14 @@ func (s *Subscription) enqueue(data []byte, canResync bool) bool {
 	if canResync && s.resyncEnabled && s.resyncLimit > 0 {
 		limit = s.resyncLimit
 	}
-	if len(data) > limit-s.queuedBytes {
+	liveQueued := s.queuedBytes - s.replayBytes
+	hardCap := max(outputQueueBytes, limit+s.replayBytes)
+	if len(data) > limit-liveQueued || len(data) > hardCap-s.queuedBytes {
 		if canResync && s.resyncEnabled {
 			s.stopCoalesceLocked(false)
 			s.queue = nil
 			s.queuedBytes = 0
+			s.replayBytes = 0
 			s.burstBytes = 0
 			s.needsResync = true
 			s.resyncPending.Store(true)
@@ -271,6 +285,7 @@ func (s *Subscription) enqueue(data []byte, canResync bool) bool {
 		if s.burstBytes > s.resyncLimit {
 			s.queue = nil
 			s.queuedBytes = 0
+			s.replayBytes = 0
 			s.coalescing = true
 			s.coalesceStart = now
 			s.armCoalesceLocked(burstCoalesceSettle)
@@ -307,8 +322,8 @@ type Hub struct {
 	pending     [][]byte
 	pendingSize int
 	onPublish   func([]byte)
-	attachSnap  func() []byte
-	resyncSnap  func() []byte
+	attachSnap  func(int) []byte
+	resyncSnap  func(int) []byte
 	altScreen   func() bool
 	modesSnap   func() []byte
 	totalSeq    uint64
@@ -326,7 +341,7 @@ type AttachOptions struct {
 
 // SetShadow installs passive shadow-terminal callbacks invoked atomically
 // under Hub.mu so snapshots align cleanly with the live byte stream.
-func (h *Hub) SetShadow(onPublish func([]byte), attachSnap, resyncSnap func() []byte) {
+func (h *Hub) SetShadow(onPublish func([]byte), attachSnap, resyncSnap func(int) []byte) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.onPublish = onPublish
@@ -379,8 +394,10 @@ func (h *Hub) AttachModeWithOptions(mode string, modern bool, opts AttachOptions
 		}
 	}
 	resyncLimit := outputQueueBytes
+	replayLimit := defaultReplayBytes
 	if opts.BurstLimitBytes > 0 {
 		resyncLimit = min(outputQueueBytes, max(minResyncLimitBytes, opts.BurstLimitBytes))
+		replayLimit = resyncLimit
 	}
 	ready, notices, done := make(chan struct{}, 1), make(chan protocol.NoticeMessage, 8), make(chan struct{})
 	h.serial++
@@ -390,22 +407,33 @@ func (h *Hub) AttachModeWithOptions(mode string, modern bool, opts AttachOptions
 		queue: h.pending, queuedBytes: h.pendingSize,
 		resyncEnabled: opts.Snapshot,
 		resyncLimit:   resyncLimit,
+		replayLimit:   replayLimit,
 		Mode:          mode, serial: h.serial, modern: modern, Initial: h.pendingSize > 0,
 		Seq:        h.totalSeq,
 		DeltaEpoch: h.deltaEpoch,
 	}
+	if s.Initial && opts.Snapshot && opts.BurstLimitBytes > 0 && s.queuedBytes > replayLimit && h.attachSnap != nil {
+		s.queue = nil
+		s.queuedBytes = 0
+		s.Initial = false
+	}
 	if !s.Initial && opts.Snapshot {
 		alt := h.altScreen != nil && h.altScreen()
 		if opts.HasCursor && !alt && opts.DeltaEpoch == h.deltaEpoch {
-			if delta, ok := h.delta.sliceSince(opts.SinceSeq, h.totalSeq); ok {
+			var modes []byte
+			if h.modesSnap != nil {
+				modes = h.modesSnap()
+			}
+			deltaBudget := max(0, replayLimit-len(modes)-len("\x1b[?2026h")-len("\x1b[?2026l"))
+			if delta, ok := h.delta.sliceSince(opts.SinceSeq, h.totalSeq, deltaBudget); ok {
 				s.Delta = true
 				var payload []byte
 				if len(delta) > 0 {
 					payload = append(payload, "\x1b[?2026h"...)
 					payload = append(payload, delta...)
 				}
-				if h.modesSnap != nil {
-					payload = append(payload, h.modesSnap()...)
+				if len(modes) > 0 {
+					payload = append(payload, modes...)
 				}
 				if len(delta) > 0 {
 					payload = append(payload, "\x1b[?2026l"...)
@@ -417,13 +445,14 @@ func (h *Hub) AttachModeWithOptions(mode string, modern bool, opts AttachOptions
 			}
 		}
 		if !s.Delta && h.attachSnap != nil {
-			if snap := h.attachSnap(); len(snap) > 0 {
+			if snap := h.attachSnap(replayLimit); len(snap) > 0 {
 				s.queue = appendOutput(nil, snap)
 				s.queuedBytes = len(snap)
 				s.Snapshot = true
 			}
 		}
 	}
+	s.replayBytes = s.queuedBytes
 	s.SnapshotBytes = uint64(s.queuedBytes)
 	if s.queuedBytes > 0 {
 		s.signalOutput()

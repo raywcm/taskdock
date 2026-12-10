@@ -182,11 +182,12 @@ while True:
     term = Terminal()
     wait_view(fd, term, lambda s: "START-BURST" in s)
     # Trigger a 2.5 MiB burst while actively reading (simulating Linux sshd's
-    # multi-MiB TCP send buffer): leaky-bucket cap must still coalesce >512 KB.
+    # multi-MiB TCP send buffer): leaky-bucket cap must still coalesce >512 KB
+    # and resync with a <=512 KB snapshot instead of transferring all 2.5 MiB.
     os.write(fd, b"SMALL")
     small_raw = wait_output(fd, b"AFTER-SMALL-OK", timeout=10)
     term.feed(small_raw)
-    assert len(small_raw) < 750 * 1024, f"512 KB active burst cap did not drop 2.5 MiB burst: got {len(small_raw)} bytes"
+    assert len(small_raw) < 1200 * 1024, f"512 KB active burst cap did not drop 2.5 MiB burst: got {len(small_raw)} bytes"
     # Trigger an >11 MiB burst and pause reading from fd until the child finishes.
     os.write(fd, b"GO")
     until(lambda: b"AFTER-BURST-OK" in h.cli("logs", ref).stdout, seconds=15)
@@ -314,6 +315,39 @@ def check_main_screen_scrollback_restored_on_reconnect(h):
     print("PASS main-screen reconnect restores bounded scrollback with clean clear and sync output", flush=True)
 
 
+def check_reconnect_snapshot_follows_burst_limit(h):
+    script = (
+        "import sys; "
+        "pad = 'a' * 110; "
+        "[sys.stdout.write(f'ROW-{i:05d} {pad}\\n') for i in range(1, 10001)]; "
+        "sys.stdout.write('SNAP-END> '); sys.stdout.flush(); input()"
+    )
+    ref = h.create("snap-budget", sys.executable, "-c", script)
+    until(lambda: b"SNAP-END>" in h.cli("logs", ref).stdout, seconds=10)
+    try:
+        h.cli("settings", "set", "burst-limit", "256k")
+        pid1, fd1 = h.spawn_tty("attach", ref)
+        raw256 = wait_output(fd1, b"SNAP-END>", timeout=10)
+        os.write(fd1, b"\x11")
+        assert h.join(pid1) == 0
+
+        h.cli("settings", "set", "burst-limit", "1m")
+        pid2, fd2 = h.spawn_tty("attach", ref)
+        raw1m = wait_output(fd2, b"SNAP-END>", timeout=10)
+        os.write(fd2, b"\x11")
+        assert h.join(pid2) == 0
+    finally:
+        h.cli("settings", "set", "burst-limit", "512k")
+        h.cli("stop", ref)
+        h.cli("delete", ref)
+
+    assert 180 * 1024 <= len(raw256) <= 280 * 1024, f"256k reconnect snapshot out of range: {len(raw256)}"
+    assert 800 * 1024 <= len(raw1m) <= 1060 * 1024, f"1m reconnect snapshot out of range: {len(raw1m)}"
+    assert b"ROW-10000" in raw256 and b"ROW-10000" in raw1m
+    assert b"ROW-05000" in raw1m and b"ROW-05000" not in raw256
+    print(f"PASS reconnect snapshot scales with burst-limit (256k->{len(raw256)//1024} KiB, 1m->{len(raw1m)//1024} KiB)", flush=True)
+
+
 def check_tui_session_switch_and_delta_resume(h):
     # Main-screen session with scrollback + live updates via file trigger, plus an alt-screen session.
     trigger = pathlib.Path(h.root) / "delta-trigger"
@@ -402,6 +436,7 @@ def main():
             check_shared_smallest_window_and_title(h)
             check_small_join_snapshot_resizes_first(h)
             check_main_screen_scrollback_restored_on_reconnect(h)
+            check_reconnect_snapshot_follows_burst_limit(h)
             check_tui_session_switch_and_delta_resume(h)
         finally:
             h.cleanup()

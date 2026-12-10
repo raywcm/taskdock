@@ -150,18 +150,50 @@ func TestShadowScreenMainScreenED2DoesNotPolluteScrollback(t *testing.T) {
 	}
 }
 
-func TestShadowScreenScrollbackStaysBoundedForFastAttach(t *testing.T) {
-	s := newShadowScreen(task.Size{Rows: 10, Cols: 40})
+func TestShadowScreenScrollbackScalesWithByteBudget(t *testing.T) {
+	s := newShadowScreen(task.Size{Rows: 10, Cols: 160})
 	defer s.Close()
 
-	for i := 1; i <= 600; i++ {
-		s.Write([]byte(fmt.Sprintf("LINE-%03d\r\n", i)))
+	// Write ~1.3 MiB across ~10,500 lines (~125 bytes/line, similar to real agent sessions).
+	payload := strings.Repeat("x", 110)
+	for i := 1; i <= 10500; i++ {
+		s.Write([]byte(fmt.Sprintf("LINE-%05d %s\r\n", i, payload)))
 	}
-	snap := string(s.AttachSnapshot())
-	if !strings.Contains(snap, "\x1b[?2026h") || !strings.Contains(snap, "\x1b[?2026l") {
-		t.Fatalf("expected synchronized output markers around snapshot")
+
+	snap64 := s.AttachSnapshotLimit(64 * 1024)
+	snap256 := s.AttachSnapshotLimit(256 * 1024)
+	snap512 := s.AttachSnapshot()
+	snap1M := s.AttachSnapshotLimit(1024 * 1024)
+	resync1M := s.ResyncSnapshotLimit(1024 * 1024)
+
+	for _, tc := range []struct {
+		name  string
+		snap  []byte
+		limit int
+	}{
+		{"64K", snap64, 64 * 1024},
+		{"256K", snap256, 256 * 1024},
+		{"512K", snap512, 512 * 1024},
+		{"1M", snap1M, 1024 * 1024},
+		{"resync-1M", resync1M, 1024 * 1024},
+	} {
+		if !bytes.Contains(tc.snap, []byte("\x1b[?2026h")) || !bytes.Contains(tc.snap, []byte("\x1b[?2026l")) {
+			t.Fatalf("%s: expected synchronized output markers", tc.name)
+		}
+		if len(tc.snap) > tc.limit {
+			t.Fatalf("%s: snapshot exceeded budget: got %d > %d", tc.name, len(tc.snap), tc.limit)
+		}
+		if len(tc.snap) < tc.limit*8/10 {
+			t.Fatalf("%s: snapshot unexpectedly under-filled budget (likely hit a line cap): got %d for limit %d", tc.name, len(tc.snap), tc.limit)
+		}
+		if !bytes.Contains(tc.snap, []byte("LINE-10500")) {
+			t.Fatalf("%s: missing newest line", tc.name)
+		}
 	}
-	if strings.Contains(snap, "LINE-001") || !strings.Contains(snap, "LINE-600") {
-		t.Fatalf("expected scrollback capped to recent lines, got len=%d", len(snap))
+	if bytes.Contains(snap64, []byte("LINE-00001")) {
+		t.Fatalf("64K snapshot should drop oldest lines")
+	}
+	if !(len(snap64) < len(snap256) && len(snap256) < len(snap512) && len(snap512) < len(snap1M)) {
+		t.Fatalf("expected strictly growing snapshots with budget: 64K=%d 256K=%d 512K=%d 1M=%d", len(snap64), len(snap256), len(snap512), len(snap1M))
 	}
 }

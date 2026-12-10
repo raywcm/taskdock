@@ -11,15 +11,72 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/charmbracelet/x/ansi/parser"
 	"github.com/charmbracelet/x/vt"
+	"github.com/raywcm/taskdock/internal/config"
 	"github.com/raywcm/taskdock/internal/task"
 	"github.com/raywcm/taskdock/internal/vtscreen"
 )
 
 const (
-	maxShadowPending         = 256 * 1024
-	shadowScrollbackLines    = 300
-	maxAttachScrollbackBytes = 96 * 1024
+	maxShadowPending        = 1024 * 1024
+	shadowWriteChunkBytes   = 32 * 1024
+	shadowStagingScrollback = 4096
+	defaultSnapshotBytes    = config.DefaultBurstLimitKB * 1024
+	minSnapshotBytes        = config.MinBurstLimitKB * 1024
+	maxScrollbackStoreBytes = config.MaxBurstLimitKB * 1024
 )
+
+// scrollbackLog stores pre-rendered scrollback lines bounded by their actual
+// wire byte size so snapshots can scale up to MaxBurstLimitKB without retaining
+// tens of megabytes of vt cell structs.
+type scrollbackLog struct {
+	lines      []string
+	head       int
+	totalBytes int
+	maxBytes   int
+}
+
+func (l *scrollbackLog) push(line string) {
+	if l.maxBytes <= 0 {
+		return
+	}
+	lineBytes := len(line) + 5 // "\r\n" + "\x1b[K"
+	l.lines = append(l.lines, line)
+	l.totalBytes += lineBytes
+	for l.totalBytes > l.maxBytes && l.head < len(l.lines) {
+		l.totalBytes -= len(l.lines[l.head]) + 5
+		l.lines[l.head] = ""
+		l.head++
+	}
+	if l.head >= 256 && l.head*2 >= len(l.lines) {
+		remaining := copy(l.lines, l.lines[l.head:])
+		clear(l.lines[remaining:])
+		l.lines = l.lines[:remaining]
+		l.head = 0
+	}
+}
+
+func (l *scrollbackLog) tail(maxBytes int) []string {
+	if maxBytes <= 0 || l.head >= len(l.lines) {
+		return nil
+	}
+	total := 0
+	start := len(l.lines)
+	for i := len(l.lines) - 1; i >= l.head; i-- {
+		lineBytes := len(l.lines[i]) + 5 // "\r\n" + "\x1b[K"
+		if total+lineBytes > maxBytes {
+			break
+		}
+		total += lineBytes
+		start = i
+	}
+	for start < len(l.lines) && l.lines[start] == "" {
+		start++
+	}
+	if start >= len(l.lines) {
+		return nil
+	}
+	return l.lines[start:]
+}
 
 type shadowResizeOp struct {
 	bytes []byte
@@ -114,8 +171,9 @@ var trackedPrivateModes = map[int]bool{
 // Lock ordering: emuMu -> mu (Write acquires only mu so PTY pump throughput is
 // never throttled by VT emulation during multi-megabyte bursts).
 type shadowScreen struct {
-	emuMu sync.Mutex
-	e     *vt.Emulator
+	emuMu      sync.Mutex
+	e          *vt.Emulator
+	scrollback scrollbackLog
 
 	mu           sync.Mutex
 	parser       *ansi.Parser
@@ -141,7 +199,7 @@ func newShadowScreen(size task.Size) *shadowScreen {
 	cols := min(512, max(1, int(size.Cols)))
 	rows := min(256, max(1, int(size.Rows)))
 	e := vtscreen.New(cols, rows)
-	e.SetScrollbackSize(shadowScrollbackLines)
+	e.SetScrollbackSize(shadowStagingScrollback)
 	// Match standard xterm ED 2 on the main screen: clear the viewport without
 	// pushing full-screen redraw frames into scrollback on every repaint.
 	e.RegisterCsiHandler('J', func(params ansi.Params) bool {
@@ -158,6 +216,7 @@ func newShadowScreen(size task.Size) *shadowScreen {
 	})
 	s := &shadowScreen{
 		e:           e,
+		scrollback:  scrollbackLog{maxBytes: maxScrollbackStoreBytes},
 		wake:        make(chan struct{}, 1),
 		stop:        make(chan struct{}),
 		workerDone:  make(chan struct{}),
@@ -208,13 +267,37 @@ func (s *shadowScreen) flushPendingLocked() {
 	}
 	for _, op := range ops {
 		if len(op.bytes) > 0 {
-			_, _ = s.e.Write(op.bytes)
+			s.writeEmulatorLocked(op.bytes)
 		}
 		s.applyEmulatorResizeLocked(op.size)
 	}
 	if len(chunk) > 0 {
-		_, _ = s.e.Write(chunk)
+		s.writeEmulatorLocked(chunk)
 	}
+}
+
+func (s *shadowScreen) writeEmulatorLocked(p []byte) {
+	for len(p) > 0 {
+		n := min(len(p), shadowWriteChunkBytes)
+		_, _ = s.e.Write(p[:n])
+		s.drainScrollbackLocked()
+		p = p[n:]
+	}
+}
+
+func (s *shadowScreen) drainScrollbackLocked() {
+	sbLen := s.e.ScrollbackLen()
+	if sbLen <= 0 {
+		return
+	}
+	for y := 0; y < sbLen; y++ {
+		line, _ := vtscreen.RenderScrollbackRowTrimmed(s.e, y)
+		s.scrollback.push(line)
+	}
+	if sb := s.e.Scrollback(); sb != nil {
+		clear(sb.Lines())
+	}
+	s.e.ClearScrollback()
 }
 
 func (s *shadowScreen) applyEmulatorResizeLocked(size task.Size) {
@@ -398,21 +481,37 @@ func (s *shadowScreen) ModesSnapshot() []byte {
 }
 
 // AttachSnapshot renders the current terminal screen and active modes for a
-// newly attached native client. On the main screen it avoids clearing the
-// caller's outer scrollback so the attach banner and history remain intact.
+// newly attached native client using the default byte budget.
 func (s *shadowScreen) AttachSnapshot() []byte {
-	return s.snapshot(false)
+	return s.AttachSnapshotLimit(defaultSnapshotBytes)
+}
+
+// AttachSnapshotLimit renders the current terminal screen and retained
+// scrollback bounded to maxBytes.
+func (s *shadowScreen) AttachSnapshotLimit(maxBytes int) []byte {
+	return s.snapshot(false, maxBytes)
 }
 
 // ResyncSnapshot renders a full-screen synchronization sequence after a slow
 // client's output queue overflowed and skipped intermediate bytes.
 func (s *shadowScreen) ResyncSnapshot() []byte {
-	return s.snapshot(true)
+	return s.ResyncSnapshotLimit(defaultSnapshotBytes)
 }
 
-func (s *shadowScreen) snapshot(fullReset bool) []byte {
+// ResyncSnapshotLimit renders a full-screen synchronization sequence bounded
+// to maxBytes.
+func (s *shadowScreen) ResyncSnapshotLimit(maxBytes int) []byte {
+	return s.snapshot(true, maxBytes)
+}
+
+func (s *shadowScreen) snapshot(fullReset bool, maxBytes int) []byte {
 	if s.closing.Load() {
 		return nil
+	}
+	if maxBytes <= 0 {
+		maxBytes = defaultSnapshotBytes
+	} else {
+		maxBytes = min(maxScrollbackStoreBytes, max(minSnapshotBytes, maxBytes))
 	}
 	s.emuMu.Lock()
 	defer s.emuMu.Unlock()
@@ -422,10 +521,10 @@ func (s *shadowScreen) snapshot(fullReset bool) []byte {
 	if !s.hasOutput {
 		return nil
 	}
-	return s.renderLocked(fullReset)
+	return s.renderLocked(fullReset, maxBytes)
 }
 
-func (s *shadowScreen) renderLocked(fullReset bool) []byte {
+func (s *shadowScreen) renderLocked(fullReset bool, maxBytes int) []byte {
 	var b bytes.Buffer
 	height := s.e.Height()
 	pos := s.e.CursorPosition()
@@ -453,15 +552,22 @@ func (s *shadowScreen) renderLocked(fullReset bool) []byte {
 			lastRow = y
 		}
 	}
-	// Main-screen attach & overflow resync: stream bounded retained scrollback
-	// followed by the visible viewport inside Synchronized Output. Overflow resync
-	// first leaves any alternate screen and clears both viewport and scrollback so
-	// partial leaked burst prefixes are wiped cleanly.
-	sbRows := s.scrollbackRowsLocked()
+	// Main-screen attach & overflow resync: stream retained scrollback up to the
+	// remaining byte budget followed by the visible viewport inside Synchronized
+	// Output. Overflow resync first leaves any alternate screen and clears both
+	// viewport and scrollback so partial leaked burst prefixes are wiped cleanly.
+	var modes bytes.Buffer
+	s.writeModesLocked(&modes)
 	endRow := max(lastRow, curY)
+	viewportBytes := 0
+	for y := 0; y <= endRow; y++ {
+		viewportBytes += len(rows[y]) + 5
+	}
+	const frameOverhead = 64
+	scrollbackBudget := max(0, maxBytes-viewportBytes-modes.Len()-frameOverhead)
+	sbRows := s.scrollback.tail(scrollbackBudget)
 	if !fullReset && len(sbRows) == 0 && lastRow < 0 && curY == 0 && curX == 0 {
-		s.writeModesLocked(&b)
-		return b.Bytes()
+		return modes.Bytes()
 	}
 	if fullReset {
 		b.WriteString("\x1b[?2026h\x1b[?1049l\x1b[?25l\x1b[0m\x1b[r\x1b[H\x1b[2J\x1b[3J")
@@ -489,38 +595,9 @@ func (s *shadowScreen) renderLocked(fullReset bool) []byte {
 		fmt.Fprintf(&b, "\x1b[%dA", endRow-curY)
 	}
 	fmt.Fprintf(&b, "\x1b[%dG", curX+1)
-	s.writeModesLocked(&b)
+	b.Write(modes.Bytes())
 	b.WriteString("\x1b[?2026l")
 	return b.Bytes()
-}
-
-func (s *shadowScreen) scrollbackRowsLocked() []string {
-	sbLen := s.e.ScrollbackLen()
-	if sbLen <= 0 {
-		return nil
-	}
-	// Walk backwards from the most recent scrollback line so we always retain
-	// the newest history within the snapshot byte budget.
-	rev := make([]string, 0, min(sbLen, 256))
-	totalBytes := 0
-	for y := sbLen - 1; y >= 0; y-- {
-		line, _ := vtscreen.RenderScrollbackRowTrimmed(s.e, y)
-		lineBytes := len(line) + 5 // "\r\n" + "\x1b[K"
-		if totalBytes+lineBytes > maxAttachScrollbackBytes {
-			break
-		}
-		totalBytes += lineBytes
-		rev = append(rev, line)
-	}
-	// Reverse into chronological order and drop leading blank lines.
-	for i, j := 0, len(rev)-1; i < j; i, j = i+1, j-1 {
-		rev[i], rev[j] = rev[j], rev[i]
-	}
-	firstNonEmpty := 0
-	for firstNonEmpty < len(rev) && rev[firstNonEmpty] == "" {
-		firstNonEmpty++
-	}
-	return rev[firstNonEmpty:]
 }
 
 func (s *shadowScreen) writeModesLocked(b *bytes.Buffer) {

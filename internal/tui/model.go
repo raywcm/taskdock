@@ -106,6 +106,7 @@ type model struct {
 	input                                textinput.Model
 	busy, loading                        bool
 	stopping                             map[task.ID]bool
+	stoppedGen                           map[task.ID]uint64
 	settings, draft                      config.Settings
 	settingRow                           int
 	settingsEditing                      bool
@@ -183,7 +184,14 @@ func active(r task.Record) bool {
 	return r.Runtime != nil && (r.Runtime.State == task.Running || r.Runtime.State == task.Starting || r.Runtime.State == task.Stopping)
 }
 func (m model) isStopping(id task.ID) bool { return m.stopping[id] }
-func (m model) tooSmall() bool             { return m.width < 26 || m.height < 9 }
+func (m model) isOptimisticallyStopped(id task.ID) bool {
+	_, ok := m.stoppedGen[id]
+	return ok
+}
+func (m model) visibleRunning(r task.Record) bool {
+	return active(r) && !m.isStopping(r.Spec.ID) && !m.isOptimisticallyStopped(r.Spec.ID)
+}
+func (m model) tooSmall() bool { return m.width < 26 || m.height < 9 }
 
 func (m model) rows(tab int) []task.Record {
 	if tab != tabRunning {
@@ -191,7 +199,7 @@ func (m model) rows(tab int) []task.Record {
 	}
 	rows := make([]task.Record, 0, len(m.tasks))
 	for _, r := range m.tasks {
-		if active(r) {
+		if m.visibleRunning(r) {
 			rows = append(rows, r)
 		}
 	}
@@ -317,7 +325,7 @@ func (m *model) swapSelected(direction int) bool {
 		return false
 	}
 	next := idx + direction
-	for next >= 0 && next < len(m.tasks) && active(m.tasks[next]) != active(m.tasks[idx]) {
+	for next >= 0 && next < len(m.tasks) && m.visibleRunning(m.tasks[next]) != m.visibleRunning(m.tasks[idx]) {
 		next += direction
 	}
 	if next < 0 || next >= len(m.tasks) {
@@ -436,6 +444,11 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				searchID = srows[m.searchCursor].Spec.ID
 			}
 		}
+		for id, gen := range m.stoppedGen {
+			if msg.generation > gen {
+				delete(m.stoppedGen, id)
+			}
+		}
 		tasks := msg.tasks
 		if m.moveInFlight || m.orderDirty || msg.orderGen != m.orderGen {
 			tasks = preserveLocalOrder(tasks, m.tasks)
@@ -480,8 +493,15 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case stopFinished:
 		delete(m.stopping, msg.id)
 		if msg.err != nil {
+			delete(m.stoppedGen, msg.id)
 			m.err = msg.err
+		} else {
+			if m.stoppedGen == nil {
+				m.stoppedGen = make(map[task.ID]uint64)
+			}
+			m.stoppedGen[msg.id] = m.generation
 		}
+		m.cursors[tabRunning] = min(m.cursors[tabRunning], max(0, len(m.rows(tabRunning))-1))
 		return m, m.startLoad()
 	case saved:
 		m.busy = false
@@ -623,6 +643,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.stopping = make(map[task.ID]bool)
 			}
 			m.stopping[id] = true
+			m.cursors[tabRunning] = min(m.cursors[tabRunning], max(0, len(m.rows(tabRunning))-1))
 			m.err = nil
 			m.message = ""
 			// Decouple from TUI lifetime once confirmed so attaching to another

@@ -21,7 +21,7 @@ func (m model) searchRows() []task.Record {
 	query := strings.Fields(strings.ToLower(m.input.Value()))
 	rows := make([]task.Record, 0, len(m.tasks))
 	for _, r := range m.tasks {
-		if !active(r) {
+		if !m.visibleRunning(r) {
 			continue
 		}
 		text := strings.ToLower(r.Spec.Name + " " + string(r.Spec.ID) + " " + r.Spec.Dir + " " + strings.Join(r.Spec.Command, " "))

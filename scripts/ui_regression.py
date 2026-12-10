@@ -139,8 +139,8 @@ def main():
                 wait_view(fd,terminal,lambda text:'slow-stop · ' in text)
             os.write(fd,b's');wait_view(fd,terminal,lambda text:'Stop this session' in text)
             os.write(fd,b'y')
-            wait_view(fd,terminal,lambda text:'Stop this session' not in text and 'Stopping' in text)
-            os.write(fd,(b'\x1b[B' if other_row>slow_row else b'\x1b[A')+b'\r')
+            wait_view(fd,terminal,lambda text:'Stop this session' not in text and 'slow-stop' not in text and 'Stopping' in text and 'fast-other' in text)
+            os.write(fd,b'\r')
             wait_view(fd,terminal,lambda text:'OTHER-READY' in text,timeout=2.5)
             os.write(fd,b'\x11');wait_view(fd,terminal,lambda text:'fast-other' in text)
             os.write(fd,b'q');drain(fd);assert h.join(pid)==0

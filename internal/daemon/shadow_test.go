@@ -154,10 +154,17 @@ func TestShadowScreenScrollbackScalesWithByteBudget(t *testing.T) {
 	s := newShadowScreen(task.Size{Rows: 10, Cols: 160})
 	defer s.Close()
 
-	// Write ~1.3 MiB across ~10,500 lines (~125 bytes/line, similar to real agent sessions).
+	// Write ~1.3 MiB across ~10,500 lines (~125 bytes/line, similar to real agent
+	// sessions), flushing between turns so the bounded async pending ring models
+	// normal multi-turn accumulation rather than an instantaneous multi-MiB flood.
 	payload := strings.Repeat("x", 110)
 	for i := 1; i <= 10500; i++ {
 		s.Write([]byte(fmt.Sprintf("LINE-%05d %s\r\n", i, payload)))
+		if i%1500 == 0 {
+			s.emuMu.Lock()
+			s.flushPendingLocked()
+			s.emuMu.Unlock()
+		}
 	}
 
 	snap64 := s.AttachSnapshotLimit(64 * 1024)

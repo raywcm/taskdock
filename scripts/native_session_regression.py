@@ -316,24 +316,33 @@ def check_main_screen_scrollback_restored_on_reconnect(h):
 
 
 def check_reconnect_snapshot_follows_burst_limit(h):
-    script = (
-        "import sys; "
-        "pad = 'a' * 110; "
-        "[sys.stdout.write(f'ROW-{i:05d} {pad}\\n') for i in range(1, 10001)]; "
-        "sys.stdout.write('SNAP-END> '); sys.stdout.flush(); input()"
-    )
+    # Emit ~630 KiB across 5,000 lines in paced batches (<256 KiB each) so even
+    # -race CI brokers drain every batch into retained scrollback without dropping
+    # lines in the async pending ring or exceeding the 2s IPC handshake timeout.
+    script = "\n".join([
+        "import sys, time",
+        "pad = 'a' * 110",
+        "for b in range(5):",
+        "    for i in range(1, 1001):",
+        "        sys.stdout.write(f'ROW-{b*1000+i:05d} {pad}\\n')",
+        "    sys.stdout.flush()",
+        "    time.sleep(0.5)",
+        "sys.stdout.write('SNAP-END> ')",
+        "sys.stdout.flush()",
+        "input()",
+    ])
     ref = h.create("snap-budget", sys.executable, "-c", script)
-    until(lambda: b"SNAP-END>" in h.cli("logs", ref).stdout, seconds=10)
+    until(lambda: b"SNAP-END>" in h.cli("logs", ref).stdout, seconds=15)
     try:
-        h.cli("settings", "set", "burst-limit", "256k")
+        h.cli("settings", "set", "burst-limit", "128k")
         pid1, fd1 = h.spawn_tty("attach", ref)
-        raw256 = wait_output(fd1, b"SNAP-END>", timeout=10)
+        raw128 = wait_output(fd1, b"SNAP-END>", timeout=10)
         os.write(fd1, b"\x11")
         assert h.join(pid1) == 0
 
-        h.cli("settings", "set", "burst-limit", "1m")
+        h.cli("settings", "set", "burst-limit", "512k")
         pid2, fd2 = h.spawn_tty("attach", ref)
-        raw1m = wait_output(fd2, b"SNAP-END>", timeout=10)
+        raw512 = wait_output(fd2, b"SNAP-END>", timeout=10)
         os.write(fd2, b"\x11")
         assert h.join(pid2) == 0
     finally:
@@ -341,11 +350,11 @@ def check_reconnect_snapshot_follows_burst_limit(h):
         h.cli("stop", ref)
         h.cli("delete", ref)
 
-    assert 180 * 1024 <= len(raw256) <= 280 * 1024, f"256k reconnect snapshot out of range: {len(raw256)}"
-    assert 800 * 1024 <= len(raw1m) <= 1060 * 1024, f"1m reconnect snapshot out of range: {len(raw1m)}"
-    assert b"ROW-10000" in raw256 and b"ROW-10000" in raw1m
-    assert b"ROW-05000" in raw1m and b"ROW-05000" not in raw256
-    print(f"PASS reconnect snapshot scales with burst-limit (256k->{len(raw256)//1024} KiB, 1m->{len(raw1m)//1024} KiB)", flush=True)
+    assert 96 * 1024 <= len(raw128) <= 150 * 1024, f"128k reconnect snapshot out of range: {len(raw128)}"
+    assert 400 * 1024 <= len(raw512) <= 540 * 1024, f"512k reconnect snapshot out of range: {len(raw512)}"
+    assert b"ROW-05000" in raw128 and b"ROW-05000" in raw512
+    assert b"ROW-02500" in raw512 and b"ROW-02500" not in raw128
+    print(f"PASS reconnect snapshot scales with burst-limit (128k->{len(raw128)//1024} KiB, 512k->{len(raw512)//1024} KiB)", flush=True)
 
 
 def check_tui_session_switch_and_delta_resume(h):

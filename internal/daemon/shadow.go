@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	maxShadowPending        = 1024 * 1024
+	maxShadowPending        = 256 * 1024
 	shadowWriteChunkBytes   = 32 * 1024
 	shadowStagingScrollback = 4096
 	defaultSnapshotBytes    = config.DefaultBurstLimitKB * 1024

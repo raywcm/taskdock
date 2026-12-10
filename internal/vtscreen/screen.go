@@ -53,12 +53,55 @@ func RenderScrollbackRowTrimmed(e *vt.Emulator, y int) (string, bool) {
 		return "", false
 	}
 	line := sb.Line(y)
-	return renderLineTrimmed(len(line), func(x int) *uv.Cell {
-		if x < 0 || x >= len(line) {
-			return nil
+	return renderCellsTrimmed(line)
+}
+
+func renderCellsTrimmed(cells []uv.Cell) (string, bool) {
+	end := 0
+	for x := len(cells) - 1; x >= 0; x-- {
+		cell := &cells[x]
+		if cell.Width == 0 {
+			end = x + 1
+			break
 		}
-		return &line[x]
-	})
+		content := sanitizeCellContent(cell.Content)
+		if (content != "" && content != " ") || !cell.Style.IsZero() {
+			end = min(len(cells), x+max(1, cell.Width))
+			break
+		}
+	}
+	if end == 0 {
+		return "", false
+	}
+	var line strings.Builder
+	line.Grow(end + 16)
+	var lastStyle uv.Style
+	style := ""
+	for x := range end {
+		cell := &cells[x]
+		if cell.Width == 0 {
+			continue
+		}
+		if cell.Style != lastStyle {
+			lastStyle = cell.Style
+			next := ""
+			if !cell.Style.IsZero() {
+				next = cell.Style.String()
+			}
+			if next != style {
+				line.WriteString("\x1b[0m")
+				line.WriteString(next)
+				style = next
+			}
+		}
+		content := sanitizeCellContent(cell.Content)
+		if content == "" {
+			content = " "
+		}
+		line.WriteString(content)
+	}
+	line.WriteString("\x1b[0m")
+	return line.String(), true
 }
 
 func renderLineTrimmed(width int, at func(int) *uv.Cell) (string, bool) {
@@ -90,6 +133,8 @@ func renderRow(width int, at func(int) *uv.Cell) string {
 
 func renderRowSelected(width int, at func(int) *uv.Cell, selected func(int) bool) string {
 	var line strings.Builder
+	line.Grow(width + 16)
+	var lastStyle uv.Style
 	style := ""
 	sel := false
 	for x := range width {
@@ -98,6 +143,7 @@ func renderRowSelected(width int, at func(int) *uv.Cell, selected func(int) bool
 		if cell == nil {
 			if style != "" || sel != wantSel {
 				line.WriteString("\x1b[0m")
+				lastStyle = uv.Style{}
 				style = ""
 				sel = wantSel
 				if sel {
@@ -118,7 +164,15 @@ func renderRowSelected(width int, at func(int) *uv.Cell, selected func(int) bool
 				}
 			}
 		}
-		next := cell.Style.String()
+		next := style
+		if cell.Style != lastStyle {
+			lastStyle = cell.Style
+			if cell.Style.IsZero() {
+				next = ""
+			} else {
+				next = cell.Style.String()
+			}
+		}
 		if next != style || wantSel != sel {
 			line.WriteString("\x1b[0m")
 			line.WriteString(next)
@@ -141,6 +195,26 @@ func renderRowSelected(width int, at func(int) *uv.Cell, selected func(int) bool
 }
 
 func sanitizeCellContent(raw string) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	if len(raw) == 1 {
+		b := raw[0]
+		if b >= 0x20 && b != 0x7f {
+			return raw
+		}
+		return ""
+	}
+	clean := true
+	for _, r := range raw {
+		if unicode.IsControl(r) {
+			clean = false
+			break
+		}
+	}
+	if clean {
+		return raw
+	}
 	return strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) {
 			return -1

@@ -82,7 +82,7 @@ func renderCellsTrimmed(cells []uv.Cell) (string, bool) {
 		if cell.Width == 0 {
 			continue
 		}
-		if cell.Style != lastStyle {
+		if !cell.Style.Equal(&lastStyle) {
 			lastStyle = cell.Style
 			next := ""
 			if !cell.Style.IsZero() {
@@ -165,7 +165,7 @@ func renderRowSelected(width int, at func(int) *uv.Cell, selected func(int) bool
 			}
 		}
 		next := style
-		if cell.Style != lastStyle {
+		if !cell.Style.Equal(&lastStyle) {
 			lastStyle = cell.Style
 			if cell.Style.IsZero() {
 				next = ""

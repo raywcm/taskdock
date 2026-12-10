@@ -25,6 +25,31 @@ type fakeBackend struct {
 	logData          []byte
 	logged           task.ID
 	loggedRaw        bool
+	saveOrderCalls   int
+	saveOrderErr     error
+	savedOrder       []task.ID
+}
+
+func (f *fakeBackend) SaveOrder(_ context.Context, ids []task.ID) error {
+	f.saveOrderCalls++
+	if f.saveOrderErr != nil {
+		return f.saveOrderErr
+	}
+	f.savedOrder = append([]task.ID(nil), ids...)
+	rank := make(map[task.ID]int, len(ids))
+	for i, id := range ids {
+		rank[id] = i
+	}
+	for i := 0; i < len(f.records); i++ {
+		for j := i + 1; j < len(f.records); j++ {
+			a, aok := rank[f.records[i].Spec.ID]
+			b, bok := rank[f.records[j].Spec.ID]
+			if (!aok && bok) || (aok && bok && b < a) {
+				f.records[i], f.records[j] = f.records[j], f.records[i]
+			}
+		}
+	}
+	return nil
 }
 
 func (f *fakeBackend) Move(_ context.Context, id task.ID, direction int) error {
@@ -779,21 +804,77 @@ func TestContextHintsStayInTitleRow(t *testing.T) {
 	}
 }
 
-func TestShiftMoveKeepsSelectedID(t *testing.T) {
+func TestShiftMoveUpdatesImmediatelyCoalescesAndSurvivesStaleLoad(t *testing.T) {
+	f := &fakeBackend{settings: config.Defaults()}
+	f.settings.Language = "en"
+	r0 := record(t, "alpha", task.Running)
+	r1 := record(t, "beta", task.Running)
+	r2 := record(t, "gamma", task.Running)
+	rDone := record(t, "done", task.Exited)
+	f.records = []task.Record{r0, r1, r2, rDone}
+	m := newModel(context.Background(), f, nil, Options{Version: "0.2.0-test"})
+	m.tasks = append([]task.Record(nil), f.records...)
+	m.ready = true
+
+	// Boundary move is a pure no-op.
+	next, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyUp, Mod: tea.ModShift})
+	m = next.(model)
+	if cmd != nil || m.moveInFlight {
+		t.Fatal("Shift+Up at top row should be a no-op")
+	}
+
+	// First Shift+Down updates UI immediately without setting m.busy, and starts one save.
+	next, cmd1 := m.Update(tea.KeyPressMsg{Code: tea.KeyDown, Mod: tea.ModShift})
+	m = next.(model)
+	if cmd1 == nil || m.busy || !m.moveInFlight || m.cursors[0] != 1 || m.rows(tabRunning)[1].Spec.ID != r0.Spec.ID {
+		t.Fatalf("first Shift+Down did not optimistically reorder: busy=%v inFlight=%v cur=%d", m.busy, m.moveInFlight, m.cursors[0])
+	}
+
+	// Second Shift+Down while first save is still in flight moves again immediately and coalesces.
+	next, cmd2 := m.Update(tea.KeyPressMsg{Code: tea.KeyDown, Mod: tea.ModShift})
+	m = next.(model)
+	if cmd2 != nil || !m.orderDirty || m.cursors[0] != 2 || m.rows(tabRunning)[2].Spec.ID != r0.Spec.ID {
+		t.Fatalf("second Shift+Down did not coalesce cleanly: cmd2=%v dirty=%v cur=%d", cmd2 != nil, m.orderDirty, m.cursors[0])
+	}
+
+	// A stale background loaded{} with old order must NOT snap the list back.
+	stale := []task.Record{r0, r1, r2, rDone}
+	next, _ = m.Update(loaded{tasks: stale, generation: m.generation, orderGen: 0})
+	m = next.(model)
+	if m.rows(tabRunning)[0].Spec.ID != r1.Spec.ID || m.rows(tabRunning)[1].Spec.ID != r2.Spec.ID || m.rows(tabRunning)[2].Spec.ID != r0.Spec.ID || m.cursors[0] != 2 {
+		t.Fatalf("stale load reverted optimistic reorder: cur=%d", m.cursors[0])
+	}
+
+	// Completing first save dispatches one coalesced final save with the latest order.
+	next, cmdFinal := m.Update(cmd1())
+	m = next.(model)
+	if cmdFinal == nil || m.orderDirty {
+		t.Fatal("expected one coalesced follow-up SaveOrder")
+	}
+	next, cmdNone := m.Update(cmdFinal())
+	m = next.(model)
+	if cmdNone != nil || m.moveInFlight {
+		t.Fatal("expected idle state after coalesced SaveOrder")
+	}
+	if f.saveOrderCalls != 2 || f.savedOrder[0] != r1.Spec.ID || f.savedOrder[1] != r2.Spec.ID || f.savedOrder[2] != r0.Spec.ID {
+		t.Fatalf("unexpected persisted order: calls=%d order=%v", f.saveOrderCalls, f.savedOrder)
+	}
+	current, ok := m.current()
+	if !ok || current.Spec.ID != r0.Spec.ID || m.cursors[0] != 2 {
+		t.Fatal("moved selection lost its ID")
+	}
+}
+
+func TestShiftMoveSaveErrorReloadsAuthoritativeOrder(t *testing.T) {
 	m := readyModel(t)
-	selected := m.tasks[0].Spec.ID
+	f := m.catalog.(*fakeBackend)
+	f.saveOrderErr = fmt.Errorf("cannot update order.json")
 	next, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyDown, Mod: tea.ModShift})
 	m = next.(model)
-	if cmd == nil || !m.busy {
-		t.Fatal("Shift+Down did not schedule a move")
-	}
-	next, cmd = m.Update(cmd())
+	next, reloadCmd := m.Update(cmd())
 	m = next.(model)
-	next, _ = m.Update(cmd())
-	m = next.(model)
-	current, ok := m.current()
-	if !ok || current.Spec.ID != selected || m.cursors[0] != 1 {
-		t.Fatal("moved selection lost its ID")
+	if m.err == nil || reloadCmd == nil || m.moveInFlight {
+		t.Fatalf("expected error + reload on SaveOrder failure: err=%v reload=%v inFlight=%v", m.err, reloadCmd != nil, m.moveInFlight)
 	}
 }
 

@@ -38,6 +38,11 @@ func (s *JSON) applyOrder(records []task.Record) error {
 		}
 		rank[id] = i
 	}
+	sortByRank(records, rank)
+	return nil
+}
+
+func sortByRank(records []task.Record, rank map[task.ID]int) {
 	sort.SliceStable(records, func(i, j int) bool {
 		a, aok := rank[records[i].Spec.ID]
 		b, bok := rank[records[j].Spec.ID]
@@ -46,7 +51,39 @@ func (s *JSON) applyOrder(records []task.Record) error {
 		}
 		return aok && a < b
 	})
-	return nil
+}
+
+// SaveOrder persists a preferred ID ordering under the catalog lock while
+// preserving concurrently created tasks and pruning deleted IDs.
+func (s *JSON) SaveOrder(ctx context.Context, preferred []task.ID) error {
+	rank := make(map[task.ID]int, len(preferred))
+	for _, id := range preferred {
+		if id.Validate() != nil {
+			return errors.New("invalid session order ID")
+		}
+		if _, exists := rank[id]; !exists {
+			rank[id] = len(rank)
+		}
+	}
+	release, err := s.Lock(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	records, _, err := s.listByCreation(ctx)
+	if err != nil {
+		return err
+	}
+	// Reordering writes the file, so preserve unreadable or newer formats.
+	if err := s.applyOrder(records); err != nil {
+		return fmt.Errorf("cannot update order.json: %w", err)
+	}
+	sortByRank(records, rank)
+	order := sessionOrder{Version: 1, IDs: make([]task.ID, len(records))}
+	for i, r := range records {
+		order.IDs[i] = r.Spec.ID
+	}
+	return writeJSON(filepath.Join(s.root, "order.json"), order)
 }
 
 // Move re-reads under the catalog lock so simultaneous frontends cannot

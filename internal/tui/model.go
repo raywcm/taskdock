@@ -7,6 +7,7 @@ import (
 	"image/color"
 	"io"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -42,6 +43,7 @@ type Backend interface {
 	NameSuggestion(context.Context, string, task.ID) (string, error)
 	Logs(context.Context, string, bool, int) ([]byte, error)
 	Move(context.Context, task.ID, int) error
+	SaveOrder(context.Context, []task.ID) error
 }
 type State struct {
 	Tab      string
@@ -65,8 +67,10 @@ type loaded struct {
 	tasks      []task.Record
 	err        error
 	generation uint64
+	orderGen   uint64
 }
 type changed struct{ err error }
+type orderSaved struct{ err error }
 type stopFinished struct {
 	id  task.ID
 	err error
@@ -110,6 +114,10 @@ type model struct {
 	initial                              task.ID
 	now, lastLoad                        time.Time
 	generation                           uint64
+	orderGen                             uint64
+	moveInFlight                         bool
+	orderDirty                           bool
+	saveDone                             chan struct{}
 	cancelLoad                           context.CancelFunc
 	message                              string
 	background                           color.Color
@@ -264,6 +272,7 @@ func (m *model) startLoad() tea.Cmd {
 	m.cancelLoad = cancel
 	m.generation++
 	generation := m.generation
+	orderGen := m.orderGen
 	m.loading = true
 	m.lastLoad = m.now
 	showResources := m.settings.ShowResources
@@ -277,8 +286,87 @@ func (m *model) startLoad() tea.Cmd {
 				}
 			}
 		}
-		return loaded{rows, err, generation}
+		return loaded{rows, err, generation, orderGen}
 	}
+}
+
+func (m model) taskIDs() []task.ID {
+	ids := make([]task.ID, len(m.tasks))
+	for i, r := range m.tasks {
+		ids[i] = r.Spec.ID
+	}
+	return ids
+}
+
+func (m *model) swapSelected(direction int) bool {
+	if m.tab != tabRunning || (direction != -1 && direction != 1) {
+		return false
+	}
+	r, ok := m.current()
+	if !ok {
+		return false
+	}
+	idx := -1
+	for i := range m.tasks {
+		if m.tasks[i].Spec.ID == r.Spec.ID {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return false
+	}
+	next := idx + direction
+	for next >= 0 && next < len(m.tasks) && active(m.tasks[next]) != active(m.tasks[idx]) {
+		next += direction
+	}
+	if next < 0 || next >= len(m.tasks) {
+		return false
+	}
+	tasks := slices.Clone(m.tasks)
+	tasks[idx], tasks[next] = tasks[next], tasks[idx]
+	m.tasks = tasks
+	m.cursors[tabRunning] += direction
+	return true
+}
+
+func (m *model) startSaveOrder() tea.Cmd {
+	done := make(chan struct{})
+	m.moveInFlight = true
+	m.orderDirty = false
+	m.saveDone = done
+	ids := m.taskIDs()
+	baseCtx := m.ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	saveCtx := context.WithoutCancel(baseCtx)
+	return func() tea.Msg {
+		defer close(done)
+		ctx, cancel := context.WithTimeout(saveCtx, 5*time.Second)
+		defer cancel()
+		return orderSaved{err: m.catalog.SaveOrder(ctx, ids)}
+	}
+}
+
+func preserveLocalOrder(incoming, local []task.Record) []task.Record {
+	if len(incoming) < 2 || len(local) == 0 {
+		return incoming
+	}
+	rank := make(map[task.ID]int, len(local))
+	for i, r := range local {
+		rank[r.Spec.ID] = i
+	}
+	ordered := slices.Clone(incoming)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		a, aok := rank[ordered[i].Spec.ID]
+		b, bok := rank[ordered[j].Spec.ID]
+		if aok != bok {
+			return aok
+		}
+		return aok && a < b
+	})
+	return ordered
 }
 func tickCmd() tea.Cmd { return tea.Tick(time.Second, func(t time.Time) tea.Msg { return tick(t) }) }
 func (m model) Init() tea.Cmd {
@@ -348,7 +436,11 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				searchID = srows[m.searchCursor].Spec.ID
 			}
 		}
-		m.tasks, m.ready = msg.tasks, true
+		tasks := msg.tasks
+		if m.moveInFlight || m.orderDirty || msg.orderGen != m.orderGen {
+			tasks = preserveLocalOrder(tasks, m.tasks)
+		}
+		m.tasks, m.ready = tasks, true
 		if m.mode == "search" {
 			m.searchCursor = refreshedCursor(m.searchRows(), searchID, m.searchCursor)
 		}
@@ -372,6 +464,19 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.err = nil
 		}
 		return m, m.startLoad()
+	case orderSaved:
+		m.saveDone = nil
+		if msg.err != nil {
+			m.moveInFlight = false
+			m.orderDirty = false
+			m.err = msg.err
+			return m, m.startLoad()
+		}
+		if m.orderDirty {
+			return m, m.startSaveOrder()
+		}
+		m.moveInFlight = false
+		return m, nil
 	case stopFinished:
 		delete(m.stopping, msg.id)
 		if msg.err != nil {
@@ -566,15 +671,20 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if m.busy {
 					return m, nil
 				}
-				if r, ok := m.current(); ok {
-					direction := 1
-					if k == "shift+up" {
-						direction = -1
-					}
-					m.busy = true
-					m.initial = r.Spec.ID
-					return m, func() tea.Msg { return changed{m.catalog.Move(m.ctx, r.Spec.ID, direction)} }
+				direction := 1
+				if k == "shift+up" {
+					direction = -1
 				}
+				if !m.swapSelected(direction) {
+					return m, nil
+				}
+				m.orderGen++
+				m.err = nil
+				if m.moveInFlight {
+					m.orderDirty = true
+					return m, nil
+				}
+				return m, m.startSaveOrder()
 			case "q", "esc":
 				return m.quit()
 			case "left", "h", "shift+tab":
@@ -791,6 +901,17 @@ func Run(ctx context.Context, catalog Backend, input io.Reader, output io.Writer
 	final, ok := result.(model)
 	if ok && final.cancelLoad != nil {
 		final.cancelLoad()
+	}
+	if ok && final.saveDone != nil {
+		select {
+		case <-final.saveDone:
+		case <-time.After(2 * time.Second):
+		}
+	}
+	if ok && final.orderDirty {
+		saveCtx, saveCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		_ = catalog.SaveOrder(saveCtx, final.taskIDs())
+		saveCancel()
 	}
 	if errors.Is(err, tea.ErrInterrupted) ||
 		(errors.Is(err, tea.ErrProgramKilled) && errors.Is(err, context.Canceled)) {

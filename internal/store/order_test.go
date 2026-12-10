@@ -120,9 +120,43 @@ func TestUnreadableOrderKeepsCatalogAvailable(t *testing.T) {
 		if err := s.Move(ctx, second.ID, -1); err == nil {
 			t.Fatal("move overwrote unreadable order")
 		}
+		if err := s.SaveOrder(ctx, []task.ID{second.ID, first.ID}); err == nil {
+			t.Fatal("save order overwrote unreadable order")
+		}
 		after, err := os.ReadFile(path)
 		if err != nil || string(after) != contents {
 			t.Fatalf("saved order changed: %q, %v", after, err)
 		}
+	}
+}
+
+func TestSaveOrderMergesConcurrentCreatesAndPrunesDeleted(t *testing.T) {
+	s, first := fixture(t)
+	ctx := context.Background()
+	second := first
+	second.ID, _ = task.NewID()
+	second.CreatedAt = first.CreatedAt.Add(time.Second)
+	third := first
+	third.ID, _ = task.NewID()
+	third.CreatedAt = first.CreatedAt.Add(2 * time.Second)
+	ghost, _ := task.NewID()
+	for _, spec := range []task.Spec{second, third} {
+		if err := s.Create(ctx, spec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Save preferred order omitting concurrently created third and including deleted ghost.
+	if err := s.SaveOrder(ctx, []task.ID{second.ID, ghost, first.ID}); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := s.List(ctx)
+	if err != nil || len(rows) != 3 {
+		t.Fatalf("unexpected rows: %d %v", len(rows), err)
+	}
+	if rows[0].Spec.ID != second.ID || rows[1].Spec.ID != first.ID || rows[2].Spec.ID != third.ID {
+		t.Fatalf("unexpected order: %v %v %v", rows[0].Spec.ID, rows[1].Spec.ID, rows[2].Spec.ID)
+	}
+	if err := s.SaveOrder(ctx, []task.ID{"bad"}); err == nil {
+		t.Fatal("invalid ID accepted by SaveOrder")
 	}
 }

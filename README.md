@@ -1,30 +1,11 @@
 # TaskDock
 
-<table>
-  <tr>
-    <td width="50%" align="center">
-      <strong>Sessions &amp; Preview</strong><br>
-      <img src="docs/assets/sessions.png" width="100%" alt="TaskDock session list with collapsible groups, multi-window tmux sessions, activity indicators, and live preview">
-    </td>
-    <td width="50%" align="center">
-      <strong>Tab Plugin (metra)</strong><br>
-      <img src="docs/assets/plugin-metra.png" width="100%" alt="Live metra performance monitor inside a TaskDock plugin tab">
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" align="center">
-      <strong>Native Shell</strong><br>
-      <img src="docs/assets/native-shell.png" width="100%" alt="Native bash session with TaskDock [name] prompt prefix and attach/detach banners">
-    </td>
-    <td width="50%" align="center">
-      <strong>Claude Code</strong><br>
-      <img src="docs/assets/claude.png" width="100%" alt="Claude Code running natively full-screen inside TaskDock">
-    </td>
-  </tr>
-</table>
-
 Keep terminal programs running after you close your terminal or drop SSH.
 Single binary for Linux and macOS, no external dependencies.
+
+<p align="center">
+  <img src="docs/assets/demo.gif" width="100%" alt="TaskDock demo: live session preview for Claude Code, go test, and tmux windows, switching to the metra Monitor tab, attaching natively to Claude Code, and detaching with Ctrl+Q">
+</p>
 
 Unlike `tmux` or `screen`, TaskDock does not wrap your apps in a client-side VT
 emulator. Output goes straight to your real terminal, so native scrollback,
@@ -39,6 +20,31 @@ TUIs run as-is without changing `TERM` or writing terminal config.
 - **Session list with live preview**: Group sessions with `group/name`, spot active output and unread bell alerts at a glance, scroll a live read-only preview pane below the list, and attach to existing multi-window `tmux` sessions in the same view.
 - **Simple session context**: Attach/detach banners, an automatic `[<name>]` prompt prefix in interactive `bash` and `zsh` (set `TDOCK_NO_PROMPT=1` to turn it off), and an `OSC 2` window title that restores on detach.
 - **Multi-terminal attach**: Shared control by default. The PTY tracks the smallest active controller (`min(rows), min(cols)`) and expands back when it leaves; read-only viewers never resize or send input.
+
+## Screenshots
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <strong>Sessions &amp; Preview</strong><br>
+      <img src="docs/assets/sessions.png" width="100%" alt="TaskDock session list with collapsible groups, multi-window tmux sessions, activity indicators, and live Claude Code preview">
+    </td>
+    <td width="50%" align="center">
+      <strong>Claude Code</strong><br>
+      <img src="docs/assets/claude.png" width="100%" alt="Claude Code running natively full-screen inside TaskDock">
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <strong>Tab Plugin (metra)</strong><br>
+      <img src="docs/assets/plugin-metra.png" width="100%" alt="Live metra performance monitor inside a TaskDock plugin tab">
+    </td>
+    <td width="50%" align="center">
+      <strong>Native Shell</strong><br>
+      <img src="docs/assets/native-shell.png" width="100%" alt="Native bash session with TaskDock [name] prompt prefix and attach/detach banners">
+    </td>
+  </tr>
+</table>
 
 ## Install
 

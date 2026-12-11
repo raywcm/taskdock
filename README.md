@@ -18,7 +18,7 @@ TUIs run as-is without changing `TERM` or writing terminal config.
 
 - **Direct TTY passthrough**: Each task daemon keeps a shadow screen off the hot path to restore screen contents and terminal modes on reconnect, and resyncs slow SSH links during heavy output bursts instead of dropping the connection.
 - **Session list with live preview**: Group sessions with `group/name`, spot active output and unread bell alerts at a glance, scroll a live read-only preview pane below the list, and attach to existing multi-window `tmux` sessions in the same view.
-- **Simple session context**: Attach/detach banners, an automatic `[<name>]` prompt prefix in interactive `bash` and `zsh` (set `TDOCK_NO_PROMPT=1` to turn it off), and an `OSC 2` window title that restores on detach.
+- **Simple session context**: Attach/detach banners, an automatic `[<name>]` prompt prefix in interactive `bash` and `zsh` (set `TDOCK_NO_PROMPT=1` to turn it off), dynamic agent window titles (`OSC 0`/`OSC 2`) reflected right in the session list, and an `OSC 2` window title that restores on detach.
 - **Multi-terminal attach**: Shared control by default. The PTY tracks the smallest active controller (`min(rows), min(cols)`) and expands back when it leaves; read-only viewers never resize or send input.
 
 ## Screenshots
@@ -89,12 +89,13 @@ disconnect, though they do not survive a host reboot.
 | `Space` | Collapse or expand `group/name` groups and multi-window `tmux` sessions |
 | `[` / `]`, `Alt+↑/↓`, wheel | Scroll the live preview pane |
 | `Tab` / `Shift+Tab`, `←/→` | Switch between **Sessions**, plugin tabs, and **Settings** |
-| `n`, `F2`/`e`, `s`, `Delete`/`x` | Create, rename, stop, or delete a session |
+| `n`, `g`, `F2`/`e`, `s`, `Delete`/`x` | Create, move to group, rename, stop, or delete a session |
 | `Shift+↑/↓`, `Ctrl+F` | Reorder or search sessions |
 | `c` | Attach as shared, read-only, or takeover |
 | `,`, `?`, `q` | Open settings, keyboard help, or quit the list without stopping tasks |
 
-Inside a session, press **Ctrl+Q**, **F12**, or **Ctrl+B d** to detach. Fast
+Inside a session, press **Ctrl+Q**, **F12**, or **Ctrl+B d** to detach, and
+**Ctrl+B Tab** or **Ctrl+B l** to jump straight to your previous session. Fast
 switching replays the last `64 KB` by default; press **Ctrl+B e** or **F11** to
 expand up to the full history limit (`512 KB`, both configurable under `,`
 Settings). Plain `Ctrl+C`, `Ctrl+D`, and `Ctrl+E` go straight to the app. See

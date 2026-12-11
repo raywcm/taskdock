@@ -1386,10 +1386,15 @@ func TestWideColumnsActivityAndAlertBadge(t *testing.T) {
 		t.Fatalf("spinner did not advance to next braille frame: frame=%d", m.spinFrame)
 	}
 
-	// 140x24 adds Command and live Dir columns (no Status column); CPU usage also triggers spinner.
+	// Low idle heartbeat CPU (1.5%) without recent output stays idle (●);
+	// higher CPU (>3%) without recent output keeps the spinner active (⠙).
 	m.tasks[0].Runtime.LastOutputAt = nil
 	m.tasks[0].Resources.CurrentDir = "/tmp/after-cd"
 	m.width, m.height = 140, 24
+	if got := m.sessionActivity(m.tasks[0]); got != "idle" {
+		t.Fatalf("expected 1.5%% idle heartbeat CPU without output to be idle, got %q", got)
+	}
+	m.tasks[0].Resources.CPUPercent = 3.5
 	wide := ansi.Strip(m.View().Content)
 	if strings.Contains(wide, "Status") || strings.Contains(wide, "Active") || strings.Contains(wide, "Alert") {
 		t.Fatalf("wide view should use prefix icon instead of Status column:\n%s", wide)
@@ -1627,5 +1632,211 @@ func TestSuppressScrollArrowsAfterRecentWheelDetach(t *testing.T) {
 	m, _ = press(m, tea.KeyUp)
 	if m.cursors[tabRunning] != 0 {
 		t.Fatalf("arrow up did not work after cooldown cleared: %d", m.cursors[tabRunning])
+	}
+}
+
+func TestPluginPoolPersistsKeepAliveAcrossAttach(t *testing.T) {
+	sess := &fakePluginSession{ch: make(chan protocol.PreviewMessage, 4)}
+	sess.ch <- protocol.PreviewMessage{Lines: []string{"CPU 24% · live"}}
+	f := &fakeBackend{
+		records:        readyModel(t).tasks,
+		settings:       config.Defaults(),
+		pluginSessions: map[string]*fakePluginSession{"metra": sess},
+	}
+	plugin := config.Plugin{
+		ID:        "metra",
+		Title:     "Monitor",
+		Command:   []string{"metra"},
+		Order:     10,
+		KeepAlive: true,
+	}
+	pool := NewPluginPool()
+	defer pool.Close()
+
+	m := newModel(context.Background(), f, nil, Options{
+		Plugins:    []config.Plugin{plugin},
+		PluginPool: pool,
+		Version:    "0.10.19-test",
+	})
+	m.width, m.height = 100, 28
+	next, _ := m.Update(m.startLoad()())
+	m = next.(model)
+
+	// Open Monitor tab once, receive frame, switch back to Sessions, then attach via Enter.
+	var cmd tea.Cmd
+	m, cmd = press(m, tea.KeyRight)
+	next, cmd = m.Update(runCmd(cmd))
+	m = next.(model)
+	next, _ = m.Update(runCmd(cmd))
+	m = next.(model)
+	m, _ = press(m, tea.KeyLeft)
+	m, _ = press(m, tea.KeyEnter)
+	if m.selected.Kind != "attach" {
+		t.Fatalf("expected attach selection, got %+v", m.selected)
+	}
+	if sess.closed {
+		t.Fatal("keep-alive plugin session closed when leaving TUI to attach")
+	}
+
+	// Next TUI instance sharing the same PluginPool reuses the running plugin without reopening.
+	m2 := newModel(context.Background(), f, nil, Options{
+		Plugins:    []config.Plugin{plugin},
+		PluginPool: pool,
+		State:      m.selected.State,
+		Version:    "0.10.19-test",
+	})
+	m2.width, m2.height = 100, 28
+	m2, _ = press(m2, tea.KeyRight)
+	if f.pluginOpenCalls != 1 || m2.pluginSession != sess {
+		t.Fatalf("expected pool to resume existing keep-alive session: opens=%d reused=%v", f.pluginOpenCalls, m2.pluginSession == sess)
+	}
+	if !strings.Contains(ansi.Strip(m2.View().Content), "CPU 24% · live") {
+		t.Fatalf("cached plugin frame lost across attach:\n%s", ansi.Strip(m2.View().Content))
+	}
+
+	// Quitting for real closes the pooled session cleanly.
+	m2, _ = press(m2, 'q')
+	if !sess.closed {
+		t.Fatal("real quit did not close keep-alive plugin session")
+	}
+}
+
+func TestNewSessionInheritsGroupAndLiveDir(t *testing.T) {
+	m := readyModel(t)
+	m.tasks[0].Spec.Name = "agents/claude"
+	m.tasks[0].Spec.Dir = "/tmp/orig"
+	m.tasks[0].Resources = &task.Resources{CurrentDir: "/tmp/live-repo"}
+
+	// Cursor 0 is the "agents" group header; pressing 'n' prefills "agents/" and live dir.
+	m.cursors[tabRunning] = 0
+	m, _ = press(m, 'n')
+	if m.mode != "new" || m.input.Value() != "agents/" || m.newDir != "/tmp/live-repo" {
+		t.Fatalf("unexpected group new defaults: mode=%q value=%q dir=%q", m.mode, m.input.Value(), m.newDir)
+	}
+	// Pressing Enter with trailing "agents/" expands to "agents/<timestamp>" and carries Dir.
+	var cmd tea.Cmd
+	m, cmd = press(m, tea.KeyEnter)
+	if cmd == nil {
+		t.Fatal("expected NameSuggestion cmd for grouped auto name")
+	}
+	next, _ := m.Update(cmd())
+	m = next.(model)
+	if m.selected.Kind != "new" || !strings.HasPrefix(m.selected.Name, "agents/") || len(m.selected.Name) <= len("agents/") {
+		t.Fatalf("expected generated grouped session name, got %+v", m.selected)
+	}
+	if m.selected.Dir != "/tmp/live-repo" {
+		t.Fatalf("expected inherited live dir, got %q", m.selected.Dir)
+	}
+}
+
+func TestBackgroundAlertForwardingAndAgentTitleDisplay(t *testing.T) {
+	base := readyModel(t)
+	t1 := time.Now().Add(-5 * time.Second)
+	base.tasks[0].Spec.Name = "agents/20261212-023500"
+	base.tasks[0].Runtime.Title = "Fix broker reconnect"
+	base.tasks[0].Runtime.AlertAt = &t1
+
+	var notified []string
+	f := &fakeBackend{records: append([]task.Record(nil), base.tasks...), settings: config.Defaults()}
+	m := newModel(context.Background(), f, nil, Options{
+		Version: "0.10.19-test",
+		OnAlert: func(name string) { notified = append(notified, name) },
+	})
+	m.width, m.height = 120, 26
+
+	// First load seeds pre-existing alerts without ringing, and renders the live agent title in place of the timestamp name.
+	next, _ := m.Update(m.startLoad()())
+	m = next.(model)
+	if len(notified) != 0 {
+		t.Fatalf("initial load should seed pre-existing alerts silently, got %v", notified)
+	}
+	view := ansi.Strip(m.View().Content)
+	if !strings.Contains(view, "Fix broker reconnect") || strings.Contains(view, "20261212-023500") {
+		t.Fatalf("expected live agent title to replace session name in view:\n%s", view)
+	}
+
+	// A newer background alert fires OnAlert once with the live agent title.
+	t2 := time.Now()
+	f.records[0].Runtime.AlertAt = &t2
+	next, _ = m.Update(m.startLoad()())
+	m = next.(model)
+	if len(notified) != 1 || notified[0] != "Fix broker reconnect" {
+		t.Fatalf("expected one forwarded alert with agent title, got %v", notified)
+	}
+	// Reloading again with the same AlertAt does not duplicate the notification.
+	next, _ = m.Update(m.startLoad()())
+	m = next.(model)
+	if len(notified) != 1 {
+		t.Fatalf("duplicate alert notification fired: %v", notified)
+	}
+}
+
+func TestGroupPickerMovesToExistingNewAndUngrouped(t *testing.T) {
+	base := readyModel(t)
+	base.tasks[0].Spec.Name = "agents/claude"
+	base.tasks[1].Spec.Name = "shell"
+	f := &fakeBackend{records: append([]task.Record(nil), base.tasks...), settings: config.Defaults()}
+	m := newModel(context.Background(), f, nil, Options{Version: "0.10.19-test"})
+	m.width, m.height = 100, 26
+	next, _ := m.Update(m.startLoad()())
+	m = next.(model)
+
+	// Entries: 0="agents" (group), 1="claude" (in agents), 2="shell" (ungrouped).
+	m.cursors[tabRunning] = 2
+	m, _ = press(m, 'g')
+	if m.mode != "group" || len(m.groupOptions) != 2 || m.groupOptions[0].name != "agents" || m.groupOptions[1].kind != "new" {
+		t.Fatalf("unexpected group picker options: mode=%q opts=%+v", m.mode, m.groupOptions)
+	}
+	// Pick existing group "agents" -> renames "shell" to "agents/shell".
+	var cmd tea.Cmd
+	m, cmd = press(m, tea.KeyEnter)
+	next, cmd = m.Update(runCmd(cmd))
+	m = next.(model)
+	runCmd(cmd)
+	if f.renamedName != "agents/shell" {
+		t.Fatalf("expected rename to agents/shell, got %q", f.renamedName)
+	}
+
+	// Open picker on "agents/claude" (cursor 1) and choose "+ New group..." -> type "moe".
+	m.busy = false
+	m.mode = ""
+	m.cursors[tabRunning] = 1
+	m, _ = press(m, 'g')
+	if m.mode != "group" || len(m.groupOptions) != 3 || !m.groupOptions[0].current || m.groupOptions[2].kind != "none" {
+		t.Fatalf("expected current group + new + none options, got %+v", m.groupOptions)
+	}
+	m, _ = press(m, tea.KeyDown) // "+ New group..."
+	m, _ = press(m, tea.KeyEnter)
+	if m.mode != "group-new" {
+		t.Fatalf("expected group-new input mode, got %q", m.mode)
+	}
+	m.input.SetValue("moe")
+	m, cmd = press(m, tea.KeyEnter)
+	next, cmd = m.Update(runCmd(cmd))
+	m = next.(model)
+	runCmd(cmd)
+	if f.renamedName != "moe/claude" {
+		t.Fatalf("expected rename to moe/claude, got %q", f.renamedName)
+	}
+
+	// Reload so model sees "moe/claude", then choose "(No group)" -> strips group prefix back to "claude".
+	m.busy = false
+	m.mode = ""
+	next, _ = m.Update(m.startLoad()())
+	m = next.(model)
+	for i, e := range m.sessionEntries() {
+		if e.id == base.tasks[0].Spec.ID {
+			m.cursors[tabRunning] = i
+			break
+		}
+	}
+	m, _ = press(m, 'g')
+	m.groupCursor = len(m.groupOptions) - 1 // "(No group)"
+	m, cmd = press(m, tea.KeyEnter)
+	next, cmd = m.Update(runCmd(cmd))
+	m = next.(model)
+	runCmd(cmd)
+	if f.renamedName != "claude" {
+		t.Fatalf("expected ungroup rename to claude, got %q", f.renamedName)
 	}
 }

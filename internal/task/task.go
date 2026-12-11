@@ -142,6 +142,7 @@ type Runtime struct {
 	LastOutputAt  *time.Time    `json:"last_output_at,omitempty"`
 	AlertAt       *time.Time    `json:"alert_at,omitempty"`
 	CurrentDir    string        `json:"current_dir,omitempty"`
+	Title         string        `json:"title,omitempty"`
 }
 
 func (r Runtime) Validate() error {
@@ -191,6 +192,7 @@ type Resources struct {
 	MemoryBytes       uint64    `json:"memory_bytes"`
 	ForegroundCommand string    `json:"foreground_command,omitempty"`
 	CurrentDir        string    `json:"current_dir,omitempty"`
+	AgentTitle        string    `json:"agent_title,omitempty"`
 	ProcessCount      int       `json:"process_count"`
 	SampledAt         time.Time `json:"sampled_at"`
 }

@@ -103,7 +103,12 @@ func (m model) tabs(width int) string {
 	return strings.Join(labels, gap)
 }
 
-const activeOutputWindow = 2500 * time.Millisecond
+const (
+	activeOutputWindow = 2500 * time.Millisecond
+	// Pure-CPU threshold when there has been no recent PTY output; tuned above
+	// typical idle Node/agent heartbeat jitter (~1-2%).
+	activeCPUThreshold = 3.0
+)
 
 var brailleSpinner = [...]string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 
@@ -120,7 +125,7 @@ func (m model) sessionActivity(r task.Record) string {
 	if r.Runtime != nil && r.Runtime.LastOutputAt != nil && m.now.Sub(*r.Runtime.LastOutputAt) <= activeOutputWindow {
 		return "active"
 	}
-	if r.Resources != nil && r.Resources.CPUAvailable && r.Resources.CPUPercent > 1.0 {
+	if r.Resources != nil && r.Resources.CPUAvailable && r.Resources.CPUPercent > activeCPUThreshold {
 		return "active"
 	}
 	return "idle"
@@ -136,6 +141,16 @@ func (m model) hasActiveSession() bool {
 		}
 	}
 	return false
+}
+
+func sessionDisplayName(r task.Record, fallback string) string {
+	if r.Resources != nil && strings.TrimSpace(r.Resources.AgentTitle) != "" {
+		return r.Resources.AgentTitle
+	}
+	if r.Runtime != nil && strings.TrimSpace(r.Runtime.Title) != "" {
+		return r.Runtime.Title
+	}
+	return fallback
 }
 
 func sessionCommand(r task.Record) string {
@@ -404,7 +419,7 @@ func (m model) detail(width int) string {
 		state = string(task.Stopping)
 	}
 	command := sessionCommand(r)
-	line := safe(r.Spec.Name) + " · " + m.locale().Text(state) + " · " + command
+	line := safe(sessionDisplayName(r, r.Spec.Name)) + " · " + m.locale().Text(state) + " · " + command
 	if d := sessionDir(r); d != "" {
 		line += " · " + displayPath(d)
 	}
@@ -529,24 +544,23 @@ func (m model) helpView(width int) []string {
 	}
 	addSection(t("help_section_session"), [][2]string{
 		{"Ctrl+Q / F12", t("help_detach")},
+		{"Ctrl+B Tab / l", t("help_switch_prev")},
 		{"Ctrl+B e / F11", t("help_expand")},
 		{"Ctrl+B Ctrl+B", t("help_passthrough")},
 	})
 	lines = append(lines, "")
 	addSection(t("help_section_list"), [][2]string{
-		{"Enter", t("help_enter")},
-		{"↑ / ↓", t("select")},
-		{"← / →", t("tabs")},
+		{"Enter / H", t("help_enter") + " / " + t("open_full_history")},
+		{"↑/↓ · ←/→", t("select") + " / " + t("tabs")},
 		{"[ / ]", t("help_scroll_preview")},
 		{"n", t("new")},
+		{"g", t("move_to_group")},
 		{"Ctrl+F", t("search_sessions")},
 		{"s", t("stop_action")},
-		{"H", t("open_full_history")},
 		{"Shift+↑ / ↓", t("move_session")},
 		{"F2 / e", t("rename")},
 		{"c", t("connection_modes")},
-		{",", t("settings")},
-		{"r / F5", t("refresh")},
+		{"r / F5 · ,", t("refresh") + " / " + t("settings")},
 		{"q / Ctrl+C", t("quit")},
 	})
 	return lines

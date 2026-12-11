@@ -359,6 +359,32 @@ func TestCtrlBEAndF11TriggerExpandWithoutStealingCtrlE(t *testing.T) {
 	}
 }
 
+func TestCtrlBTabAndLTriggerSwitchPrev(t *testing.T) {
+	for _, seq := range []string{
+		"\x02\t", "\x02l", "\x02L", "\x02\x0c",
+		"\x1b[98;5u\t", "\x1b[98;5u\x1b[9u", "\x1b[98;5u\x1b[108u", "\x1b[98;5u\x1b[76;2u", "\x1b[98;5u\x1b[108;5u",
+	} {
+		for split := 0; split <= len(seq); split++ {
+			switched := 0
+			d := EscapeDecoder{OnSwitchPrev: func() { switched++ }}
+			out1, done1 := d.Feed([]byte(seq[:split]))
+			out2, done2 := d.Feed([]byte(seq[split:]))
+			if len(out1) != 0 || len(out2) != 0 || !(done1 || done2) || switched != 1 {
+				t.Fatalf("seq %q split %d: out=(%q,%q) done=(%v,%v) switched=%d", seq, split, out1, out2, done1, done2, switched)
+			}
+		}
+	}
+	// When OnSwitchPrev is nil (standalone attach), Ctrl+B Tab / Ctrl+B l must pass through unchanged.
+	for _, seq := range []string{"\x02\t", "\x02l", "\x02\x0c"} {
+		d := EscapeDecoder{}
+		out, done := d.Feed([]byte(seq))
+		out = append(out, d.Flush()...)
+		if done || string(out) != seq {
+			t.Fatalf("standalone seq %q altered: out=%q done=%v", seq, out, done)
+		}
+	}
+}
+
 func TestHasIncompleteEscape(t *testing.T) {
 	complete := []string{
 		"",

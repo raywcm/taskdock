@@ -60,6 +60,9 @@ type EscapeDecoder struct {
 	Report func([]byte) bool
 	// OnExpand runs when the user invokes the Ctrl+B e or F11 full-history shortcut.
 	OnExpand func()
+	// OnSwitchPrev runs when the user invokes Ctrl+B Tab or Ctrl+B l to jump to
+	// the previously attached session. When nil, the keys are forwarded unchanged.
+	OnSwitchPrev func()
 	// Remaining contains bytes after a handled command, for pane switching.
 	Remaining         []byte
 	pending           uint16
@@ -188,6 +191,10 @@ func (d *EscapeDecoder) consume(raw []byte, key uint16) ([]byte, bool) {
 			d.OnExpand()
 			return nil, false
 		}
+		if prefix == 0x02 && (key == '\t' || key == 'l' || key == 'L' || key == 0x0c) && d.OnSwitchPrev != nil {
+			d.OnSwitchPrev()
+			return nil, true
+		}
 		if key == prefix {
 			if d.Transform != nil {
 				return d.Transform(saved), false
@@ -280,17 +287,25 @@ func escapeKey(raw []byte) uint16 {
 			return 0x04
 		case 101:
 			return 0x05
+		case 108:
+			return 0x0c
 		case 113:
 			return 0x11
 		case 102:
 			return 0x06
 		}
 	}
+	if code == 9 && mods == 0 {
+		return '\t'
+	}
 	if code == 100 && mods == 0 {
 		return 'd'
 	}
 	if (code == 101 || code == 69) && (mods == 0 || mods == 1) {
 		return 'e'
+	}
+	if (code == 108 || code == 76) && (mods == 0 || mods == 1) {
+		return 'l'
 	}
 	return 0
 }

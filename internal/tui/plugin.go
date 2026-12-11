@@ -37,6 +37,66 @@ type keptPlugin struct {
 	mode    string
 }
 
+// PluginPool retains keep_alive plugin sessions across TUI <-> native attach
+// transitions so plugins like metra keep their history unbroken while the user
+// works inside sessions. Call Close when exiting tdock.
+type PluginPool struct {
+	kept  map[string]*keptPlugin
+	lines map[string][]string
+}
+
+func NewPluginPool() *PluginPool {
+	return &PluginPool{
+		kept:  make(map[string]*keptPlugin),
+		lines: make(map[string][]string),
+	}
+}
+
+func (p *PluginPool) Close() {
+	if p == nil {
+		return
+	}
+	for id, kept := range p.kept {
+		if kept != nil {
+			if kept.session != nil {
+				_ = kept.session.Close()
+			}
+			if kept.cancel != nil {
+				kept.cancel()
+			}
+		}
+		delete(p.kept, id)
+	}
+	clear(p.lines)
+}
+
+func (m *model) saveKeptPluginsToPool() {
+	if m.pluginPool == nil {
+		return
+	}
+	if m.pluginPool.kept == nil {
+		m.pluginPool.kept = make(map[string]*keptPlugin)
+	}
+	if m.pluginPool.lines == nil {
+		m.pluginPool.lines = make(map[string][]string)
+	}
+	for id, kept := range m.keptPlugins {
+		if prev, exists := m.pluginPool.kept[id]; exists && prev != nil && prev != kept {
+			if prev.session != nil {
+				_ = prev.session.Close()
+			}
+			if prev.cancel != nil {
+				prev.cancel()
+			}
+		}
+		m.pluginPool.kept[id] = kept
+		delete(m.keptPlugins, id)
+	}
+	for id, lines := range m.pluginLines {
+		m.pluginPool.lines[id] = lines
+	}
+}
+
 func (m model) pluginByID(id string) (config.Plugin, bool) {
 	for _, p := range m.allPlugins {
 		if p.ID == id {
@@ -276,7 +336,7 @@ func (m *model) reconcilePluginSession() tea.Cmd {
 	m.pluginLoading = !cached
 
 	baseCtx := m.ctx
-	if baseCtx == nil {
+	if (plugin.KeepAlive && m.pluginPool != nil) || baseCtx == nil {
 		baseCtx = context.Background()
 	}
 	pctx, cancel := context.WithCancel(baseCtx)

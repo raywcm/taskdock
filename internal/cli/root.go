@@ -66,6 +66,9 @@ func NewRoot() *cobra.Command {
 			var touchedMain bool
 			var pendingInput []byte
 			var suppressScrollArrowsUntil time.Time
+			var lastAttached, prevAttached task.ID
+			pluginPool := tui.NewPluginPool()
+			defer pluginPool.Close()
 			// Keep the terminal in raw mode across TUI <-> attach transitions so
 			// rapid post-detach keystrokes are neither echoed nor translated by
 			// canonical mode (ICRNL would turn Enter '\r' into '\n' / Ctrl+J).
@@ -79,6 +82,7 @@ func NewRoot() *cobra.Command {
 				}
 				cleanupExit := func(held bool) {
 					releaseSync(held)
+					_, _ = io.WriteString(output, "\x1b]2;\x07")
 					if touchedMain {
 						_ = terminal.ClearTerminal(output)
 					} else {
@@ -87,9 +91,72 @@ func NewRoot() *cobra.Command {
 				}
 				includeUserPlugins := stateDir == "" && os.Getenv("TDOCK_STATE_DIR") == "" && os.Getenv("MTASK_STATE_DIR") == ""
 				includeTmux := includeUserPlugins || os.Getenv("TDOCK_ENABLE_TMUX") == "1"
+				attachTask := func(target task.Record, mode string, syncHeld, fullHistory bool) {
+					current := target
+					held := syncHeld
+					full := fullHistory
+					attachMode := mode
+					for {
+						if current.Resources == nil {
+							for _, cached := range viewState.Tasks {
+								if cached.Spec.ID == current.Spec.ID && cached.Resources != nil {
+									resCopy := *cached.Resources
+									current.Resources = &resCopy
+									break
+								}
+							}
+						}
+						if lastAttached != "" && lastAttached != current.Spec.ID {
+							prevAttached = lastAttached
+						}
+						lastAttached = current.Spec.ID
+						viewState.Selected = current.Spec.ID
+						res, attachErr := terminal.AttachWithOptions(cmd.Context(), manager.Store.Root(), current, input, output, terminal.AttachOptions{
+							Mode:            attachMode,
+							NoStatus:        noStatus,
+							FromTUI:         true,
+							AllowSwitchPrev: true,
+							Resume:          lastMain,
+							SyncOutput:      syncOutput,
+							SyncHeld:        held,
+							FullHistory:     full,
+						})
+						held = false
+						full = false
+						attachMode = ""
+						if res.TouchedMain {
+							touchedMain = true
+							lastMain = res.MainCursor
+						}
+						pendingInput = res.UnreadInput
+						if res.RecentScroll {
+							suppressScrollArrowsUntil = time.Now().Add(400 * time.Millisecond)
+						}
+						if attachErr != nil {
+							notice = fmt.Errorf("attach: %w", attachErr)
+							var remote *ipc.RemoteError
+							if errors.As(attachErr, &remote) && remote.Code == "busy" {
+								spec := current.Spec
+								conflict = &spec
+							}
+							return
+						}
+						if !res.SwitchPrev || prevAttached == "" || prevAttached == current.Spec.ID {
+							return
+						}
+						nextRec, resErr := manager.Resolve(cmd.Context(), string(prevAttached))
+						if resErr != nil || nextRec.Runtime == nil || nextRec.Runtime.State != task.Running {
+							prevAttached = ""
+							return
+						}
+						pendingInput = nil
+						current = nextRec
+					}
+				}
 				for {
 					action, err := tui.Run(cmd.Context(), manager, input, output, notice, tui.Options{
 						Plugins:                   config.LoadPlugins(manager.Store.Root(), includeUserPlugins),
+						PluginPool:                pluginPool,
 						Version:                   Version,
 						State:                     viewState,
 						Conflict:                  conflict,
@@ -127,23 +194,7 @@ func NewRoot() *cobra.Command {
 							notice = errors.New("task has not started")
 							continue
 						}
-						res, err := terminal.AttachWithOptions(cmd.Context(), manager.Store.Root(), r, input, output, terminal.AttachOptions{Mode: action.Mode, NoStatus: noStatus, FromTUI: true, Resume: lastMain, SyncOutput: syncOutput, SyncHeld: action.SyncHeld, FullHistory: action.FullHistory})
-						if res.TouchedMain {
-							touchedMain = true
-							lastMain = res.MainCursor
-						}
-						pendingInput = res.UnreadInput
-						if res.RecentScroll {
-							suppressScrollArrowsUntil = time.Now().Add(400 * time.Millisecond)
-						}
-						if err != nil {
-							notice = fmt.Errorf("attach: %w", err)
-							var remote *ipc.RemoteError
-							if errors.As(err, &remote) && remote.Code == "busy" {
-								spec := r.Spec
-								conflict = &spec
-							}
-						}
+						attachTask(r, action.Mode, action.SyncHeld, action.FullHistory)
 					case "attach-tmux":
 						releaseSync(action.SyncHeld)
 						if err := pause(func() error {
@@ -154,7 +205,13 @@ func NewRoot() *cobra.Command {
 					case "new":
 						shell := defaultShell()
 						name := action.Name
-						r, err := manager.Create(cmd.Context(), name, []string{shell}, workingDir(), terminal.CurrentSize(input), true)
+						dir := workingDir()
+						if action.Dir != "" {
+							if info, statErr := os.Stat(action.Dir); statErr == nil && info.IsDir() {
+								dir = action.Dir
+							}
+						}
+						r, err := manager.Create(cmd.Context(), name, []string{shell}, dir, terminal.CurrentSize(input), true)
 						if err != nil {
 							releaseSync(action.SyncHeld)
 							notice = err
@@ -164,6 +221,10 @@ func NewRoot() *cobra.Command {
 							}
 							continue
 						}
+						if lastAttached != "" && lastAttached != r.Spec.ID {
+							prevAttached = lastAttached
+						}
+						lastAttached = r.Spec.ID
 						viewState.Tab = "running"
 						viewState.Selected = r.Spec.ID
 						viewState.Tasks = append(slices.Clone(viewState.Tasks), r)
@@ -174,6 +235,12 @@ func NewRoot() *cobra.Command {
 							lastMain = res.MainCursor
 						}
 						pendingInput = res.UnreadInput
+						if res.SwitchPrev && notice == nil && prevAttached != "" && prevAttached != r.Spec.ID {
+							if nextRec, resErr := manager.Resolve(cmd.Context(), string(prevAttached)); resErr == nil && nextRec.Runtime != nil && nextRec.Runtime.State == task.Running {
+								pendingInput = nil
+								attachTask(nextRec, "", false, false)
+							}
+						}
 					default:
 						releaseSync(action.SyncHeld)
 					}
@@ -557,7 +624,7 @@ func attachCreated(ctx context.Context, m *service.Manager, r task.Record, input
 	if r.Runtime != nil && (r.Runtime.State == task.Exited || r.Runtime.State == task.Failed) {
 		return showFinished(r)
 	}
-	result, err := terminal.AttachWithOptions(ctx, m.Store.Root(), r, input, output, terminal.AttachOptions{NoStatus: noStatus, FromTUI: fromTUI, SyncOutput: syncOutput, SyncHeld: syncHeld})
+	result, err := terminal.AttachWithOptions(ctx, m.Store.Root(), r, input, output, terminal.AttachOptions{NoStatus: noStatus, FromTUI: fromTUI, AllowSwitchPrev: fromTUI, SyncOutput: syncOutput, SyncHeld: syncHeld})
 	if errors.Is(err, terminal.ErrConnect) {
 		latest, loadErr := m.Store.Load(ctx, r.Spec.ID)
 		if loadErr == nil && latest.Runtime != nil && (latest.Runtime.State == task.Exited || latest.Runtime.State == task.Failed) {

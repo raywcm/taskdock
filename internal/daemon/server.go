@@ -60,6 +60,7 @@ type server struct {
 	lastOutputNs atomic.Int64
 	alertNs      atomic.Int64
 	currentDir   atomic.Value
+	windowTitle  atomic.Value
 }
 
 func Run(ctx context.Context, state string, id task.ID, ready io.Writer) (result error) {
@@ -191,9 +192,12 @@ func Run(ctx context.Context, state string, id task.ID, ready io.Writer) (result
 			if n > 0 {
 				nowNs := time.Now().UnixNano()
 				s.lastOutputNs.Store(nowNs)
-				alerted, cwd := alerts.scanEvents(buf[:n])
+				alerted, cwd, title, hasTitle := alerts.scanEvents(buf[:n])
 				if cwd != "" {
 					s.currentDir.Store(cwd)
+				}
+				if hasTitle {
+					s.windowTitle.Store(title)
 				}
 				if alerted && s.hub.Writers() == 0 {
 					s.alertNs.Store(nowNs)
@@ -324,6 +328,9 @@ func (s *server) snapshot() task.Runtime {
 	}
 	if dir, ok := s.currentDir.Load().(string); ok && dir != "" {
 		r.CurrentDir = dir
+	}
+	if title, ok := s.windowTitle.Load().(string); ok && title != "" {
+		r.Title = title
 	}
 	return r
 }

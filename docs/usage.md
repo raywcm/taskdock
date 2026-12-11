@@ -31,16 +31,20 @@ Run `tdock` to open the session list.
 | `Space` | Collapse or expand `group/name` groups and multi-window `tmux` trees |
 | `[` / `]`, `Alt+↑/↓`, wheel | Scroll the live read-only preview pane |
 | `Tab` / `Shift+Tab`, `←/→` | Switch between **Sessions**, plugin tabs, and **Settings** |
-| `n`, `F2`/`e`, `s`, `Delete`/`x` | Create, rename, stop, or delete (stop/delete ask to confirm) |
+| `n`, `g`, `F2`/`e`, `s`, `Delete`/`x` | Create, move to group, rename, stop, or delete (stop/delete ask to confirm) |
 | `Shift+↑/↓` | Reorder sessions (persisted across terminals) |
 | `Ctrl+F` | Filter sessions by name, ID, directory, or command |
 | `c` | Choose attach mode (`shared`, `read-only`, or `takeover`) |
 | `F5`/`r`, `,`, `F1`/`?` | Refresh, open settings, or show help |
 | `q` / `Ctrl+C` | Exit the TUI without stopping running sessions |
 
-Sessions with recent output or `CPU > 1%` show an animated Braille spinner;
+Sessions with recent output or `CPU > 3%` show an animated Braille spinner;
 background sessions that emit a terminal bell (`BEL`) or notification
-(`OSC 9/99/777`) show `★` until you view or attach to them.
+(`OSC 9/99/777`) show `★` and forward a desktop/bell alert to the outer terminal.
+When a coding agent sets a dynamic window title (`OSC 0`/`OSC 2`), TaskDock
+displays it in place of the session name while keeping the underlying name and
+group intact. Pressing `n` on a group or session automatically inherits its
+group prefix and live working directory.
 
 The lower preview pane renders live read-only output (scrolling back up to 200
 lines) without resizing the running application. It hides automatically on short
@@ -56,6 +60,8 @@ the task PTY. Interactive `bash` and `zsh` sessions automatically get a
 
 - **Ctrl+Q**, **F12**, or **Ctrl+B d**: detach and leave the task running (on
   macOS, use `Control+Q`; `F12` may require `Fn`).
+- **Ctrl+B Tab** or **Ctrl+B l**: switch straight to the previously attached
+  session without returning to the list.
 - **Ctrl+B e** or **F11**: expand scrollback up to the full history limit
   (`burst-limit`, default `512 KB`). Quick switching replays `switch-limit`
   (default `64 KB`).

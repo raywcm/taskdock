@@ -21,9 +21,10 @@ type Sampler struct {
 	mu       sync.Mutex
 	previous map[int]process
 	at       time.Time
+	titles   *agentTitleCache
 }
 
-func New() *Sampler { return &Sampler{} }
+func New() *Sampler { return &Sampler{titles: newAgentTitleCache()} }
 
 func (s *Sampler) Sample(ctx context.Context, records []task.Record) map[task.ID]task.Resources {
 	s.mu.Lock()
@@ -54,6 +55,13 @@ func (s *Sampler) Sample(ctx context.Context, records []task.Record) map[task.ID
 	}
 	fgPIDs := make(map[task.ID][2]int)
 	pidList := make([]int, 0, len(records)*2)
+	var agentCands []agentCandidate
+	hermesInstalled := false
+	if hdb := hermesDefaultDB(); hdb != "" {
+		if _, ok := statFileStamp(hdb, false); ok {
+			hermesInstalled = true
+		}
+	}
 	for _, r := range records {
 		if r.Runtime == nil || r.Health != "online" {
 			continue
@@ -68,6 +76,7 @@ func (s *Sampler) Sample(ctx context.Context, records []task.Record) map[task.ID
 		// Prefer the group leader; background jobs and their children never name the window.
 		sample.ForegroundCommand = root.command
 		fgPID := root.pid
+		cand := agentCandidate{taskID: r.Spec.ID, record: r, isHermes: specMentionsHermes(r)}
 		seen := map[int]bool{}
 		pending := []int{root.pid}
 		for len(pending) > 0 {
@@ -84,6 +93,16 @@ func (s *Sampler) Sample(ctx context.Context, records []task.Record) map[task.ID
 			if p.pid == root.foreground && p.group == root.foreground {
 				sample.ForegroundCommand = p.command
 				fgPID = p.pid
+			}
+			if isClaudeCommand(p.command) {
+				cand.claudePID = append(cand.claudePID, p.pid)
+			} else if isAgyCommand(p.command) || isCodexCommand(p.command) {
+				cand.openPIDs = append(cand.openPIDs, p.pid)
+			} else if isHermesCommand(p.command) {
+				cand.isHermes = true
+				cand.openPIDs = append(cand.openPIDs, p.pid)
+			} else if hermesInstalled && isPythonCommand(p.command) {
+				cand.openPIDs = append(cand.openPIDs, p.pid)
 			}
 			sample.ProcessCount++
 			sample.MemoryBytes += p.memory
@@ -102,6 +121,9 @@ func (s *Sampler) Sample(ctx context.Context, records []task.Record) map[task.ID
 		if fgPID != root.pid {
 			pidList = append(pidList, root.pid)
 		}
+		if len(cand.claudePID) > 0 || len(cand.openPIDs) > 0 || cand.isHermes {
+			agentCands = append(agentCands, cand)
+		}
 	}
 	if len(pidList) > 0 {
 		cwds := processCWDs(ctx, pidList)
@@ -112,6 +134,19 @@ func (s *Sampler) Sample(ctx context.Context, records []task.Record) map[task.ID
 			} else if dir := cwds[pair[1]]; dir != "" {
 				sample.CurrentDir = dir
 			}
+			result[id] = sample
+		}
+	}
+	if len(agentCands) > 0 {
+		if s.titles == nil {
+			s.titles = newAgentTitleCache()
+		}
+		for i := range agentCands {
+			agentCands[i].cwd = result[agentCands[i].taskID].CurrentDir
+		}
+		for id, title := range s.titles.resolveAll(ctx, agentCands) {
+			sample := result[id]
+			sample.AgentTitle = title
 			result[id] = sample
 		}
 	}

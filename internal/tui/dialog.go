@@ -8,16 +8,57 @@ import (
 )
 
 func (m model) hasDialog() bool {
-	return m.mode == "stop" || m.mode == "delete" || m.mode == "takeover" || m.mode == "name-conflict" || m.mode == "new" || m.mode == "rename"
+	return m.mode == "stop" || m.mode == "delete" || m.mode == "takeover" || m.mode == "name-conflict" || m.mode == "new" || m.mode == "rename" || m.mode == "group" || m.mode == "group-new"
 }
 func (m model) dialogBody(textWidth int, p palette) []string {
 	t := m.locale().Text
-	if m.mode == "new" || m.mode == "rename" {
+	if m.mode == "new" || m.mode == "rename" || m.mode == "group-new" {
 		prompt := t("new_prompt")
 		if m.mode == "rename" {
 			prompt = t("rename_prompt")
+		} else if m.mode == "group-new" {
+			prompt = t("new_group_prompt")
 		}
-		return append(strings.Split(ansi.Wrap(prompt, textWidth, ""), "\n"), "", m.input.View(), "", t("edit_hint"), m.status(textWidth))
+		lines := strings.Split(ansi.Wrap(prompt, textWidth, ""), "\n")
+		if m.mode == "new" && m.newDir != "" {
+			lines = append(lines, p.muted.Render(t("col_dir")+": "+displayPath(m.newDir)))
+		}
+		return append(lines, "", m.input.View(), "", t("edit_hint"), m.status(textWidth))
+	}
+	if m.mode == "group" {
+		displayName := m.targetLabel
+		if displayName == "" {
+			displayName = m.targetName
+		}
+		body := []string{
+			lipgloss.NewStyle().Bold(true).Render(t("move_to_group")),
+			p.muted.Render(safe(displayName) + " [" + m.shortID(m.target) + "]"),
+			"",
+		}
+		maxVisible := max(3, m.height-12)
+		start := max(0, m.groupCursor-maxVisible+1)
+		end := min(len(m.groupOptions), start+maxVisible)
+		for i := start; i < end; i++ {
+			opt := m.groupOptions[i]
+			var label string
+			switch opt.kind {
+			case "new":
+				label = t("new_group_option")
+			case "none":
+				label = t("no_group_option")
+			default:
+				label = safe(opt.name)
+				if opt.current {
+					label += " ✓"
+				}
+			}
+			body = append(body, p.listChoice(ansi.Truncate(label, max(1, textWidth-2), "…"), i == m.groupCursor))
+		}
+		body = append(body, "", t("edit_hint"))
+		if st := m.status(textWidth); st != "" {
+			body = append(body, st)
+		}
+		return body
 	}
 	title, prompt, action := t("confirm_stop"), t("stop_prompt"), t("stop_action")
 	switch m.mode {
@@ -32,7 +73,11 @@ func (m model) dialogBody(textWidth int, p palette) []string {
 	if m.mode == "name-conflict" {
 		details = []string{t("requested_name") + ": " + safe(m.conflictName), t("suggested_name") + ": " + safe(m.proposedName)}
 	} else {
-		details = []string{safe(m.targetName) + " [" + m.shortID(m.target) + "]"}
+		displayName := m.targetLabel
+		if displayName == "" {
+			displayName = m.targetName
+		}
+		details = []string{safe(displayName) + " [" + m.shortID(m.target) + "]"}
 	}
 	body := []string{lipgloss.NewStyle().Bold(true).Render("! " + title), ""}
 	body = append(body, strings.Split(ansi.Wrap(prompt, textWidth, ""), "\n")...)

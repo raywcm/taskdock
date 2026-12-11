@@ -91,3 +91,30 @@ func processCWDs(ctx context.Context, pids []int) map[int]string {
 	}
 	return out
 }
+
+func processOpenFiles(ctx context.Context, pids []int) map[int][]string {
+	out := make(map[int][]string, len(pids))
+	for _, pid := range pids {
+		if ctx.Err() != nil {
+			break
+		}
+		if pid <= 0 {
+			continue
+		}
+		fdDir := filepath.Join("/proc", strconv.Itoa(pid), "fd")
+		entries, err := os.ReadDir(fdDir)
+		if err != nil {
+			continue
+		}
+		var paths []string
+		for _, entry := range entries {
+			if target, err := os.Readlink(filepath.Join(fdDir, entry.Name())); err == nil && filepath.IsAbs(target) {
+				paths = append(paths, target)
+			}
+		}
+		if len(paths) > 0 {
+			out[pid] = paths
+		}
+	}
+	return out
+}

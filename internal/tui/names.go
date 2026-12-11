@@ -10,7 +10,7 @@ type checkedName struct {
 func (m model) submitName(kind, name string) (tea.Model, tea.Cmd) {
 	m.nameKind = kind
 	if kind == "new" {
-		m.selected = Selection{Kind: "new", Name: name, State: m.state()}
+		m.selected = Selection{Kind: "new", Name: name, Dir: m.newDir, State: m.state()}
 		return m.quit()
 	}
 	id := m.target

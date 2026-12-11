@@ -5,6 +5,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
+	"unicode"
 )
 
 // alertScanner detects terminal attention signals and OSC 7 working-directory
@@ -26,17 +27,20 @@ type alertScanner struct {
 }
 
 func (a *alertScanner) scan(p []byte) bool {
-	alerted, _ := a.scanEvents(p)
+	alerted, _, _, _ := a.scanEvents(p)
 	return alerted
 }
 
-func (a *alertScanner) scanEvents(p []byte) (alerted bool, cwd string) {
+func (a *alertScanner) scanEvents(p []byte) (alerted bool, cwd string, title string, hasTitle bool) {
 	finishOSC := func() {
 		raw := a.oscBuf[:a.oscLen]
 		if isNotificationOSC(raw) {
 			alerted = true
 		} else if dir := parseOSC7Dir(raw); dir != "" {
 			cwd = dir
+		} else if parsed, ok := parseOSCTitle(raw); ok {
+			title = parsed
+			hasTitle = true
 		}
 		a.state = 0
 		a.oscLen = 0
@@ -94,7 +98,73 @@ func (a *alertScanner) scanEvents(p []byte) (alerted bool, cwd string) {
 			}
 		}
 	}
-	return alerted, cwd
+	return alerted, cwd, title, hasTitle
+}
+
+// parseOSCTitle extracts dynamic window titles emitted via OSC 0 or OSC 2
+// (e.g. coding agents such as Claude Code, Codex, OpenCode). Generic shell
+// prompt titles (bare shell names, paths, user@host:dir) clear the title so
+// sessions fall back to their configured name after an agent exits.
+func parseOSCTitle(raw []byte) (string, bool) {
+	var body []byte
+	switch {
+	case bytes.HasPrefix(raw, []byte("0;")):
+		body = raw[2:]
+	case bytes.HasPrefix(raw, []byte("2;")):
+		body = raw[2:]
+	default:
+		return "", false
+	}
+	cleaned := strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, string(body))
+	cleaned = strings.TrimSpace(cleaned)
+	// Strip leading Braille spinner glyphs (U+2800..U+28FF) since TaskDock
+	// renders its own activity spinner next to the session name.
+	for len(cleaned) > 0 {
+		r := []rune(cleaned)[0]
+		if r >= 0x2800 && r <= 0x28FF {
+			cleaned = strings.TrimSpace(string([]rune(cleaned)[1:]))
+			continue
+		}
+		break
+	}
+	if cleaned == "" || isGenericShellTitle(cleaned) {
+		return "", true
+	}
+	runes := []rune(cleaned)
+	if len(runes) > 120 {
+		cleaned = string(runes[:120])
+	}
+	return cleaned, true
+}
+
+func isGenericShellTitle(title string) bool {
+	lower := strings.ToLower(strings.TrimSpace(title))
+	switch lower {
+	case "sh", "bash", "zsh", "fish", "ash", "dash", "ksh", "tcsh", "csh",
+		"-sh", "-bash", "-zsh", "-fish":
+		return true
+	}
+	if strings.HasPrefix(title, "/") || strings.HasPrefix(title, "~/") || title == "~" {
+		return true
+	}
+	if strings.HasPrefix(title, "TaskDock · ") {
+		return true
+	}
+	// Classic shell prompt title: "user@host: /path" or "user@host:~/path"
+	if at := strings.IndexByte(title, '@'); at > 0 {
+		if colon := strings.IndexByte(title[at+1:], ':'); colon > 0 {
+			rest := strings.TrimSpace(title[at+1+colon+1:])
+			if rest == "~" || strings.HasPrefix(rest, "~/") || strings.HasPrefix(rest, "/") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func isNotificationOSC(prefix []byte) bool {

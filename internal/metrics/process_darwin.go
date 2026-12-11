@@ -129,3 +129,51 @@ func parseLsofCWDs(data []byte) map[int]string {
 	}
 	return out
 }
+
+func processOpenFiles(ctx context.Context, pids []int) map[int][]string {
+	out := make(map[int][]string, len(pids))
+	if len(pids) == 0 {
+		return out
+	}
+	list := make([]string, 0, len(pids))
+	seen := make(map[int]bool, len(pids))
+	for _, pid := range pids {
+		if pid > 0 && !seen[pid] {
+			seen[pid] = true
+			list = append(list, strconv.Itoa(pid))
+		}
+	}
+	if len(list) == 0 {
+		return out
+	}
+	qctx, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
+	defer cancel()
+	cmd := exec.CommandContext(qctx, "/usr/sbin/lsof", "-n", "-P", "-Fn", "-p", strings.Join(list, ","))
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	data, err := cmd.Output()
+	if err != nil && len(data) == 0 {
+		return out
+	}
+	return parseLsofOpenFiles(data)
+}
+
+func parseLsofOpenFiles(data []byte) map[int][]string {
+	out := map[int][]string{}
+	curPID := 0
+	scanner := bufio.NewScanner(bytes.NewReader(data))
+	for scanner.Scan() {
+		line := scanner.Text()
+		if len(line) < 2 {
+			continue
+		}
+		switch line[0] {
+		case 'p':
+			curPID, _ = strconv.Atoi(line[1:])
+		case 'n':
+			if curPID > 0 && strings.HasPrefix(line[1:], "/") {
+				out[curPID] = append(out[curPID], line[1:])
+			}
+		}
+	}
+	return out
+}

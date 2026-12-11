@@ -42,6 +42,7 @@ type MainSessionCursor struct {
 
 type AttachResult struct {
 	Detached     bool
+	SwitchPrev   bool
 	ExitCode     int
 	TouchedMain  bool
 	MainCursor   MainSessionCursor
@@ -54,14 +55,15 @@ type AttachResult struct {
 var ErrConnect = errors.New("could not attach to broker")
 
 type AttachOptions struct {
-	NoEscape    bool
-	NoStatus    bool // Retained for CLI flag compatibility; native forwarding is always used.
-	FromTUI     bool
-	Mode        string
-	Resume      MainSessionCursor
-	SyncOutput  bool
-	SyncHeld    bool
-	FullHistory bool
+	NoEscape        bool
+	NoStatus        bool // Retained for CLI flag compatibility; native forwarding is always used.
+	FromTUI         bool
+	AllowSwitchPrev bool
+	Mode            string
+	Resume          MainSessionCursor
+	SyncOutput      bool
+	SyncHeld        bool
+	FullHistory     bool
 }
 
 func CurrentSize(input *os.File) task.Size {
@@ -148,7 +150,13 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 	}
 
 	locale := i18n.New(preferences.Language)
-	identity := newIdentity(record.Spec, locale, size, options.NoEscape)
+	specForIdentity := record.Spec
+	if record.Resources != nil && record.Resources.AgentTitle != "" {
+		specForIdentity.Name = record.Resources.AgentTitle
+	} else if r.Title != "" {
+		specForIdentity.Name = r.Title
+	}
+	identity := newIdentity(specForIdentity, locale, size, options.NoEscape)
 	readOnly := session.Welcome.AttachMode == protocol.AttachReadOnly
 	var sizeOwner atomic.Bool
 	// Older brokers have no size-owner field and retain the exclusive semantics.
@@ -351,6 +359,12 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 					_ = session.Send(ipc.JSON(protocol.Expand, protocol.ExpandMessage{LimitBytes: burstBytes}))
 				}
 			}
+			var switchPrev bool
+			if options.AllowSwitchPrev {
+				decoder.OnSwitchPrev = func() {
+					switchPrev = true
+				}
+			}
 			buf := make([]byte, 32*1024)
 			var deadline time.Time
 			var scrolls scrollTracker
@@ -390,7 +404,7 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 							// do not leak into the TUI session list right after Ctrl+Q.
 							rem = nil
 						}
-						events <- event{result: AttachResult{Detached: true, UnreadInput: rem, RecentScroll: recentScroll}}
+						events <- event{result: AttachResult{Detached: true, SwitchPrev: switchPrev, UnreadInput: rem, RecentScroll: recentScroll}}
 						return
 					}
 				}

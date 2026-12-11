@@ -39,12 +39,36 @@ func TestAlertScanner(t *testing.T) {
 
 func TestAlertScannerExtractsOSC7Dir(t *testing.T) {
 	var s alertScanner
-	alerted, cwd := s.scanEvents([]byte("\x1b]7;file://myhost/Users/wcm/my%20project\x07"))
+	alerted, cwd, _, _ := s.scanEvents([]byte("\x1b]7;file://myhost/Users/wcm/my%20project\x07"))
 	if alerted || cwd != "/Users/wcm/my project" {
 		t.Fatalf("expected non-alert OSC 7 cwd, got alerted=%v cwd=%q", alerted, cwd)
 	}
-	alerted, cwd = s.scanEvents([]byte("\x1b]7;file://localhost/tmp/work\x1b\\"))
+	alerted, cwd, _, _ = s.scanEvents([]byte("\x1b]7;file://localhost/tmp/work\x1b\\"))
 	if alerted || cwd != "/tmp/work" {
 		t.Fatalf("expected ST-terminated OSC 7 cwd, got alerted=%v cwd=%q", alerted, cwd)
+	}
+}
+
+func TestAlertScannerExtractsAgentTitlesAndFiltersShellPrompts(t *testing.T) {
+	var s alertScanner
+	alerted, _, title, hasTitle := s.scanEvents([]byte("\x1b]0;⠂ Fix broker reconnect\x07"))
+	if alerted || !hasTitle || title != "Fix broker reconnect" {
+		t.Fatalf("expected Braille-stripped OSC 0 title, got alerted=%v hasTitle=%v title=%q", alerted, hasTitle, title)
+	}
+	alerted, _, title, hasTitle = s.scanEvents([]byte("\x1b]2;✳ Refactor vtscreen reflow\x1b\\"))
+	if alerted || !hasTitle || title != "✳ Refactor vtscreen reflow" {
+		t.Fatalf("expected ST-terminated OSC 2 title, got alerted=%v hasTitle=%v title=%q", alerted, hasTitle, title)
+	}
+	// Generic shell prompt titles and empty titles clear the dynamic agent title.
+	for _, seq := range []string{
+		"\x1b]0;wcm@host: ~/workspace/taskdock\x07",
+		"\x1b]2;zsh\x07",
+		"\x1b]2;/Users/wcm/workspace\x07",
+		"\x1b]2;\x07",
+	} {
+		alerted, _, title, hasTitle = s.scanEvents([]byte(seq))
+		if alerted || !hasTitle || title != "" {
+			t.Fatalf("expected generic title %q to clear title, got alerted=%v hasTitle=%v title=%q", seq, alerted, hasTitle, title)
+		}
 	}
 }

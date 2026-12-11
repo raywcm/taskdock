@@ -75,8 +75,8 @@ func tmuxToRecord(s service.TmuxSession) task.Record {
 		rt.LastOutputAt = &act
 	}
 	var res *task.Resources
-	if s.Command != "" {
-		res = &task.Resources{ForegroundCommand: s.Command}
+	if s.Command != "" || s.AgentTitle != "" {
+		res = &task.Resources{ForegroundCommand: s.Command, AgentTitle: s.AgentTitle}
 	}
 	return task.Record{
 		Spec: task.Spec{
@@ -113,10 +113,14 @@ func tmuxWindowToRecord(s service.TmuxSession, w service.TmuxWindow) task.Record
 		rt.LastOutputAt = &act
 	}
 	var res *task.Resources
-	if w.Command != "" {
-		res = &task.Resources{ForegroundCommand: w.Command}
+	if w.Command != "" || w.AgentTitle != "" {
+		res = &task.Resources{ForegroundCommand: w.Command, AgentTitle: w.AgentTitle}
 	}
-	name := fmt.Sprintf("%d:%s", w.Index, w.Name)
+	winLabel := w.Name
+	if w.AgentTitle != "" {
+		winLabel = w.AgentTitle
+	}
+	name := fmt.Sprintf("%d:%s", w.Index, winLabel)
 	return task.Record{
 		Spec: task.Spec{
 			SchemaVersion: 1,
@@ -171,7 +175,7 @@ func (m model) sessionEntries() []sessionEntry {
 				kind:   entryTask,
 				id:     r.Spec.ID,
 				record: r,
-				label:  r.Spec.Name,
+				label:  sessionDisplayName(r, r.Spec.Name),
 			})
 			continue
 		}
@@ -219,7 +223,7 @@ func (m model) sessionEntries() []sessionEntry {
 					kind:   entryTask,
 					id:     member.Spec.ID,
 					record: member,
-					label:  sub,
+					label:  sessionDisplayName(member, sub),
 					indent: indent,
 				})
 			}
@@ -246,7 +250,7 @@ func (m model) sessionEntries() []sessionEntry {
 					kind:       entryTmuxSession,
 					id:         sid,
 					record:     sRec,
-					label:      s.Name,
+					label:      sessionDisplayName(sRec, s.Name),
 					tmuxTarget: s.Name,
 					tmuxRename: s.Name,
 				})
@@ -340,7 +344,7 @@ func (m model) searchEntries() []sessionEntry {
 			kind:   entryTask,
 			id:     r.Spec.ID,
 			record: r,
-			label:  r.Spec.Name,
+			label:  sessionDisplayName(r, r.Spec.Name),
 		})
 	}
 	if m.settings.ShowTmux {
@@ -350,11 +354,12 @@ func (m model) searchEntries() []sessionEntry {
 				continue
 			}
 			if len(s.WindowList) <= 1 {
+				sRec := tmuxToRecord(s)
 				all = append(all, sessionEntry{
 					kind:       entryTmuxSession,
 					id:         sid,
-					record:     tmuxToRecord(s),
-					label:      s.Name,
+					record:     sRec,
+					label:      sessionDisplayName(sRec, s.Name),
 					tmuxTarget: s.Name,
 					tmuxRename: s.Name,
 				})

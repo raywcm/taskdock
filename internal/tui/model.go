@@ -11,6 +11,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -57,12 +58,15 @@ type State struct {
 	Tasks        []task.Record
 	TmuxSessions []service.TmuxSession
 	Collapsed    map[task.ID]bool
+	SeenAlerts   map[task.ID]time.Time
+	AlertsSeeded bool
 	Background   color.Color
 	Width        int
 	Height       int
 }
 type Options struct {
 	Plugins                   []config.Plugin
+	PluginPool                *PluginPool
 	Version                   string
 	State                     State
 	Conflict                  *task.Spec
@@ -71,11 +75,13 @@ type Options struct {
 	SyncOutput                bool
 	SuppressScrollArrowsUntil time.Time
 	IncludeTmux               bool
+	OnAlert                   func(name string)
 }
 type Selection struct {
 	Kind        string
 	ID          task.ID
 	Name        string
+	Dir         string
 	State       State
 	Mode        string
 	SyncHeld    bool
@@ -102,6 +108,12 @@ type tick time.Time
 type spinnerTick struct{}
 type exitRequested struct{}
 
+type groupOption struct {
+	kind    string // "group", "new", "none"
+	name    string
+	current bool
+}
+
 type model struct {
 	allPlugins                           []config.Plugin
 	shortIDs                             map[task.ID]string
@@ -122,10 +134,14 @@ type model struct {
 	mode                                 string
 	target                               task.ID
 	targetName                           string
+	targetLabel                          string
 	targetTmux                           string
 	connectChoice                        int
 	confirmChoice                        int
 	nameKind, proposedName, conflictName string
+	newDir                               string
+	groupOptions                         []groupOption
+	groupCursor                          int
 	searchCursor                         int
 	repaintPending                       bool
 	quitting                             bool
@@ -174,9 +190,13 @@ type model struct {
 	pluginCh                             <-chan protocol.PreviewMessage
 	pluginLines                          map[string][]string
 	keptPlugins                          map[string]*keptPlugin
+	pluginPool                           *PluginPool
 	pluginFocused                        bool
 	pluginLoading                        bool
 	pluginErr                            error
+	seenAlerts                           map[task.ID]time.Time
+	alertsSeeded                         bool
+	onAlert                              func(name string)
 }
 
 func newModel(ctx context.Context, catalog Backend, notice error, options Options) model {
@@ -219,6 +239,23 @@ func newModel(ctx context.Context, catalog Backend, notice error, options Option
 		previewLines:              make(map[task.ID][]string),
 		previewMeta:               make(map[task.ID]protocol.PreviewMessage),
 		pluginLines:               make(map[string][]string),
+		pluginPool:                options.PluginPool,
+		seenAlerts:                alertsClone(options.State.SeenAlerts),
+		alertsSeeded:              options.State.AlertsSeeded,
+		onAlert:                   options.OnAlert,
+	}
+	if options.PluginPool != nil {
+		if len(options.PluginPool.kept) > 0 {
+			m.keptPlugins = make(map[string]*keptPlugin, len(options.PluginPool.kept))
+			for id, kept := range options.PluginPool.kept {
+				m.keptPlugins[id] = kept
+				delete(options.PluginPool.kept, id)
+			}
+			m.pruneKeptPlugins()
+		}
+		for id, lines := range options.PluginPool.lines {
+			m.pluginLines[id] = lines
+		}
 	}
 	if len(options.State.Tasks) > 0 || len(options.State.TmuxSessions) > 0 {
 		m.tasks = slices.Clone(options.State.Tasks)
@@ -361,6 +398,49 @@ func mapsClone(src map[task.ID]bool) map[task.ID]bool {
 	}
 	return dst
 }
+func alertsClone(src map[task.ID]time.Time) map[task.ID]time.Time {
+	dst := make(map[task.ID]time.Time, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+func (m *model) observeAlerts(tasks []task.Record) {
+	if m.seenAlerts == nil {
+		m.seenAlerts = make(map[task.ID]time.Time)
+	}
+	activeIDs := make(map[task.ID]bool, len(tasks))
+	var fresh []string
+	for _, r := range tasks {
+		if !active(r) {
+			continue
+		}
+		activeIDs[r.Spec.ID] = true
+		if r.Runtime == nil || r.Runtime.AlertAt == nil {
+			delete(m.seenAlerts, r.Spec.ID)
+			continue
+		}
+		at := *r.Runtime.AlertAt
+		prev, ok := m.seenAlerts[r.Spec.ID]
+		if !ok || at.After(prev) {
+			m.seenAlerts[r.Spec.ID] = at
+			if m.alertsSeeded {
+				fresh = append(fresh, sessionDisplayName(r, r.Spec.Name))
+			}
+		}
+	}
+	for id := range m.seenAlerts {
+		if !activeIDs[id] {
+			delete(m.seenAlerts, id)
+		}
+	}
+	m.alertsSeeded = true
+	if m.onAlert != nil {
+		for _, name := range fresh {
+			m.onAlert(name)
+		}
+	}
+}
 func (m model) snapshotTasks() []task.Record {
 	if !m.ready {
 		return nil
@@ -395,6 +475,8 @@ func (m model) stateFor(tab string, selected task.ID) State {
 		Tasks:        m.snapshotTasks(),
 		TmuxSessions: m.snapshotTmuxSessions(),
 		Collapsed:    mapsClone(m.collapsed),
+		SeenAlerts:   alertsClone(m.seenAlerts),
+		AlertsSeeded: m.alertsSeeded,
 		Background:   m.background,
 		Width:        m.width,
 		Height:       m.height,
@@ -438,7 +520,6 @@ func (m *model) startLoad() tea.Cmd {
 	orderGen := m.orderGen
 	m.loading = true
 	m.lastLoad = m.now
-	showResources := m.showResourcesNow()
 	loadTmux := m.includeTmux && m.settings.ShowTmux
 	return func() tea.Msg {
 		var tmuxCh chan []service.TmuxSession
@@ -449,7 +530,7 @@ func (m *model) startLoad() tea.Cmd {
 			}()
 		}
 		rows, err := m.catalog.List(ctx)
-		if err == nil && showResources {
+		if err == nil {
 			samples := m.catalog.Resources(ctx, rows)
 			for i := range rows {
 				if sample, ok := samples[rows[i].Spec.ID]; ok {
@@ -754,6 +835,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			tasks = preserveLocalOrder(tasks, m.tasks)
 		}
 		m.tasks, m.tmuxSessions, m.ready = tasks, msg.tmux, true
+		m.observeAlerts(tasks)
 		if m.mode == "search" {
 			m.searchCursor = refreshedEntryCursor(m.searchRows(), searchID, m.searchCursor)
 		}
@@ -1018,6 +1100,71 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.input.SetValue(m.conflictName)
 			return m, m.input.Focus()
 		}
+		if m.mode == "group" {
+			if m.busy {
+				return m, nil
+			}
+			switch k {
+			case "esc", "q":
+				m.mode = ""
+				return m, nil
+			case "up", "k", "shift+tab":
+				if len(m.groupOptions) > 0 {
+					m.groupCursor = (m.groupCursor + len(m.groupOptions) - 1) % len(m.groupOptions)
+				}
+				return m, nil
+			case "down", "j", "tab":
+				if len(m.groupOptions) > 0 {
+					m.groupCursor = (m.groupCursor + 1) % len(m.groupOptions)
+				}
+				return m, nil
+			case "enter":
+				if len(m.groupOptions) == 0 {
+					m.mode = ""
+					return m, nil
+				}
+				opt := m.groupOptions[m.groupCursor]
+				switch opt.kind {
+				case "new":
+					m.mode = "group-new"
+					m.input.SetValue("")
+					return m, m.input.Focus()
+				case "none":
+					return m.moveTargetToGroup("")
+				default:
+					if opt.current {
+						m.mode = ""
+						return m, nil
+					}
+					return m.moveTargetToGroup(opt.name)
+				}
+			}
+			return m, nil
+		}
+		if m.mode == "group-new" {
+			if m.busy {
+				return m, nil
+			}
+			if k == "esc" {
+				if len(m.groupOptions) > 1 {
+					m.mode = "group"
+				} else {
+					m.mode = ""
+				}
+				return m, nil
+			}
+			if k == "enter" {
+				group := strings.Trim(strings.TrimSpace(m.input.Value()), "/")
+				if i := strings.IndexByte(group, '/'); i >= 0 {
+					group = strings.TrimSpace(group[:i])
+				}
+				if group == "" {
+					m.mode = ""
+					return m, nil
+				}
+				return m.moveTargetToGroup(group)
+			}
+		}
 		if m.mode == "new" || m.mode == "rename" {
 			if m.busy {
 				return m, nil
@@ -1029,6 +1176,13 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if k == "enter" {
 				name := strings.TrimSpace(m.input.Value())
 				kind, id := m.mode, m.target
+				if kind == "new" && strings.HasSuffix(name, "/") {
+					if prefix := strings.TrimRight(name, "/"); prefix != "" {
+						name = prefix + "/" + time.Now().Format("20060102-150405")
+					} else {
+						name = ""
+					}
+				}
 				if (kind == "new" && name == "") || (kind == "rename" && isTmuxID(id)) {
 					return m.submitName(kind, name)
 				}
@@ -1123,8 +1277,11 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			case "n":
 				if !m.busy {
+					prefix, dir := m.newSessionDefaults()
 					m.mode = "new"
-					m.input.SetValue("")
+					m.newDir = dir
+					m.input.SetValue(prefix)
+					m.input.CursorEnd()
 					return m, m.input.Focus()
 				}
 			case "enter", "H":
@@ -1154,6 +1311,12 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.selected = Selection{Kind: "attach", ID: r.Spec.ID, State: m.state(), FullHistory: msg.String() == "H"}
 					return m.quit()
 				}
+			case "g":
+				e, ok := m.currentEntry()
+				if !ok || m.busy || e.kind != entryTask || !active(e.record) {
+					return m, nil
+				}
+				return m.openGroupPicker(e.record)
 			case "e", "f2", "x", "delete", "backspace", "s", "c":
 				e, ok := m.currentEntry()
 				if !ok || m.busy || e.kind == entryGroup {
@@ -1162,6 +1325,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				r := e.record
 				m.target = e.id
 				m.targetName = r.Spec.Name
+				m.targetLabel = sessionDisplayName(r, r.Spec.Name)
 				m.targetTmux = e.tmuxTarget
 				m.confirmChoice = 0
 				m.err = nil
@@ -1211,7 +1375,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if m.mode == "search" {
 		return m.updateSearch(msg)
 	}
-	if m.mode == "new" || m.mode == "rename" {
+	if m.mode == "new" || m.mode == "rename" || m.mode == "group-new" {
 		var cmd tea.Cmd
 		m.input, cmd = m.input.Update(msg)
 		return m, cmd
@@ -1325,13 +1489,115 @@ func (m *model) adjustSetting(step int) {
 // Keep AltScreen enabled in the final view so no frame is painted on the shell.
 func (m model) quit() (tea.Model, tea.Cmd) {
 	m.stopPreview()
-	m.stopPluginSession()
-	m.closeAllKeptPlugins()
+	if m.selected.Kind != "" && m.pluginPool != nil {
+		m.stashOrStopPluginSession()
+		m.saveKeptPluginsToPool()
+	} else {
+		m.stopPluginSession()
+		m.closeAllKeptPlugins()
+	}
 	m.quitting = true
 	if m.syncOutput && m.selected.Kind != "" && m.armSyncExit != nil {
 		m.armSyncExit.Store(true)
 	}
 	return m, tea.Quit
+}
+
+func (m model) existingGroups() []string {
+	seen := make(map[string]bool)
+	var groups []string
+	for _, r := range m.tasks {
+		if !m.visibleRunning(r) {
+			continue
+		}
+		if g, _, ok := splitSessionGroup(r.Spec.Name); ok && !seen[g] {
+			seen[g] = true
+			groups = append(groups, g)
+		}
+	}
+	return groups
+}
+
+func (m model) openGroupPicker(r task.Record) (tea.Model, tea.Cmd) {
+	m.target = r.Spec.ID
+	m.targetName = r.Spec.Name
+	m.targetLabel = sessionDisplayName(r, r.Spec.Name)
+	m.err = nil
+	m.message = ""
+	curGroup, _, _ := splitSessionGroup(r.Spec.Name)
+	groups := m.existingGroups()
+	opts := make([]groupOption, 0, len(groups)+2)
+	for _, g := range groups {
+		opts = append(opts, groupOption{kind: "group", name: g, current: g == curGroup})
+	}
+	opts = append(opts, groupOption{kind: "new"})
+	if curGroup != "" {
+		opts = append(opts, groupOption{kind: "none"})
+	}
+	m.groupOptions = opts
+	m.groupCursor = 0
+	// If no groups exist yet and this session is ungrouped, jump straight to typing a new group name.
+	if len(groups) == 0 && curGroup == "" {
+		m.mode = "group-new"
+		m.input.SetValue("")
+		return m, m.input.Focus()
+	}
+	m.mode = "group"
+	return m, nil
+}
+
+func (m model) moveTargetToGroup(group string) (tea.Model, tea.Cmd) {
+	sub := m.targetName
+	if _, s, ok := splitSessionGroup(m.targetName); ok {
+		sub = s
+	}
+	newName := sub
+	if group != "" {
+		newName = group + "/" + sub
+		if m.collapsed != nil {
+			delete(m.collapsed, task.ID(groupIDPrefix+group))
+		}
+	}
+	if newName == m.targetName {
+		m.mode = ""
+		return m, nil
+	}
+	id := m.target
+	m.busy = true
+	return m, func() tea.Msg {
+		suggestion, err := m.catalog.NameSuggestion(m.ctx, newName, id)
+		return checkedName{kind: "rename", name: newName, suggested: suggestion, err: err}
+	}
+}
+
+func (m model) newSessionDefaults() (prefix, dir string) {
+	e, ok := m.currentEntry()
+	if !ok {
+		return "", ""
+	}
+	switch e.kind {
+	case entryGroup:
+		prefix = e.label + "/"
+		for _, r := range m.tasks {
+			if !m.visibleRunning(r) {
+				continue
+			}
+			if g, _, ok := splitSessionGroup(r.Spec.Name); ok && g == e.label {
+				if d := sessionDir(r); d != "" {
+					dir = d
+					break
+				}
+			}
+		}
+	case entryTask:
+		if g, _, ok := splitSessionGroup(e.record.Spec.Name); ok {
+			prefix = g + "/"
+		}
+		dir = sessionDir(e.record)
+	case entryTmuxSession, entryTmuxWindow:
+		dir = sessionDir(e.record)
+	}
+	return prefix, dir
 }
 
 type syncExitWriter struct {
@@ -1410,11 +1676,49 @@ func (m *model) applyPendingInput(raw []byte) []tea.Cmd {
 	return cmds
 }
 
+type lockedWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
+}
+
+type lockedTTYFile struct {
+	ttyFile
+	locked *lockedWriter
+}
+
+func (f *lockedTTYFile) Write(p []byte) (int, error) {
+	return f.locked.Write(p)
+}
+
 func Run(ctx context.Context, catalog Backend, input io.Reader, output io.Writer, notice error, options Options) (Selection, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	if ctx.Err() != nil {
 		return Selection{}, nil
+	}
+	var safeOut io.Writer = output
+	if output != nil {
+		lw := &lockedWriter{w: output}
+		if fdFile, ok := output.(ttyFile); ok {
+			safeOut = &lockedTTYFile{ttyFile: fdFile, locked: lw}
+		} else {
+			safeOut = lw
+		}
+	}
+	if options.OnAlert == nil && safeOut != nil {
+		options.OnAlert = func(name string) {
+			if os.Getenv("TERM") == "dumb" {
+				return
+			}
+			// Ring BEL and emit OSC 9 desktop notification for terminals that support it.
+			_, _ = io.WriteString(safeOut, "\x1b]9;TaskDock · "+safe(name)+"\x1b\\\x07")
+		}
 	}
 	m := newModel(ctx, catalog, notice, options)
 	if len(options.PendingInput) > 0 {
@@ -1429,11 +1733,11 @@ func Run(ctx context.Context, catalog Backend, input io.Reader, output io.Writer
 	// reader without joining it, and skips the final empty alternate-screen frame.
 	var armSync atomic.Bool
 	var syncWrap *syncExitWriter
-	progOut := output
+	progOut := safeOut
 	if options.SyncOutput {
 		m.armSyncExit = &armSync
-		syncWrap = &syncExitWriter{w: output, arm: &armSync}
-		if fdFile, ok := output.(ttyFile); ok {
+		syncWrap = &syncExitWriter{w: safeOut, arm: &armSync}
+		if fdFile, ok := safeOut.(ttyFile); ok {
 			progOut = &syncExitFile{ttyFile: fdFile, sync: syncWrap}
 		} else {
 			progOut = syncWrap
@@ -1452,11 +1756,11 @@ func Run(ctx context.Context, catalog Backend, input io.Reader, output io.Writer
 		progOpts = append(progOpts, tea.WithColorProfile(colorprofile.TrueColor))
 	}
 	program := tea.NewProgram(m, progOpts...)
-	// Disable terminal Alternate Scroll Mode (?1007) while the TUI alt-screen is
-	// active so trackpad/wheel momentum after Ctrl+Q does not synthesize Up/Down
-	// arrow keys and scroll the session list. Restore it when leaving the TUI.
-	_, _ = io.WriteString(output, "\x1b[?1007l")
-	defer func() { _, _ = io.WriteString(output, "\x1b[?1007h") }()
+	// Restore the terminal title to TaskDock when entering/resuming the TUI, and
+	// disable Alternate Scroll Mode (?1007) while the TUI alt-screen is active so
+	// trackpad/wheel momentum after Ctrl+Q does not synthesize Up/Down arrow keys.
+	_, _ = io.WriteString(safeOut, "\x1b]2;TaskDock\x07\x1b[?1007l")
+	defer func() { _, _ = io.WriteString(safeOut, "\x1b[?1007h") }()
 	done := make(chan struct{})
 	defer close(done)
 	go func() {
@@ -1474,14 +1778,20 @@ func Run(ctx context.Context, catalog Backend, input io.Reader, output io.Writer
 	if ok && final.previewCancel != nil {
 		final.previewCancel()
 	}
-	if ok && final.pluginSession != nil {
-		_ = final.pluginSession.Close()
-	}
-	if ok && final.pluginCancel != nil {
-		final.pluginCancel()
-	}
-	if ok {
-		final.closeAllKeptPlugins()
+	if ok && final.selected.Kind != "" && options.PluginPool != nil {
+		final.quitting = false
+		final.stashOrStopPluginSession()
+		final.saveKeptPluginsToPool()
+	} else {
+		if ok && final.pluginSession != nil {
+			_ = final.pluginSession.Close()
+		}
+		if ok && final.pluginCancel != nil {
+			final.pluginCancel()
+		}
+		if ok {
+			final.closeAllKeptPlugins()
+		}
 	}
 	if ok && final.saveDone != nil {
 		select {

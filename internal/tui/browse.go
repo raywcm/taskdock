@@ -265,9 +265,13 @@ func (m model) previewDivider(width, previewHeight int) string {
 		return p.accent.Render(prefix) + p.muted.Render(label+strings.Repeat("━", trail))
 	}
 	r := e.record
-	title := safe(r.Spec.Name)
+	title := safe(sessionDisplayName(r, r.Spec.Name))
 	if e.kind == entryTmuxWindow {
-		title = safe(e.tmuxTarget) + " (" + safe(e.tmuxRename) + ")"
+		winTitle := e.tmuxRename
+		if r.Resources != nil && r.Resources.AgentTitle != "" {
+			winTitle = r.Resources.AgentTitle
+		}
+		title = safe(e.tmuxTarget) + " (" + safe(winTitle) + ")"
 	}
 	parts := []string{m.statusIcon(r) + " " + title}
 	if offset := m.effectivePreviewOffset(previewHeight); offset > 0 {

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/raywcm/taskdock/internal/metrics"
 	"github.com/raywcm/taskdock/internal/protocol"
 )
 
@@ -21,6 +22,9 @@ type TmuxWindow struct {
 	ActivityAt time.Time
 	Command    string
 	Dir        string
+	PanePID    int
+	PaneTitle  string
+	AgentTitle string
 }
 
 // TmuxSession describes a live session discovered from the local tmux server.
@@ -33,6 +37,9 @@ type TmuxSession struct {
 	Attached   int
 	Command    string
 	Dir        string
+	PanePID    int
+	PaneTitle  string
+	AgentTitle string
 	WindowList []TmuxWindow
 }
 
@@ -65,6 +72,14 @@ func parseTmuxSessions(raw string) []TmuxSession {
 		if activitySec > 0 {
 			activityAt = time.Unix(activitySec, 0).UTC()
 		}
+		var panePID int
+		var paneTitle string
+		if len(parts) >= 9 {
+			panePID, _ = strconv.Atoi(strings.TrimSpace(parts[8]))
+		}
+		if len(parts) >= 10 {
+			paneTitle = strings.TrimSpace(parts[9])
+		}
 		out = append(out, TmuxSession{
 			ID:         strings.TrimSpace(parts[0]),
 			Name:       name,
@@ -74,6 +89,8 @@ func parseTmuxSessions(raw string) []TmuxSession {
 			Attached:   attached,
 			Command:    strings.TrimSpace(parts[6]),
 			Dir:        strings.TrimSpace(parts[7]),
+			PanePID:    panePID,
+			PaneTitle:  paneTitle,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -113,6 +130,14 @@ func parseTmuxWindows(raw string) map[string][]TmuxWindow {
 		if actSec > 0 {
 			actAt = time.Unix(actSec, 0).UTC()
 		}
+		var panePID int
+		var paneTitle string
+		if len(parts) >= 8 {
+			panePID, _ = strconv.Atoi(strings.TrimSpace(parts[7]))
+		}
+		if len(parts) >= 9 {
+			paneTitle = strings.TrimSpace(parts[8])
+		}
 		bySession[sessName] = append(bySession[sessName], TmuxWindow{
 			Index:      idx,
 			Name:       winName,
@@ -120,6 +145,8 @@ func parseTmuxWindows(raw string) map[string][]TmuxWindow {
 			ActivityAt: actAt,
 			Command:    cmd,
 			Dir:        dir,
+			PanePID:    panePID,
+			PaneTitle:  paneTitle,
 		})
 	}
 	for sess := range bySession {
@@ -136,7 +163,7 @@ func (m *Manager) ListTmuxSessions(ctx context.Context) []TmuxSession {
 	}
 	qctx, cancel := context.WithTimeout(ctx, tmuxQueryTimeout)
 	defer cancel()
-	sessFmt := "#{session_id}\t#{session_name}\t#{session_created}\t#{session_windows}\t#{session_attached}\t#{session_activity}\t#{pane_current_command}\t#{pane_current_path}"
+	sessFmt := "#{session_id}\t#{session_name}\t#{session_created}\t#{session_windows}\t#{session_attached}\t#{session_activity}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_pid}\t#{pane_title}"
 	out, err := exec.CommandContext(qctx, "tmux", "list-sessions", "-F", sessFmt).Output()
 	if err != nil {
 		return nil
@@ -145,7 +172,7 @@ func (m *Manager) ListTmuxSessions(ctx context.Context) []TmuxSession {
 	if len(sessions) == 0 {
 		return nil
 	}
-	winFmt := "#{session_name}\t#{window_index}\t#{window_name}\t#{window_active}\t#{pane_current_command}\t#{pane_current_path}\t#{window_activity}"
+	winFmt := "#{session_name}\t#{window_index}\t#{window_name}\t#{window_active}\t#{pane_current_command}\t#{pane_current_path}\t#{window_activity}\t#{pane_pid}\t#{pane_title}"
 	if wout, werr := exec.CommandContext(qctx, "tmux", "list-windows", "-a", "-F", winFmt).Output(); werr == nil {
 		bySession := parseTmuxWindows(string(wout))
 		for i := range sessions {
@@ -153,6 +180,40 @@ func (m *Manager) ListTmuxSessions(ctx context.Context) []TmuxSession {
 				sessions[i].WindowList = wins
 				sessions[i].Windows = len(wins)
 			}
+		}
+	}
+	var targets []metrics.PIDTarget
+	for _, s := range sessions {
+		if s.PanePID > 0 {
+			targets = append(targets, metrics.PIDTarget{RootPID: s.PanePID, Command: s.Command, Dir: s.Dir, StartedAt: s.CreatedAt})
+		}
+		for _, w := range s.WindowList {
+			if w.PanePID > 0 {
+				targets = append(targets, metrics.PIDTarget{RootPID: w.PanePID, Command: w.Command, Dir: w.Dir, StartedAt: s.CreatedAt})
+			}
+		}
+	}
+	var resolved map[int]string
+	if len(targets) > 0 && m.sampler != nil {
+		rctx, rcancel := context.WithTimeout(ctx, 800*time.Millisecond)
+		resolved = m.sampler.ResolveAgentTitles(rctx, targets)
+		rcancel()
+	}
+	for i := range sessions {
+		for j := range sessions[i].WindowList {
+			w := &sessions[i].WindowList[j]
+			if title := resolved[w.PanePID]; title != "" {
+				w.AgentTitle = title
+			} else if title := metrics.CleanPaneTitle(w.PaneTitle); title != "" {
+				w.AgentTitle = title
+			}
+		}
+		if title := resolved[sessions[i].PanePID]; title != "" {
+			sessions[i].AgentTitle = title
+		} else if len(sessions[i].WindowList) == 1 && sessions[i].WindowList[0].AgentTitle != "" {
+			sessions[i].AgentTitle = sessions[i].WindowList[0].AgentTitle
+		} else if title := metrics.CleanPaneTitle(sessions[i].PaneTitle); title != "" {
+			sessions[i].AgentTitle = title
 		}
 	}
 	return sessions

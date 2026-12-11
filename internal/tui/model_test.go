@@ -1336,6 +1336,18 @@ func TestPreviewScrollUpDownAndResetOnSwitch(t *testing.T) {
 	if m.previewOffset != 0 {
 		t.Fatalf("expected previewOffset 0 after ']', got %d", m.previewOffset)
 	}
+	// Mouse wheel scrolls the preview pane up/down without moving the session cursor.
+	next, _ := m.Update(tea.MouseWheelMsg{X: 10, Y: 10, Button: tea.MouseWheelUp})
+	m = next.(model)
+	if m.previewOffset != 3 || m.cursors[tabRunning] != 0 {
+		t.Fatalf("mouse wheel up should scroll preview without moving cursor: offset=%d cursor=%d", m.previewOffset, m.cursors[tabRunning])
+	}
+	next, _ = m.Update(tea.MouseWheelMsg{X: 10, Y: 10, Button: tea.MouseWheelDown})
+	m = next.(model)
+	if m.previewOffset != 0 || m.cursors[tabRunning] != 0 {
+		t.Fatalf("mouse wheel down should scroll preview back down: offset=%d cursor=%d", m.previewOffset, m.cursors[tabRunning])
+	}
+
 	// Scrolling up then switching session resets previewOffset to 0.
 	m, _ = press(m, '[')
 	if m.previewOffset == 0 {

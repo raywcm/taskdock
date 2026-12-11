@@ -579,7 +579,7 @@ func (m model) View() tea.View {
 	}
 	view := tea.NewView(content)
 	view.AltScreen = true
-	if m.pluginFocused {
+	if m.pluginFocused || (m.tab == tabRunning && m.mode == "" && m.previewVisible()) {
 		view.MouseMode = tea.MouseModeCellMotion
 	}
 	return view

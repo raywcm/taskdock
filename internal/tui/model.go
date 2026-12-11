@@ -603,6 +603,18 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					return nil
 				}
 			}
+			return m, nil
+		}
+		if wheel, ok := msg.(tea.MouseWheelMsg); ok && m.tab == tabRunning && m.mode == "" && m.previewVisible() {
+			if !m.suppressScrollArrowsUntil.IsZero() && time.Now().Before(m.suppressScrollArrowsUntil) {
+				return m, nil
+			}
+			switch wheel.Button {
+			case tea.MouseWheelUp:
+				m.scrollPreview(3)
+			case tea.MouseWheelDown:
+				m.scrollPreview(-3)
+			}
 		}
 		return m, nil
 	case previewInit:

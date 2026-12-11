@@ -3,22 +3,22 @@
 <table>
   <tr>
     <td width="50%" align="center">
-      <strong>TaskDock</strong><br>
-      <img src="docs/assets/sessions.png" width="100%" alt="TaskDock session list with live CPU and memory usage">
+      <strong>Sessions &amp; Live Preview</strong><br>
+      <img src="docs/assets/sessions.png" width="100%" alt="TaskDock session list with collapsible groups, multi-window tmux sessions, live activity indicators, and golden-ratio live preview">
     </td>
     <td width="50%" align="center">
-      <strong>Native Shell</strong><br>
-      <img src="docs/assets/native-shell.png" width="100%" alt="Native bash session with TaskDock prompt prefix, attach/detach banners, and OSC 2 title">
+      <strong>Tab Plugin (metra)</strong><br>
+      <img src="docs/assets/plugin-metra.png" width="100%" alt="Live metra performance monitor running inside a TaskDock plugin tab">
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
-      <strong>OpenCode</strong><br>
-      <img src="docs/assets/opencode.png" width="100%" alt="OpenCode running natively full-screen inside TaskDock">
+      <strong>Native Shell</strong><br>
+      <img src="docs/assets/native-shell.png" width="100%" alt="Native bash session with TaskDock [name] prompt prefix, attach/detach banners, and OSC 2 title">
     </td>
     <td width="50%" align="center">
-      <strong>htop</strong><br>
-      <img src="docs/assets/htop.png" width="100%" alt="htop running natively full-screen inside TaskDock">
+      <strong>OpenCode</strong><br>
+      <img src="docs/assets/opencode.png" width="100%" alt="OpenCode running natively full-screen inside TaskDock">
     </td>
   </tr>
 </table>
@@ -96,8 +96,9 @@ account after a dropped connection. Tasks do not survive a host reboot.
 
 | In the task list | Action |
 | --- | --- |
-| `↑/↓`, `Enter` | Select and attach natively to a running session (including live `tmux` sessions; `H` for full history) |
-| `[` / `]`, `Alt+↑/↓` | Scroll the live read-only preview pane up/down |
+| `↑/↓`, `Enter` | Select and attach natively to a running session (including multi-window `tmux` sessions; `H` for full history) |
+| `Space` | Collapse or expand session groups (`group/name`) and multi-window `tmux` trees |
+| `[` / `]`, `Alt+↑/↓`, wheel | Scroll the live read-only preview pane up/down |
 | `Tab` / `Shift+Tab`, `←/→` | Switch between **Sessions**, enabled plugin tabs, and **Settings** |
 | `n`, `F2`/`e`, `s`, `Delete`/`x` | Create, rename, stop, or delete (stop/delete require confirmation) |
 | `Shift+↑/↓` | Reorder sessions (saved across terminals) |
@@ -165,13 +166,15 @@ manifest in `~/.config/taskdock/plugins/` (or `<state-dir>/plugins/`):
 }
 ```
 
-Use `tdock plugin add|ls|rm` to manage manifests from the CLI. Plugins whose
-executable is not found in `PATH` are skipped automatically, and each discovered
-plugin can be enabled or disabled in **Settings**. When selected, the plugin runs
-inside the tab viewport (set `"keep_alive": true` to keep it running in the
-background for instant tab switching); press `Enter` to forward keyboard and
-mouse events directly into the plugin in-place, and `Esc` to return focus to the
-tab bar (native terminal text selection stays untouched everywhere else).
+Use `tdock plugin add|ls|rm` to manage manifests from the CLI. If [`metra`](https://github.com/raywcm/metra)
+is installed (`PATH`, `~/.local/bin`, `~/.cargo/bin`, or `~/bin`), TaskDock
+auto-discovers it as a built-in **Monitor** tab without any manual manifest.
+Plugins whose executable is not found are skipped automatically, and each
+discovered plugin can be enabled or disabled in **Settings**. When selected, the
+plugin runs inside the tab viewport (set `"keep_alive": true` to keep it running
+in the background for instant tab switching); press `Enter` to forward keyboard
+and mouse events directly into the plugin in-place, and `Esc` to return focus to
+the tab bar (native terminal text selection stays untouched everywhere else).
 
 ## Documentation
 

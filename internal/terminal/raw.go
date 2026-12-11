@@ -18,13 +18,30 @@ import (
 // attach coordinator must handle HUP/TERM and cancel I/O before returning here.
 // SIGKILL cannot run deferred cleanup. ANSI mode cleanup is a separate concern.
 func WithRaw(tty *os.File, run func() error) (err error) {
+	return WithRawPause(tty, func(func(func() error) error) error {
+		return run()
+	})
+}
+
+// WithRawPause enters raw mode like WithRaw and supplies a pause helper that
+// temporarily restores the original cooked termios (for example while handing
+// off the TTY natively to `tmux attach-session`) and re-enters raw mode after.
+func WithRawPause(tty *os.File, run func(pause func(func() error) error) error) (err error) {
 	fd := int(tty.Fd())
 	state, err := term.MakeRaw(fd)
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, term.Restore(fd, state)) }()
-	return run()
+	pause := func(fn func() error) error {
+		if restoreErr := term.Restore(fd, state); restoreErr != nil {
+			return restoreErr
+		}
+		fnErr := fn()
+		_, rawErr := term.MakeRaw(fd)
+		return errors.Join(fnErr, rawErr)
+	}
+	return run(pause)
 }
 
 // EscapeDecoder handles detach keys without decoding application output.

@@ -75,3 +75,19 @@ func processAt(ctx context.Context, pid int) (process, bool) {
 	}
 	return parseStat(pid, string(data))
 }
+
+func processCWDs(ctx context.Context, pids []int) map[int]string {
+	out := make(map[int]string, len(pids))
+	for _, pid := range pids {
+		if ctx.Err() != nil {
+			break
+		}
+		if pid <= 0 {
+			continue
+		}
+		if dir, err := os.Readlink(filepath.Join("/proc", strconv.Itoa(pid), "cwd")); err == nil && filepath.IsAbs(dir) {
+			out[pid] = dir
+		}
+	}
+	return out
+}

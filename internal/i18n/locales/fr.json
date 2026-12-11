@@ -155,7 +155,15 @@
     "plugin_preview_hint": "Entrée contrôler · ←/→ onglets · q quitter",
     "plugin_control_hint": "Contrôle actif · Esc quitter le contrôle",
     "plugin_loading": "Démarrage du plugin…",
-    "plugin_unavailable": "Plugin indisponible"
+    "plugin_unavailable": "Plugin indisponible",
+    "status_col": "État",
+    "command_col": "Commande",
+    "dir_col": "Dossier",
+    "activity_active": "Actif",
+    "activity_idle": "Veille",
+    "activity_alert": "Alerte",
+    "help_scroll_preview": "Faire défiler l’aperçu",
+    "show_tmux": "Sessions tmux"
   },
   "cli": {
     "disconnect existing controllers and take control": "déconnecter les contrôleurs et prendre le contrôle",

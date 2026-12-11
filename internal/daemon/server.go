@@ -12,6 +12,7 @@ import (
 	"os"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -40,22 +41,25 @@ type Ready struct {
 	Error   string        `json:"error,omitempty"`
 }
 type server struct {
-	store    *store.JSON
-	process  broker.Process
-	runtime  task.Runtime
-	mu       sync.Mutex
-	hub      broker.Hub
-	stop     chan struct{}
-	stopOnce sync.Once
-	finished chan struct{}
-	clients  sync.WaitGroup
-	connsMu  sync.Mutex
-	conns    map[*net.UnixConn]bool
-	slots    chan struct{}
-	attachMu sync.Mutex // Serializes lease changes with PTY input and resizing.
-	size     task.Size
-	shadow   *shadowScreen
-	draft    inputDraft
+	store        *store.JSON
+	process      broker.Process
+	runtime      task.Runtime
+	mu           sync.Mutex
+	hub          broker.Hub
+	stop         chan struct{}
+	stopOnce     sync.Once
+	finished     chan struct{}
+	clients      sync.WaitGroup
+	connsMu      sync.Mutex
+	conns        map[*net.UnixConn]bool
+	slots        chan struct{}
+	attachMu     sync.Mutex // Serializes lease changes with PTY input and resizing.
+	size         task.Size
+	shadow       *shadowScreen
+	draft        inputDraft
+	lastOutputNs atomic.Int64
+	alertNs      atomic.Int64
+	currentDir   atomic.Value
 }
 
 func Run(ctx context.Context, state string, id task.ID, ready io.Writer) (result error) {
@@ -181,9 +185,19 @@ func Run(ctx context.Context, state string, id task.ID, ready io.Writer) (result
 	go func() {
 		buf := make([]byte, broker.OutputChunkSize)
 		logging := true
+		var alerts alertScanner
 		for {
 			n, readErr := process.Read(buf)
 			if n > 0 {
+				nowNs := time.Now().UnixNano()
+				s.lastOutputNs.Store(nowNs)
+				alerted, cwd := alerts.scanEvents(buf[:n])
+				if cwd != "" {
+					s.currentDir.Store(cwd)
+				}
+				if alerted && s.hub.Writers() == 0 {
+					s.alertNs.Store(nowNs)
+				}
 				if logging {
 					if _, err := output.Write(buf[:n]); err != nil {
 						fmt.Fprintln(os.Stderr, "output log:", err)
@@ -299,6 +313,17 @@ func (s *server) snapshot() task.Runtime {
 	if r.ExitCode != nil {
 		code := *r.ExitCode
 		r.ExitCode = &code
+	}
+	if ns := s.lastOutputNs.Load(); ns > 0 {
+		t := time.Unix(0, ns).UTC()
+		r.LastOutputAt = &t
+	}
+	if ns := s.alertNs.Load(); ns > 0 {
+		t := time.Unix(0, ns).UTC()
+		r.AlertAt = &t
+	}
+	if dir, ok := s.currentDir.Load().(string); ok && dir != "" {
+		r.CurrentDir = dir
 	}
 	return r
 }
@@ -451,6 +476,9 @@ func (s *server) serve(conn *net.UnixConn) {
 			return
 		}
 		defer s.detach(sub)
+		if mode != protocol.AttachReadOnly {
+			s.alertNs.Store(0)
+		}
 		if effectiveAfter, ok := s.hub.SetSize(sub, *hello.Size); ok && effectiveAfter != s.size {
 			if err = s.applyResize(effectiveAfter, true); err != nil {
 				s.attachMu.Unlock()
@@ -611,6 +639,7 @@ func (s *server) serve(conn *net.UnixConn) {
 			s.attachMu.Lock()
 			allowed := s.hub.CanInput(sub)
 			if allowed {
+				s.alertNs.Store(0)
 				s.draft.feed(frame.Payload)
 				for p := frame.Payload; len(p) > 0; {
 					n, writeErr := s.process.Write(p)

@@ -2,6 +2,7 @@ package vtscreen
 
 import (
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	uv "github.com/charmbracelet/ultraviolet"
@@ -54,6 +55,7 @@ func (r *termRow) clear(bg uv.Style) {
 type savedCursor struct {
 	x, y       int
 	pen        uv.Style
+	link       uv.Link
 	originMode bool
 	atPhantom  bool
 }
@@ -66,6 +68,7 @@ type termScreen struct {
 	scrollTop     int
 	scrollBottom  int
 	pen           uv.Style
+	link          uv.Link
 	originMode    bool
 	saved         savedCursor
 }
@@ -97,6 +100,7 @@ func (s *termScreen) saveCursor() {
 		x:          s.curX,
 		y:          s.curY,
 		pen:        s.pen,
+		link:       s.link,
 		originMode: s.originMode,
 		atPhantom:  s.atPhantom,
 	}
@@ -106,6 +110,7 @@ func (s *termScreen) restoreCursor() {
 	s.curX = clamp(s.saved.x, 0, s.width-1)
 	s.curY = clamp(s.saved.y, 0, s.height-1)
 	s.pen = s.saved.pen
+	s.link = s.saved.link
 	s.originMode = s.saved.originMode
 	s.atPhantom = s.saved.atPhantom && s.curX == s.width-1
 }
@@ -156,12 +161,13 @@ func NewTerminal(width, height int, onScroll func(ScrollbackLine), onClearScroll
 	t.scr = t.main
 	p := ansi.NewParser()
 	p.SetParamsSize(parser.MaxParamsSize)
-	p.SetDataSize(1)
+	p.SetDataSize(4096)
 	p.SetHandler(ansi.Handler{
 		Print:     t.handlePrint,
 		Execute:   t.handleControl,
 		HandleCsi: t.handleCsi,
 		HandleEsc: t.handleEsc,
+		HandleOsc: t.handleOsc,
 	})
 	t.parser = p
 	return t
@@ -267,11 +273,13 @@ func (t *Terminal) putGrapheme(content string, width int) {
 		Content: content,
 		Width:   width,
 		Style:   s.pen,
+		Link:    s.link,
 	}
 	for k := 1; k < width && s.curX+k < s.width; k++ {
 		row.cells[s.curX+k] = uv.Cell{
 			Width: 0,
 			Style: s.pen,
+			Link:  s.link,
 		}
 	}
 	if s.curX+width >= s.width {
@@ -726,9 +734,11 @@ func (t *Terminal) handlePrivateMode(set bool, params ansi.Params) {
 		case 1047:
 			if set {
 				t.clearScreen(t.alt)
+				t.alt.link = uv.Link{}
 				t.scr = t.alt
 			} else {
 				t.clearScreen(t.alt)
+				t.alt.link = uv.Link{}
 				t.scr = t.main
 			}
 		case 1049:
@@ -737,6 +747,7 @@ func (t *Terminal) handlePrivateMode(set bool, params ansi.Params) {
 					t.main.saveCursor()
 				}
 				t.clearScreen(t.alt)
+				t.alt.link = uv.Link{}
 				t.alt.curX, t.alt.curY = 0, 0
 				t.alt.atPhantom = false
 				t.alt.scrollTop = 0
@@ -1030,10 +1041,21 @@ func (t *Terminal) RenderRowTrimmed(y int) (string, bool) {
 // RenderMainRow renders row y of the main screen, preserving trailing spaces
 // on soft-wrapped rows so replayed output reflows accurately.
 func (t *Terminal) RenderMainRow(y int) RenderedRow {
-	if y < 0 || y >= len(t.main.lines) {
+	return renderScreenRow(t.main, y)
+}
+
+// RenderAltRow renders row y of the active screen, preserving trailing spaces
+// and soft-wrap metadata so long wrapped lines (such as URLs) remain continuous
+// across reconnect snapshots.
+func (t *Terminal) RenderAltRow(y int) RenderedRow {
+	return renderScreenRow(t.scr, y)
+}
+
+func renderScreenRow(s *termScreen, y int) RenderedRow {
+	if y < 0 || y >= len(s.lines) {
 		return RenderedRow{}
 	}
-	r := t.main.lines[y]
+	r := s.lines[y]
 	text, width := renderTermRow(r)
 	firstWidth := 0
 	if width > 0 && len(r.cells) > 0 {
@@ -1044,6 +1066,26 @@ func (t *Terminal) RenderMainRow(y int) RenderedRow {
 		Wrapped:    r.wrapCols > 0,
 		Width:      width,
 		FirstWidth: firstWidth,
+	}
+}
+
+func (t *Terminal) handleOsc(cmd int, data []byte) {
+	t.flushGrapheme()
+	if cmd != 8 {
+		return
+	}
+	parts := strings.SplitN(string(data), ";", 3)
+	if len(parts) != 3 || parts[0] != "8" {
+		return
+	}
+	url := sanitizeCellContent(parts[2])
+	if url == "" {
+		t.scr.link = uv.Link{}
+		return
+	}
+	t.scr.link = uv.Link{
+		Params: sanitizeCellContent(parts[1]),
+		URL:    url,
 	}
 }
 
@@ -1069,7 +1111,7 @@ func trimmedCellEnd(cells []uv.Cell) int {
 			return x + 1
 		}
 		content := sanitizeCellContent(cell.Content)
-		if (content != "" && content != " ") || !cell.Style.IsZero() {
+		if (content != "" && content != " ") || !cell.Style.IsZero() || !cell.Link.IsZero() {
 			return min(len(cells), x+max(1, cell.Width))
 		}
 	}
@@ -1083,11 +1125,24 @@ func renderCellsPrefix(cells []uv.Cell, end int) string {
 	var line strings.Builder
 	line.Grow(end + 16)
 	var lastStyle uv.Style
+	var lastLink uv.Link
 	style := ""
 	for x := range end {
 		cell := &cells[x]
 		if cell.Width == 0 {
 			continue
+		}
+		if !cell.Link.Equal(&lastLink) {
+			lastLink = cell.Link
+			if cell.Link.IsZero() {
+				line.WriteString("\x1b]8;;\x1b\\")
+			} else {
+				line.WriteString("\x1b]8;")
+				line.WriteString(cell.Link.Params)
+				line.WriteByte(';')
+				line.WriteString(cell.Link.URL)
+				line.WriteString("\x1b\\")
+			}
 		}
 		if !cell.Style.Equal(&lastStyle) {
 			lastStyle = cell.Style
@@ -1109,6 +1164,9 @@ func renderCellsPrefix(cells []uv.Cell, end int) string {
 		}
 		line.WriteString(content)
 	}
+	if !lastLink.IsZero() {
+		line.WriteString("\x1b]8;;\x1b\\")
+	}
 	if style != "" {
 		line.WriteString("\x1b[0m")
 	}
@@ -1123,4 +1181,33 @@ func clamp(v, lo, hi int) int {
 		return hi
 	}
 	return v
+}
+
+func sanitizeCellContent(raw string) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	if len(raw) == 1 {
+		b := raw[0]
+		if b >= 0x20 && b != 0x7f {
+			return raw
+		}
+		return ""
+	}
+	clean := true
+	for _, r := range raw {
+		if unicode.IsControl(r) {
+			clean = false
+			break
+		}
+	}
+	if clean {
+		return raw
+	}
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, raw)
 }

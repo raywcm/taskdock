@@ -96,7 +96,8 @@ account after a dropped connection. Tasks do not survive a host reboot.
 
 | In the task list | Action |
 | --- | --- |
-| `↑/↓`, `Enter` | Select and attach natively to a running session (or `H` for full history) |
+| `↑/↓`, `Enter` | Select and attach natively to a running session (including live `tmux` sessions; `H` for full history) |
+| `[` / `]`, `Alt+↑/↓` | Scroll the live read-only preview pane up/down |
 | `Tab` / `Shift+Tab`, `←/→` | Switch between **Sessions**, enabled plugin tabs, and **Settings** |
 | `n`, `F2`/`e`, `s`, `Delete`/`x` | Create, rename, stop, or delete (stop/delete require confirmation) |
 | `Shift+↑/↓` | Reorder sessions (saved across terminals) |
@@ -134,6 +135,9 @@ tdock delete build
 tdock attach -t work -r          # Read-only; or --shared / --takeover / --full
 tdock settings set switch-limit 64k
 tdock settings set burst-limit 512k
+tdock plugin add metra --title Monitor --zh 性能 --order 10 --keep-alive -- metra
+tdock plugin ls
+tdock plugin rm metra
 ```
 
 Common tmux-style session commands and flags are supported:
@@ -156,15 +160,18 @@ manifest in `~/.config/taskdock/plugins/` (or `<state-dir>/plugins/`):
   "title": "Monitor",
   "titles": { "zh-CN": "性能", "en": "Monitor" },
   "command": ["metra"],
-  "order": 10
+  "order": 10,
+  "keep_alive": true
 }
 ```
 
-Plugins whose executable is not found in `PATH` are skipped automatically, and
-each discovered plugin can be enabled or disabled in **Settings**. When selected,
-the plugin runs inside the tab viewport and stops as soon as you leave the tab;
-press `Enter` to forward keys directly into the plugin in-place, and `Esc` to
-return focus to the tab bar.
+Use `tdock plugin add|ls|rm` to manage manifests from the CLI. Plugins whose
+executable is not found in `PATH` are skipped automatically, and each discovered
+plugin can be enabled or disabled in **Settings**. When selected, the plugin runs
+inside the tab viewport (set `"keep_alive": true` to keep it running in the
+background for instant tab switching); press `Enter` to forward keyboard and
+mouse events directly into the plugin in-place, and `Esc` to return focus to the
+tab bar (native terminal text selection stays untouched everywhere else).
 
 ## Documentation
 

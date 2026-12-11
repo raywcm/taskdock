@@ -139,6 +139,9 @@ type Runtime struct {
 	StartedAt     *time.Time    `json:"started_at,omitempty"`
 	FinishedAt    *time.Time    `json:"finished_at,omitempty"`
 	StopGrace     time.Duration `json:"stop_grace_ns,omitempty"`
+	LastOutputAt  *time.Time    `json:"last_output_at,omitempty"`
+	AlertAt       *time.Time    `json:"alert_at,omitempty"`
+	CurrentDir    string        `json:"current_dir,omitempty"`
 }
 
 func (r Runtime) Validate() error {
@@ -187,6 +190,7 @@ type Resources struct {
 	CPUAvailable      bool      `json:"cpu_available"`
 	MemoryBytes       uint64    `json:"memory_bytes"`
 	ForegroundCommand string    `json:"foreground_command,omitempty"`
+	CurrentDir        string    `json:"current_dir,omitempty"`
 	ProcessCount      int       `json:"process_count"`
 	SampledAt         time.Time `json:"sampled_at"`
 }

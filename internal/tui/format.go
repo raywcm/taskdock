@@ -31,6 +31,9 @@ func right(text string, width int) string {
 	return strings.Repeat(" ", max(0, width-ansi.StringWidth(text))) + text
 }
 func (m model) shortID(id task.ID) string {
+	if isTmuxID(id) {
+		return "tmux"
+	}
 	if ref, ok := m.shortIDs[id]; ok {
 		return ref
 	}
@@ -75,7 +78,7 @@ func displayPath(dir string) string {
 	return safe(dir)
 }
 
-type columns struct{ name, id, age, cpu, mem int }
+type columns struct{ name, cmd, dir, id, age, cpu, mem int }
 
 func layout(width int, resources bool) columns {
 	c := columns{}
@@ -86,11 +89,15 @@ func layout(width int, resources bool) columns {
 		c.id = 8
 	}
 	if resources && width >= 68 {
-		c.cpu = 7
-		c.mem = 9
+		c.cpu = 6
+		c.mem = 7
+	}
+	if width >= 112 {
+		c.cmd = 8
+		c.dir = 16
 	}
 	reserved := 0
-	for _, v := range []int{c.id, c.age, c.cpu, c.mem} {
+	for _, v := range []int{c.cmd, c.dir, c.id, c.age, c.cpu, c.mem} {
 		if v > 0 {
 			reserved += v + 2
 		}
@@ -98,14 +105,26 @@ func layout(width int, resources bool) columns {
 	c.name = max(1, width-reserved)
 	return c
 }
-func (c columns) render(name, id, age, cpu, mem string) string {
+func (c columns) render(name, cmd, dir, id, age, cpu, mem string) string {
 	line := fit(name, c.name)
 	for _, pair := range []struct {
 		value string
 		width int
-	}{{id, c.id}, {age, c.age}, {cpu, c.cpu}, {mem, c.mem}} {
+		right bool
+	}{
+		{cmd, c.cmd, false},
+		{dir, c.dir, false},
+		{id, c.id, true},
+		{age, c.age, true},
+		{cpu, c.cpu, true},
+		{mem, c.mem, true},
+	} {
 		if pair.width > 0 {
-			line += "  " + right(pair.value, pair.width)
+			if pair.right {
+				line += "  " + right(pair.value, pair.width)
+			} else {
+				line += "  " + fit(pair.value, pair.width)
+			}
 		}
 	}
 	return line

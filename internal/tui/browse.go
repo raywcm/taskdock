@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"strings"
 	"time"
@@ -12,7 +13,10 @@ import (
 	"github.com/raywcm/taskdock/internal/task"
 )
 
-const previewSwitchDebounce = 40 * time.Millisecond
+const (
+	previewSwitchDebounce = 40 * time.Millisecond
+	previewHistoryLines   = 200
+)
 
 type previewInit struct{}
 
@@ -78,6 +82,7 @@ func (m *model) stopPreview() {
 	m.previewCh = nil
 	m.previewID = ""
 	m.previewRows = 0
+	m.previewOffset = 0
 	m.previewPending = false
 	m.previewLoading = false
 	m.previewErr = nil
@@ -98,7 +103,15 @@ func (m *model) beginPreviewStream(r task.Record, rows int) tea.Cmd {
 	id := r.Spec.ID
 	catalog := m.catalog
 	return func() tea.Msg {
-		ch, err := catalog.SubscribePreview(pctx, r, rows)
+		var (
+			ch  <-chan protocol.PreviewMessage
+			err error
+		)
+		if isTmuxRecord(r) {
+			ch, err = catalog.SubscribeTmuxPreview(pctx, tmuxRecordName(r), rows)
+		} else {
+			ch, err = catalog.SubscribePreview(pctx, r, rows)
+		}
 		return previewStarted{gen: gen, id: id, ch: ch, err: err}
 	}
 }
@@ -134,7 +147,7 @@ func (m *model) reconcilePreview(prev model) tea.Cmd {
 		}
 		return nil
 	}
-	if m.previewID == r.Spec.ID && m.previewRows == previewContent && (m.previewCancel != nil || m.previewPending) {
+	if m.previewID == r.Spec.ID && m.previewRows == previewHistoryLines && (m.previewCancel != nil || m.previewPending) {
 		return nil
 	}
 
@@ -145,28 +158,66 @@ func (m *model) reconcilePreview(prev model) tea.Cmd {
 	}
 	m.previewCh = nil
 	m.previewGen++
+	if m.previewID != r.Spec.ID {
+		m.previewOffset = 0
+	}
 	m.previewID = r.Spec.ID
-	m.previewRows = previewContent
+	m.previewRows = previewHistoryLines
 	m.previewErr = nil
 	_, hasCache := m.previewLines[r.Spec.ID]
 	m.previewLoading = !hasCache
 
 	if debounce {
 		m.previewPending = true
-		gen, id, rows := m.previewGen, r.Spec.ID, previewContent
+		gen, id, rows := m.previewGen, r.Spec.ID, previewHistoryLines
 		return tea.Tick(previewSwitchDebounce, func(time.Time) tea.Msg {
 			return previewDebounce{gen: gen, id: id, rows: rows}
 		})
 	}
 	m.previewPending = false
-	return m.beginPreviewStream(r, previewContent)
+	return m.beginPreviewStream(r, previewHistoryLines)
+}
+
+func (m model) effectivePreviewOffset(height int) int {
+	if m.previewOffset <= 0 || height <= 0 {
+		return 0
+	}
+	r, ok := m.current()
+	if !ok {
+		return 0
+	}
+	maxOffset := max(0, len(m.previewLines[r.Spec.ID])-height)
+	return min(m.previewOffset, maxOffset)
+}
+
+func (m *model) scrollPreview(delta int) {
+	if !m.previewVisible() {
+		return
+	}
+	_, previewContent := m.browseHeights()
+	if previewContent <= 0 {
+		return
+	}
+	r, ok := m.current()
+	if !ok {
+		return
+	}
+	maxOffset := max(0, len(m.previewLines[r.Spec.ID])-previewContent)
+	next := m.previewOffset + delta
+	if next < 0 {
+		next = 0
+	}
+	if next > maxOffset {
+		next = maxOffset
+	}
+	m.previewOffset = next
 }
 
 func (m model) sessionsWithPreview(width int) []string {
-	t, p := m.locale().Text, m.palette()
+	p := m.palette()
 	lines := []string{m.header(width), "", m.tabs(width), p.rule(width)}
 	c := m.columns(max(1, width-2))
-	lines = append(lines, "  "+p.muted.Render(c.render(t("session"), t("id"), t("uptime"), t("cpu"), t("memory"))))
+	lines = append(lines, m.columnHeader(c))
 
 	listHeight, previewContent := m.browseHeights()
 	rows := m.rows(tabRunning)
@@ -174,7 +225,7 @@ func (m model) sessionsWithPreview(width int) []string {
 	start := max(0, cursor-listHeight+1)
 	drawn := 0
 	for i := start; i < min(len(rows), start+listHeight); i++ {
-		lines = append(lines, p.card(m.rowText(rows[i], c), width, i == cursor))
+		lines = append(lines, p.card(m.rowText(rows[i], c, i == cursor), width, i == cursor))
 		drawn++
 	}
 	for drawn < listHeight {
@@ -182,20 +233,37 @@ func (m model) sessionsWithPreview(width int) []string {
 		drawn++
 	}
 	if previewContent > 0 {
-		lines = append(lines, m.previewDivider(width))
+		lines = append(lines, m.previewDivider(width, previewContent))
 		lines = append(lines, m.previewBody(width, previewContent)...)
 	}
 	lines = append(lines, m.status(width))
 	return lines
 }
 
-func (m model) previewDivider(width int) string {
+func (m model) previewDivider(width, previewHeight int) string {
 	p := m.palette()
 	r, ok := m.current()
 	if !ok {
 		return p.rule(width)
 	}
-	label := " " + safe(r.Spec.Name) + " "
+	parts := []string{m.statusIcon(r) + " " + safe(r.Spec.Name)}
+	if offset := m.effectivePreviewOffset(previewHeight); offset > 0 {
+		parts = append(parts, fmt.Sprintf("↑%d", offset))
+	}
+	if cmd := sessionCommand(r); cmd != "" && cmd != "—" {
+		parts = append(parts, cmd)
+	}
+	if dir := sessionDir(r); dir != "" {
+		parts = append(parts, displayPath(dir))
+	}
+	parts = append(parts, m.shortID(r.Spec.ID), duration(elapsed(r, m.now)))
+	if !isTmuxRecord(r) && r.Resources != nil {
+		if r.Resources.CPUAvailable {
+			parts = append(parts, fmt.Sprintf("%.1f%%", r.Resources.CPUPercent))
+		}
+		parts = append(parts, memory(r.Resources.MemoryBytes))
+	}
+	label := " " + strings.Join(parts, " · ") + " "
 	prefix := "━━"
 	maxLabel := max(0, width-ansi.StringWidth(prefix)-2)
 	if maxLabel <= 0 {
@@ -225,8 +293,10 @@ func (m model) previewBody(width, height int) []string {
 	case len(cached) == 0:
 		out = append(out, p.muted.Render(ansi.Truncate(t("preview_empty"), width, "…")))
 	default:
-		start := max(0, len(cached)-height)
-		for _, line := range cached[start:] {
+		offset := m.effectivePreviewOffset(height)
+		end := max(0, len(cached)-offset)
+		start := max(0, end-height)
+		for _, line := range cached[start:end] {
 			out = append(out, sanitizePreviewLine(line, width))
 		}
 	}
@@ -249,5 +319,9 @@ func sanitizePreviewLine(s string, width int) string {
 			return r
 		}
 	}, s)
-	return ansi.Truncate(clean, max(1, width), "\x1b[0m…") + "\x1b[0m"
+	out := ansi.Truncate(clean, max(1, width), "\x1b[0m…")
+	if strings.Contains(out, "\x1b]8;") {
+		out += "\x1b]8;;\x1b\\"
+	}
+	return out + "\x1b[0m"
 }

@@ -44,6 +44,10 @@ def check_fragmented_paste(h, ref):
         assert received(h, ref) == before + first + middle + b'1~', route
 
 
+def runtime_identity(rt):
+    return {k: v for k, v in rt.items() if k not in ('last_output_at', 'alert_at')}
+
+
 def main():
     binary = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else 'bin/tdock').resolve()
     with tempfile.TemporaryDirectory(prefix='tdock-detach-keys-') as root:
@@ -52,7 +56,7 @@ def main():
             h.cli('settings', 'set', 'language', 'en')
             ref = h.create('hotkey-work', sys.executable, '-c', FIXTURE)
             until(lambda: b'HOTKEY-READY' in h.cli('logs', ref).stdout)
-            original = h.show(ref)['runtime']
+            original = runtime_identity(h.show(ref)['runtime'])
             check_fragmented_paste(h, ref)
             keys = [b'\x11', b'\x1b[24~', b'\x1b[113;5u', b'\x1b[27;5;113~', b'\x1b[24;1:1~']
             for options in [(), ('--no-status',)]:
@@ -63,7 +67,7 @@ def main():
                     os.write(fd, key)
                     assert h.join(pid) == 0
                     assert received(h, ref) == before, 'detach bytes reached application'
-                    assert h.show(ref)['runtime'] == original
+                    assert runtime_identity(h.show(ref)['runtime']) == original
             pid, fd = h.spawn_tty('attach', ref)
             wait_output(fd, b'hotkey-work [')
             before = received(h, ref)
@@ -82,7 +86,7 @@ def main():
             os.write(fd, payload); expected += payload
             until(lambda: received(h, ref) == expected)
             os.write(fd, b'\x1b[24~'); assert h.join(pid) == 0
-            assert h.show(ref)['runtime'] == original
+            assert runtime_identity(h.show(ref)['runtime']) == original
 
             # Read-only recognizes Ctrl+Q locally without forwarding input.
             pid, fd = h.spawn_tty('attach', ref, '--read-only')
@@ -101,7 +105,7 @@ def main():
                 terminal.feed(wait_output(fd, b'hotkey-work ['))
                 os.write(fd, key)
                 wait_view(fd, terminal, lambda text: 'Sessions' in text and 'hotkey-work' in text and 'Enter n' in text)
-                assert h.show(ref)['runtime'] == original
+                assert runtime_identity(h.show(ref)['runtime']) == original
             os.write(fd, b'q'); assert h.join(pid) == 0
 
             # No-escape forwards every shortcut, and the application ends normally.

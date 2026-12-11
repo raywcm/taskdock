@@ -159,7 +159,15 @@
     "plugin_preview_hint": "Enter 控制 · ←/→ 切换标签 · q 退出",
     "plugin_control_hint": "插件控制中 · Esc 退出控制",
     "plugin_loading": "正在启动插件…",
-    "plugin_unavailable": "插件无法启动"
+    "plugin_unavailable": "插件无法启动",
+    "status_col": "状态",
+    "command_col": "命令",
+    "dir_col": "目录",
+    "activity_active": "活跃",
+    "activity_idle": "等待",
+    "activity_alert": "提醒",
+    "help_scroll_preview": "上下滚动预览",
+    "show_tmux": "Tmux 会话"
   },
   "cli": {
     "disconnect existing controllers and take control": "断开现有控制端并接管",

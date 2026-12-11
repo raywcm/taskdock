@@ -24,6 +24,10 @@ def cpu(pid):
     return total
 
 
+def runtime_identity(rt):
+    return {k: v for k, v in rt.items() if k not in ('last_output_at', 'alert_at')}
+
+
 def main():
     binary = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else 'bin/tdock').resolve()
     with tempfile.TemporaryDirectory(prefix='tdock-idle-cpu-') as root:
@@ -31,7 +35,7 @@ def main():
         try:
             h.cli('settings', 'set', 'language', 'en')
             ref = h.create('idle-work', sys.executable, '-c', FIXTURE, 'idle')
-            runtime = h.show(ref)['runtime']
+            runtime = runtime_identity(h.show(ref)['runtime'])
             for mode in ['attach', 'read-only', 'list']:
                 args = ['attach', ref]
                 if mode == 'read-only':
@@ -55,7 +59,7 @@ def main():
                 assert percent < 35, (mode, 'idle busy loop', percent)
                 os.write(fd, b'\x1b[24~' if mode in ['attach', 'read-only'] else b'q')
                 assert h.join(pid) == 0
-                assert h.show(ref)['runtime'] == runtime
+                assert runtime_identity(h.show(ref)['runtime']) == runtime
                 print('PASS idle %s CPU %.2f%% (<35%% guard); task identity preserved' % (mode, percent), flush=True)
         finally:
             h.cleanup()

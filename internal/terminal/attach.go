@@ -41,11 +41,12 @@ type MainSessionCursor struct {
 }
 
 type AttachResult struct {
-	Detached    bool
-	ExitCode    int
-	TouchedMain bool
-	MainCursor  MainSessionCursor
-	UnreadInput []byte
+	Detached     bool
+	ExitCode     int
+	TouchedMain  bool
+	MainCursor   MainSessionCursor
+	UnreadInput  []byte
+	RecentScroll bool
 
 	submittedInput bool
 }
@@ -352,6 +353,7 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 			}
 			buf := make([]byte, 32*1024)
 			var deadline time.Time
+			var scrolls scrollTracker
 			for {
 				n, readErr := readTTYUntil(attachCtx, fd, buf, deadline)
 				var data []byte
@@ -360,6 +362,7 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 					data = decoder.flushEscape()
 					readErr = nil
 				} else if n > 0 {
+					scrolls.observe(buf[:n], time.Now())
 					data, detach = decoder.Feed(buf[:n])
 				}
 				deadline = time.Time{}
@@ -379,7 +382,15 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 						if options.FromTUI && len(decoder.Remaining) > 0 {
 							rem = completeTrailingEscape(attachCtx, fd, slices.Clone(decoder.Remaining), 50*time.Millisecond)
 						}
-						events <- event{result: AttachResult{Detached: true, UnreadInput: rem}}
+						now := time.Now()
+						scrolls.observe(rem, now)
+						recentScroll := scrolls.recent(now)
+						if recentScroll {
+							// Discard trailing momentum wheel / alternate-scroll bytes so they
+							// do not leak into the TUI session list right after Ctrl+Q.
+							rem = nil
+						}
+						events <- event{result: AttachResult{Detached: true, UnreadInput: rem, RecentScroll: recentScroll}}
 						return
 					}
 				}
@@ -595,6 +606,100 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 
 func ResetModes(output io.Writer) error {
 	return resetModes(output, true)
+}
+
+// ResetModesMain resets standard terminal input/display modes without leaving
+// the main screen, erasing shell content, or emitting Kitty-only CSI '<' bytes
+// that non-Kitty terminals print literally.
+func ResetModesMain(output io.Writer) error {
+	_, err := io.WriteString(output, "\x1b[?2026l\x1b[0m\x1b[?9l\x1b[?1000l\x1b[?1001l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l\x1b[?1004l\x1b[?2004l\x1b[?1l\x1b>\x1b[4l\x1b[?7h\x1b[0 q\x1b[?25h")
+	return err
+}
+
+// ClearTerminal resets terminal modes and clears leftover session output and
+// scrollback so exiting back to the outer shell leaves a clean screen.
+func ClearTerminal(output io.Writer) error {
+	if err := resetModes(output, false); err != nil {
+		return err
+	}
+	_, err := io.WriteString(output, "\x1b[H\x1b[2J\x1b[3J")
+	return err
+}
+
+// scrollTracker detects mouse-wheel sequences and rapid alternate-scroll arrow
+// bursts inside an attached session so momentum wheel ticks arriving just after
+// Ctrl+Q do not scroll the TUI session list.
+type scrollTracker struct {
+	lastScrollAt time.Time
+	lastArrow    byte
+	arrowCount   int
+	arrowWindow  time.Time
+}
+
+const (
+	scrollMomentumWindow = 400 * time.Millisecond
+	arrowBurstWindow     = 120 * time.Millisecond
+	arrowBurstThreshold  = 4
+)
+
+func (s *scrollTracker) recent(now time.Time) bool {
+	return !s.lastScrollAt.IsZero() && now.Sub(s.lastScrollAt) <= scrollMomentumWindow
+}
+
+func (s *scrollTracker) observe(p []byte, now time.Time) {
+	if len(p) == 0 {
+		return
+	}
+	if containsMouseWheel(p) {
+		s.lastScrollAt = now
+		return
+	}
+	for i := 0; i+2 < len(p); i++ {
+		if p[i] == 0x1b && (p[i+1] == '[' || p[i+1] == 'O') && (p[i+2] == 'A' || p[i+2] == 'B') {
+			dir := p[i+2]
+			if dir != s.lastArrow || s.arrowWindow.IsZero() || now.Sub(s.arrowWindow) > arrowBurstWindow {
+				s.lastArrow = dir
+				s.arrowCount = 1
+				s.arrowWindow = now
+			} else {
+				s.arrowCount++
+				if s.arrowCount >= arrowBurstThreshold {
+					s.lastScrollAt = now
+				}
+			}
+			i += 2
+		}
+	}
+}
+
+func containsMouseWheel(p []byte) bool {
+	for i := 0; i < len(p); i++ {
+		if p[i] != 0x1b || i+2 >= len(p) || p[i+1] != '[' {
+			continue
+		}
+		// SGR 1006 mouse wheel: ESC [ < 64|65|66|67 ; ... M
+		if p[i+2] == '<' {
+			j := i + 3
+			code := 0
+			digits := 0
+			for j < len(p) && p[j] >= '0' && p[j] <= '9' {
+				code = code*10 + int(p[j]-'0')
+				digits++
+				j++
+			}
+			if digits > 0 && j < len(p) && p[j] == ';' && (code&64) != 0 {
+				return true
+			}
+		}
+		// X10 / normal mouse wheel: ESC [ M <cb> <cx> <cy> where (cb-32)&64 != 0.
+		if p[i+2] == 'M' && i+5 < len(p) {
+			cb := p[i+3]
+			if cb >= 96 && cb <= 127 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func runResizeLoop(ctx context.Context, readOnly bool, delay time.Duration, resize <-chan os.Signal, send func()) {

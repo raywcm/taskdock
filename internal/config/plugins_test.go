@@ -80,3 +80,46 @@ func TestLoadPluginsDiscoveryPriorityAndFiltering(t *testing.T) {
 		t.Fatalf("isolated stateDir leaked user plugins: %+v", isolated)
 	}
 }
+
+func TestSaveRemoveAndDiscoverPlugins(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "state")
+	pluginsDir := filepath.Join(stateDir, "plugins")
+
+	if _, err := SavePlugin(pluginsDir, Plugin{ID: "bad id", Command: []string{"/bin/sh"}}); err == nil {
+		t.Fatal("invalid plugin id accepted")
+	}
+	path, err := SavePlugin(pluginsDir, Plugin{
+		ID:        "demo",
+		Title:     "Demo",
+		Titles:    map[string]string{"en": "Demo", "zh-CN": "演示"},
+		Command:   []string{"/bin/sh", "-c", "sleep 1"},
+		Order:     5,
+		KeepAlive: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SavePlugin(pluginsDir, Plugin{
+		ID:      "absent",
+		Title:   "Absent",
+		Command: []string{"definitely-not-installed-binary-xyz"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	discovered := DiscoverPlugins(stateDir, false)
+	if len(discovered) != 2 {
+		t.Fatalf("expected 2 discovered plugins, got %+v", discovered)
+	}
+	loaded := LoadPlugins(stateDir, false)
+	if len(loaded) != 1 || loaded[0].ID != "demo" || !loaded[0].KeepAlive {
+		t.Fatalf("unexpected loaded plugins: %+v", loaded)
+	}
+	removed, err := RemovePlugin(pluginsDir, "demo")
+	if err != nil || removed != path {
+		t.Fatalf("remove failed: path=%q err=%v", removed, err)
+	}
+	if len(LoadPlugins(stateDir, false)) != 0 {
+		t.Fatal("removed plugin still loaded")
+	}
+}

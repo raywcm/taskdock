@@ -1012,11 +1012,28 @@ func (s *shadowScreen) renderLocked(fullReset bool, maxBytes int) []byte {
 	curX := min(max(0, posX), max(0, width-1))
 
 	if s.altScreen {
-		b.WriteString("\x1b[?2026h\x1b[?1049h\x1b[?25l\x1b[0m\x1b[r\x1b[H\x1b[2J")
+		rows := make([]vtscreen.RenderedRow, height)
 		for y := 0; y < height; y++ {
-			if row, ok := s.e.RenderRowTrimmed(y); ok {
-				fmt.Fprintf(&b, "\x1b[%d;1H%s", y+1, row)
+			rows[y] = s.e.RenderAltRow(y)
+		}
+		b.WriteString("\x1b[?2026h\x1b[?1049h\x1b[?25l\x1b[0m\x1b[r\x1b[H\x1b[2J")
+		prevJoined := false
+		for y := 0; y < height; y++ {
+			row := rows[y]
+			if row.Text == "" && !prevJoined {
+				continue
 			}
+			if !prevJoined {
+				fmt.Fprintf(&b, "\x1b[%d;1H", y+1)
+			}
+			b.WriteString(row.Text)
+			joinedToNext := false
+			if y+1 < height && row.Wrapped && rows[y+1].Text != "" {
+				if row.Width >= width || row.Width+rows[y+1].FirstWidth > width {
+					joinedToNext = true
+				}
+			}
+			prevJoined = joinedToNext
 		}
 		fmt.Fprintf(&b, "\x1b[%d;%dH", curY+1, curX+1)
 		s.writeModesLocked(&b)

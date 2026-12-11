@@ -146,3 +146,28 @@ func TestPartialSettingsEditPreservesCompatibleFieldsAndRejectsAbortedWrites(t *
 		t.Fatal("unsuccessful edits changed the file", err)
 	}
 }
+
+func TestUpdateSettingsReenablingPluginClearsDisabledPlugins(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.UpdateSettings(t.Context(), func(current config.Settings) (config.Settings, error) {
+		return config.With(current, "plugin:metra", "off")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Settings()
+	if err != nil || got.PluginEnabled("metra") {
+		t.Fatalf("expected metra disabled after save, got %+v %v", got, err)
+	}
+	if _, err := s.UpdateSettings(t.Context(), func(current config.Settings) (config.Settings, error) {
+		return config.With(current, "plugin:metra", "on")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := s.Settings()
+	if err != nil || !reloaded.PluginEnabled("metra") {
+		t.Fatalf("re-enabling plugin did not persist across reload: %+v %v", reloaded, err)
+	}
+}

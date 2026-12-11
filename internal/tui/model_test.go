@@ -59,6 +59,26 @@ type fakeBackend struct {
 	previewCancelled int
 	pluginSessions   map[string]*fakePluginSession
 	pluginOpenCalls  int
+	tmuxSessions     []service.TmuxSession
+	tmuxRenamedFrom  string
+	tmuxRenamedTo    string
+	tmuxKilled       string
+}
+
+func (f *fakeBackend) ListTmuxSessions(context.Context) []service.TmuxSession {
+	return append([]service.TmuxSession(nil), f.tmuxSessions...)
+}
+func (f *fakeBackend) SubscribeTmuxPreview(ctx context.Context, name string, rows int) (<-chan protocol.PreviewMessage, error) {
+	return f.SubscribePreview(ctx, task.Record{Spec: task.Spec{ID: task.ID(tmuxIDPrefix + name)}}, rows)
+}
+func (f *fakeBackend) RenameTmuxSession(_ context.Context, oldName, newName string) error {
+	f.tmuxRenamedFrom = oldName
+	f.tmuxRenamedTo = newName
+	return nil
+}
+func (f *fakeBackend) KillTmuxSession(_ context.Context, name string) error {
+	f.tmuxKilled = name
+	return nil
 }
 
 func (f *fakeBackend) OpenPluginSession(ctx context.Context, plugin config.Plugin, cols, rows int, _ string, _ color.Color) (service.PluginSession, error) {
@@ -282,7 +302,7 @@ func TestSelectedSingleLineAndColumnsFitCJKViewport(t *testing.T) {
 		}
 	}
 	m.width, m.height = 100, 30
-	card := m.palette().card(m.rowText(m.tasks[0], m.columns(92)), 96, true)
+	card := m.palette().card(m.rowText(m.tasks[0], m.columns(92), true), 96, true)
 	if len(strings.Split(card, "\n")) != 1 {
 		t.Fatalf("selected row wrapped: %q", ansi.Strip(card))
 	}
@@ -574,8 +594,12 @@ func TestKeyboardHelpAndTabNavigation(t *testing.T) {
 		t.Fatal("Shift+Tab did not switch back")
 	}
 	m, cmd := press(m, tea.KeyEscape)
-	if cmd == nil {
-		t.Fatal("Esc did not quit list")
+	if cmd != nil || m.quitting {
+		t.Fatal("Esc must not quit the session list")
+	}
+	m, cmd = press(m, 'q')
+	if cmd == nil || !m.quitting {
+		t.Fatal("q did not quit list")
 	}
 }
 
@@ -1190,8 +1214,8 @@ func TestSessionsDefaultGoldenRatioPreviewAndAutoHide(t *testing.T) {
 	if !strings.Contains(view, "LIVE-LINE-1") || !strings.Contains(view, fullWidthBorder) {
 		t.Fatalf("sessions preview missing full-width live content:\n%s", view)
 	}
-	if !strings.Contains(view, "━━ 中文会话 ━") || strings.Contains(view, "read-only") || strings.Contains(view, "100×40") {
-		t.Fatalf("preview divider should show only session name:\n%s", view)
+	if !strings.Contains(view, "━━ ● 中文会话 · ") || strings.Contains(view, "read-only") || strings.Contains(view, "100×40") {
+		t.Fatalf("preview divider should show session icon, name and metadata:\n%s", view)
 	}
 
 	// Disabling ShowPreview hides preview and stops stream.
@@ -1280,5 +1304,243 @@ func TestPluginTabInPlaceControlAndSettingsToggle(t *testing.T) {
 	m, _ = press(m, tea.KeyRight) // toggle metra off
 	if m.draft.PluginEnabled("metra") || strings.Contains(ansi.Strip(m.tabs(120)), "性能") || m.tab != m.settingsTab() {
 		t.Fatalf("disabling plugin did not hide its tab: enabled=%v tab=%d settings=%d tabs=%q", m.draft.PluginEnabled("metra"), m.tab, m.settingsTab(), ansi.Strip(m.tabs(120)))
+	}
+}
+
+func TestPreviewScrollUpDownAndResetOnSwitch(t *testing.T) {
+	m := readyModel(t)
+	m.width, m.height = 100, 26
+	lines := make([]string, 60)
+	for i := range lines {
+		lines[i] = fmt.Sprintf("preview-line-%02d", i+1)
+	}
+	id := m.tasks[0].Spec.ID
+	m.previewLines[id] = lines
+
+	// Default shows the bottom lines and minimal divider without offset.
+	view := ansi.Strip(m.View().Content)
+	if !strings.Contains(view, "preview-line-60") || strings.Contains(view, "· ↑") {
+		t.Fatalf("initial preview should pin to bottom without offset:\n%s", view)
+	}
+	// '[' scrolls up by half a preview page and displays ↑N on the divider.
+	m, _ = press(m, '[')
+	if m.previewOffset <= 0 {
+		t.Fatalf("expected positive previewOffset after '[', got %d", m.previewOffset)
+	}
+	scrolled := ansi.Strip(m.View().Content)
+	if !strings.Contains(scrolled, fmt.Sprintf("· ↑%d", m.previewOffset)) || strings.Contains(scrolled, "preview-line-60") {
+		t.Fatalf("scrolled preview missing offset indicator or still pinned to bottom:\n%s", scrolled)
+	}
+	// ']' scrolls back down to bottom.
+	m, _ = press(m, ']')
+	if m.previewOffset != 0 {
+		t.Fatalf("expected previewOffset 0 after ']', got %d", m.previewOffset)
+	}
+	// Scrolling up then switching session resets previewOffset to 0.
+	m, _ = press(m, '[')
+	if m.previewOffset == 0 {
+		t.Fatal("expected previewOffset > 0 before switching")
+	}
+	m, _ = press(m, tea.KeyDown)
+	if m.previewOffset != 0 {
+		t.Fatalf("switching session did not reset previewOffset: got %d", m.previewOffset)
+	}
+}
+
+func TestWideColumnsActivityAndAlertBadge(t *testing.T) {
+	m := readyModel(t)
+	now := m.now
+	recent := now.Add(-1 * time.Second)
+	alert := now.Add(-2 * time.Second)
+	m.tasks[0].Runtime.LastOutputAt = &recent
+	m.tasks[0].Resources = &task.Resources{ForegroundCommand: "python3", MemoryBytes: 12 << 20, CPUAvailable: true, CPUPercent: 1.5}
+	m.tasks[1].Runtime.AlertAt = &alert
+	m.tasks[1].Spec.Dir = "/tmp/project-alpha"
+
+	// 80x24 keeps the 5 core columns, showing braille spinner for active output and ★ for alert.
+	m.width, m.height = 80, 24
+	narrow := ansi.Strip(m.View().Content)
+	if strings.Contains(narrow, "Status") || strings.Contains(narrow, "Command") {
+		t.Fatalf("narrow 80x24 view should not add wide columns:\n%s", narrow)
+	}
+	if !strings.Contains(narrow, "⠋ "+m.tasks[0].Spec.Name) || !strings.Contains(narrow, "★ "+m.tasks[1].Spec.Name) {
+		t.Fatalf("expected braille spinner and alert star icons on narrow screen:\n%s", narrow)
+	}
+
+	// Advancing spinnerTick rotates the braille icon while active.
+	next, spinCmd := m.Update(spinnerTick{})
+	m = next.(model)
+	if spinCmd == nil || m.spinFrame != 1 || !strings.Contains(ansi.Strip(m.View().Content), "⠙ "+m.tasks[0].Spec.Name) {
+		t.Fatalf("spinner did not advance to next braille frame: frame=%d", m.spinFrame)
+	}
+
+	// 140x24 adds Command and live Dir columns (no Status column); CPU usage also triggers spinner.
+	m.tasks[0].Runtime.LastOutputAt = nil
+	m.tasks[0].Resources.CurrentDir = "/tmp/after-cd"
+	m.width, m.height = 140, 24
+	wide := ansi.Strip(m.View().Content)
+	if strings.Contains(wide, "Status") || strings.Contains(wide, "Active") || strings.Contains(wide, "Alert") {
+		t.Fatalf("wide view should use prefix icon instead of Status column:\n%s", wide)
+	}
+	for _, want := range []string{"Command", "Dir", "python3", "/tmp/after-cd", "/tmp/project-alpha", "★", "⠙ " + m.tasks[0].Spec.Name} {
+		if !strings.Contains(wide, want) {
+			t.Fatalf("wide 140x24 view missing %q:\n%s", want, wide)
+		}
+	}
+}
+
+func TestTmuxSessionsUnifiedInListPreviewRenameStopAndAttach(t *testing.T) {
+	f := &fakeBackend{
+		records:  readyModel(t).tasks,
+		settings: config.Defaults(),
+		tmuxSessions: []service.TmuxSession{{
+			ID:        "$0",
+			Name:      "legacy-dev",
+			CreatedAt: time.Now().Add(-10 * time.Minute),
+			Windows:   2,
+			Command:   "vim",
+			Dir:       "/tmp/legacy",
+		}},
+		previewStreams: map[task.ID]chan protocol.PreviewMessage{
+			"tmux:legacy-dev": make(chan protocol.PreviewMessage, 2),
+		},
+	}
+	m := newModel(context.Background(), f, nil, Options{Version: "0.2.0-test", IncludeTmux: true})
+	m.width, m.height = 140, 26
+	next, _ := m.Update(m.startLoad()())
+	m = next.(model)
+
+	rows := m.rows(tabRunning)
+	if len(rows) != 3 || !isTmuxRecord(rows[2]) || rows[2].Spec.Name != "legacy-dev" {
+		t.Fatalf("expected tmux session appended to Sessions list, got %+v", rows)
+	}
+	view := ansi.Strip(m.View().Content)
+	if !strings.Contains(view, "◇ legacy-dev") || !strings.Contains(view, "tmux") || !strings.Contains(view, "vim") {
+		t.Fatalf("tmux session row missing expected icon/tag/command:\n%s", view)
+	}
+
+	// Select tmux session and press Enter -> native attach-tmux handoff.
+	m, _ = press(m, tea.KeyDown)
+	m, _ = press(m, tea.KeyDown)
+	m, _ = press(m, tea.KeyEnter)
+	if m.selected.Kind != "attach-tmux" || m.selected.Name != "legacy-dev" {
+		t.Fatalf("expected attach-tmux selection, got %+v", m.selected)
+	}
+
+	// Rename tmux session routes to RenameTmuxSession.
+	m.quitting = false
+	m.selected = Selection{}
+	m, _ = press(m, tea.KeyF2)
+	m.input.SetValue("renamed-dev")
+	m, cmd := press(m, tea.KeyEnter)
+	runCmd(cmd)
+	if f.tmuxRenamedFrom != "legacy-dev" || f.tmuxRenamedTo != "renamed-dev" {
+		t.Fatalf("tmux rename did not route cleanly: %q -> %q", f.tmuxRenamedFrom, f.tmuxRenamedTo)
+	}
+
+	// Stop tmux session with confirmation routes to KillTmuxSession.
+	m.busy = false
+	m, _ = press(m, 's')
+	m, cmd = press(m, 'y')
+	runCmd(cmd)
+	if f.tmuxKilled != "legacy-dev" {
+		t.Fatalf("tmux stop did not route cleanly: killed=%q", f.tmuxKilled)
+	}
+}
+
+func TestPluginKeepAliveAndFocusedMouseForwarding(t *testing.T) {
+	f := &fakeBackend{settings: config.Defaults()}
+	sess := &fakePluginSession{ch: make(chan protocol.PreviewMessage, 4)}
+	f.pluginSessions = map[string]*fakePluginSession{"metra": sess}
+	plugins := []config.Plugin{{
+		ID:        "metra",
+		Title:     "Monitor",
+		Command:   []string{"metra"},
+		Order:     10,
+		KeepAlive: true,
+	}}
+	m := newModel(context.Background(), f, nil, Options{Version: "0.2.0-test", Plugins: plugins})
+	m.width, m.height = 100, 30
+
+	// Enter plugin tab and open keep-alive session.
+	m, cmd := press(m, tea.KeyRight)
+	next, waitCmd := m.Update(runCmd(cmd))
+	m = next.(model)
+	sess.ch <- protocol.PreviewMessage{Lines: []string{"row-1", "row-2"}, Cols: 100, Rows: 25}
+	next, _ = m.Update(runCmd(waitCmd))
+	m = next.(model)
+
+	// Unfocused plugin view keeps MouseModeNone (native terminal text selection).
+	if m.View().MouseMode != tea.MouseModeNone {
+		t.Fatalf("unfocused plugin enabled mouse mode: %v", m.View().MouseMode)
+	}
+	// Focus plugin: MouseModeCellMotion is enabled and clicks/wheels forward as SGR.
+	m, _ = press(m, tea.KeyEnter)
+	if m.View().MouseMode != tea.MouseModeCellMotion {
+		t.Fatalf("focused plugin did not enable MouseModeCellMotion: %v", m.View().MouseMode)
+	}
+	// Click inside plugin body (screen Y=4 -> plugin row 1, X=5 -> col 6).
+	next, clickCmd := m.Update(tea.MouseClickMsg{X: 5, Y: 4, Button: tea.MouseLeft})
+	m = next.(model)
+	runCmd(clickCmd)
+	// Wheel down inside plugin body (screen Y=6 -> plugin row 3, X=2 -> col 3).
+	next, wheelCmd := m.Update(tea.MouseWheelMsg{X: 2, Y: 6, Button: tea.MouseWheelDown})
+	m = next.(model)
+	runCmd(wheelCmd)
+	// Click in header/tab bar (Y=2 < 4) must be ignored.
+	next, ignoredCmd := m.Update(tea.MouseClickMsg{X: 5, Y: 2, Button: tea.MouseLeft})
+	m = next.(model)
+	if ignoredCmd != nil {
+		t.Fatal("click above plugin viewport should be ignored")
+	}
+	if len(sess.written) != 2 || string(sess.written[0]) != "\x1b[<0;6;1M" || string(sess.written[1]) != "\x1b[<65;3;3M" {
+		t.Fatalf("unexpected forwarded SGR mouse sequences: %q", sess.written)
+	}
+
+	// Esc exits focus and restores MouseModeNone.
+	m, _ = press(m, tea.KeyEscape)
+	if m.View().MouseMode != tea.MouseModeNone {
+		t.Fatalf("Esc did not disable MouseMode: %v", m.View().MouseMode)
+	}
+
+	// Leaving a keep-alive plugin tab stashes the session instead of closing it.
+	m, _ = press(m, tea.KeyLeft)
+	if sess.closed {
+		t.Fatal("keep-alive plugin session was closed on tab leave")
+	}
+	// Switching back reuses the stashed session with zero extra OpenPluginSession calls.
+	m, _ = press(m, tea.KeyRight)
+	if f.pluginOpenCalls != 1 || m.pluginSession != sess {
+		t.Fatalf("keep-alive plugin was reopened instead of resumed: opens=%d", f.pluginOpenCalls)
+	}
+
+	// Quitting closes the keep-alive session cleanly.
+	m, _ = press(m, tea.KeyLeft)
+	m, _ = press(m, 'q')
+	if !sess.closed {
+		t.Fatal("quitting did not close stashed keep-alive plugin session")
+	}
+}
+
+func TestSuppressScrollArrowsAfterRecentWheelDetach(t *testing.T) {
+	m := readyModel(t)
+	m.suppressScrollArrowsUntil = time.Now().Add(time.Second)
+
+	// Stray wheel-synthesized down/up arrow keys are ignored during cooldown.
+	m, _ = press(m, tea.KeyDown)
+	if m.cursors[tabRunning] != 0 {
+		t.Fatalf("arrow down moved cursor during scroll cooldown: %d", m.cursors[tabRunning])
+	}
+	// Explicit non-arrow navigation ('j') works immediately and ends cooldown.
+	m, _ = press(m, 'j')
+	if m.cursors[tabRunning] != 1 {
+		t.Fatalf("manual 'j' did not move cursor: %d", m.cursors[tabRunning])
+	}
+	if !m.suppressScrollArrowsUntil.IsZero() {
+		t.Fatal("non-arrow key did not clear scroll cooldown")
+	}
+	m, _ = press(m, tea.KeyUp)
+	if m.cursors[tabRunning] != 0 {
+		t.Fatalf("arrow up did not work after cooldown cleared: %d", m.cursors[tabRunning])
 	}
 }

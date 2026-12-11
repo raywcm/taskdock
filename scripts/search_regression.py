@@ -2,6 +2,7 @@
 """New-session native attach, long lists, search routing and Ctrl+Enter in real PTYs."""
 import os
 import pathlib
+import re
 import sys
 import tempfile
 
@@ -28,7 +29,7 @@ def main():
             t = Terminal()
             wait_view(fd, t, lambda s: 'work-00' in s and 'Memory' in s)
             os.write(fd, b'\x1b[F')
-            wait_view(fd, t, lambda s: '› ● work-23' in s and '━━ work-23 ━' in s)
+            wait_view(fd, t, lambda s: bool(re.search(r'› [●⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] work-23\b', s)) and bool(re.search(r'━━ [●⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] work-23 · ', s)))
             os.write(fd, b'n')
             wait_view(fd, t, lambda s: 'New shell name' in s)
             os.write(fd, b'added\r')
@@ -39,12 +40,12 @@ def main():
             os.write(fd, b"printf 'NEW-SHELL-OK\\n'\r")
             until(lambda: b'NEW-SHELL-OK\r\n' in h.cli('logs', 'added', '--raw').stdout)
             os.write(fd, b'\x11')
-            wait_view(fd, t, lambda s: '› ● added' in s and 'Memory' in s)
+            wait_view(fd, t, lambda s: bool(re.search(r'› [●⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] added\b', s)) and 'Memory' in s)
             # Search with no match and cancel returns cleanly to the list.
             os.write(fd, b'\x06missing')
             wait_view(fd, t, lambda s: 'No matching sessions' in s)
             os.write(fd, b'\x1b')
-            wait_view(fd, t, lambda s: '› ● added' in s and 'Memory' in s)
+            wait_view(fd, t, lambda s: bool(re.search(r'› [●⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] added\b', s)) and 'Memory' in s)
             # Search from the list attaches natively and returns cleanly on F12.
             os.write(fd, b'\x06WORK-00\r')
             wait_view(fd, t, lambda s: 'TaskDock · work-00 [' in s and 'READY-0' in s)

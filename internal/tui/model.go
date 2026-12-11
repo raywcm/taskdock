@@ -30,7 +30,7 @@ const (
 	tabPluginStart
 )
 
-const baseSettingsCount = 7
+const baseSettingsCount = 8
 
 type Backend interface {
 	service.TaskList
@@ -46,23 +46,30 @@ type Backend interface {
 	SaveOrder(context.Context, []task.ID) error
 	SubscribePreview(context.Context, task.Record, int) (<-chan protocol.PreviewMessage, error)
 	OpenPluginSession(context.Context, config.Plugin, int, int, string, color.Color) (service.PluginSession, error)
+	ListTmuxSessions(context.Context) []service.TmuxSession
+	SubscribeTmuxPreview(context.Context, string, int) (<-chan protocol.PreviewMessage, error)
+	RenameTmuxSession(context.Context, string, string) error
+	KillTmuxSession(context.Context, string) error
 }
 type State struct {
 	Tab        string
 	Selected   task.ID
 	Tasks      []task.Record
+	TmuxTasks  []task.Record
 	Background color.Color
 	Width      int
 	Height     int
 }
 type Options struct {
-	Plugins      []config.Plugin
-	Version      string
-	State        State
-	Conflict     *task.Spec
-	NameConflict *service.NameConflictError
-	PendingInput []byte
-	SyncOutput   bool
+	Plugins                   []config.Plugin
+	Version                   string
+	State                     State
+	Conflict                  *task.Spec
+	NameConflict              *service.NameConflictError
+	PendingInput              []byte
+	SyncOutput                bool
+	SuppressScrollArrowsUntil time.Time
+	IncludeTmux               bool
 }
 type Selection struct {
 	Kind        string
@@ -75,6 +82,7 @@ type Selection struct {
 }
 type loaded struct {
 	tasks      []task.Record
+	tmux       []task.Record
 	err        error
 	generation uint64
 	orderGen   uint64
@@ -90,6 +98,7 @@ type saved struct {
 	err      error
 }
 type tick time.Time
+type spinnerTick struct{}
 type exitRequested struct{}
 
 type model struct {
@@ -98,6 +107,10 @@ type model struct {
 	ctx                                  context.Context
 	catalog                              Backend
 	tasks                                []task.Record
+	tmuxTasks                            []task.Record
+	includeTmux                          bool
+	spinFrame                            int
+	spinnerActive                        bool
 	cursors                              [1]int
 	tab                                  int
 	err, loadErr                         error
@@ -135,9 +148,11 @@ type model struct {
 	initCmds                             []tea.Cmd
 	syncOutput                           bool
 	armSyncExit                          *atomic.Bool
+	suppressScrollArrowsUntil            time.Time
 	previewGen                           uint64
 	previewID                            task.ID
 	previewRows                          int
+	previewOffset                        int
 	previewCancel                        context.CancelFunc
 	previewCh                            <-chan protocol.PreviewMessage
 	previewLines                         map[task.ID][]string
@@ -155,6 +170,7 @@ type model struct {
 	pluginSession                        service.PluginSession
 	pluginCh                             <-chan protocol.PreviewMessage
 	pluginLines                          map[string][]string
+	keptPlugins                          map[string]*keptPlugin
 	pluginFocused                        bool
 	pluginLoading                        bool
 	pluginErr                            error
@@ -181,25 +197,28 @@ func newModel(ctx context.Context, catalog Backend, notice error, options Option
 	}
 	edit.SetWidth(max(4, min(68, width-6)-9))
 	m := model{
-		allPlugins:   slices.Clone(options.Plugins),
-		ctx:          ctx,
-		catalog:      catalog,
-		input:        edit,
-		width:        width,
-		height:       height,
-		settings:     settings,
-		err:          notice,
-		version:      options.Version,
-		initial:      options.State.Selected,
-		now:          time.Now(),
-		background:   options.State.Background,
-		syncOutput:   options.SyncOutput,
-		previewLines: make(map[task.ID][]string),
-		previewMeta:  make(map[task.ID]protocol.PreviewMessage),
-		pluginLines:  make(map[string][]string),
+		allPlugins:                slices.Clone(options.Plugins),
+		ctx:                       ctx,
+		catalog:                   catalog,
+		input:                     edit,
+		width:                     width,
+		height:                    height,
+		settings:                  settings,
+		err:                       notice,
+		version:                   options.Version,
+		initial:                   options.State.Selected,
+		now:                       time.Now(),
+		background:                options.State.Background,
+		syncOutput:                options.SyncOutput,
+		suppressScrollArrowsUntil: options.SuppressScrollArrowsUntil,
+		includeTmux:               options.IncludeTmux,
+		previewLines:              make(map[task.ID][]string),
+		previewMeta:               make(map[task.ID]protocol.PreviewMessage),
+		pluginLines:               make(map[string][]string),
 	}
-	if len(options.State.Tasks) > 0 {
+	if len(options.State.Tasks) > 0 || len(options.State.TmuxTasks) > 0 {
 		m.tasks = slices.Clone(options.State.Tasks)
+		m.tmuxTasks = slices.Clone(options.State.TmuxTasks)
 		m.shortIDs = task.ShortIDs(m.tasks)
 		m.ready = true
 		if m.initial != "" {
@@ -286,10 +305,17 @@ func (m model) rows(tab int) []task.Record {
 	if !m.isTaskTab(tab) {
 		return nil
 	}
-	rows := make([]task.Record, 0, len(m.tasks))
+	rows := make([]task.Record, 0, len(m.tasks)+len(m.tmuxTasks))
 	for _, r := range m.tasks {
 		if m.visibleRunning(r) {
 			rows = append(rows, r)
+		}
+	}
+	if m.settings.ShowTmux {
+		for _, r := range m.tmuxTasks {
+			if m.visibleRunning(r) {
+				rows = append(rows, r)
+			}
 		}
 	}
 	return rows
@@ -347,11 +373,25 @@ func (m model) snapshotTasks() []task.Record {
 	}
 	return tasks
 }
+func (m model) snapshotTmuxTasks() []task.Record {
+	if !m.ready || !m.settings.ShowTmux {
+		return nil
+	}
+	tasks := make([]task.Record, 0, len(m.tmuxTasks))
+	for _, r := range m.tmuxTasks {
+		if m.isStopping(r.Spec.ID) || m.isOptimisticallyStopped(r.Spec.ID) {
+			continue
+		}
+		tasks = append(tasks, r)
+	}
+	return tasks
+}
 func (m model) stateFor(tab string, selected task.ID) State {
 	return State{
 		Tab:        tab,
 		Selected:   selected,
 		Tasks:      m.snapshotTasks(),
+		TmuxTasks:  m.snapshotTmuxTasks(),
 		Background: m.background,
 		Width:      m.width,
 		Height:     m.height,
@@ -396,7 +436,20 @@ func (m *model) startLoad() tea.Cmd {
 	m.loading = true
 	m.lastLoad = m.now
 	showResources := m.showResourcesNow()
+	loadTmux := m.includeTmux && m.settings.ShowTmux
 	return func() tea.Msg {
+		var tmuxCh chan []task.Record
+		if loadTmux {
+			tmuxCh = make(chan []task.Record, 1)
+			go func() {
+				sessions := m.catalog.ListTmuxSessions(ctx)
+				recs := make([]task.Record, 0, len(sessions))
+				for _, s := range sessions {
+					recs = append(recs, tmuxToRecord(s))
+				}
+				tmuxCh <- recs
+			}()
+		}
 		rows, err := m.catalog.List(ctx)
 		if err == nil && showResources {
 			samples := m.catalog.Resources(ctx, rows)
@@ -406,7 +459,11 @@ func (m *model) startLoad() tea.Cmd {
 				}
 			}
 		}
-		return loaded{rows, err, generation, orderGen}
+		var tmuxRows []task.Record
+		if tmuxCh != nil {
+			tmuxRows = <-tmuxCh
+		}
+		return loaded{rows, tmuxRows, err, generation, orderGen}
 	}
 }
 
@@ -489,6 +546,9 @@ func preserveLocalOrder(incoming, local []task.Record) []task.Record {
 	return ordered
 }
 func tickCmd() tea.Cmd { return tea.Tick(time.Second, func(t time.Time) tea.Msg { return tick(t) }) }
+func spinnerTickCmd() tea.Cmd {
+	return tea.Tick(120*time.Millisecond, func(time.Time) tea.Msg { return spinnerTick{} })
+}
 func (m model) Init() tea.Cmd {
 	cmds := make([]tea.Cmd, 0, len(m.initCmds)+3)
 	cmds = append(cmds, func() tea.Msg { return tick(time.Now()) })
@@ -512,6 +572,12 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if pluginCmd := updated.reconcilePluginSession(); pluginCmd != nil {
 		cmd = tea.Batch(cmd, pluginCmd)
 	}
+	if updated.hasActiveSession() && !updated.spinnerActive {
+		updated.spinnerActive = true
+		cmd = tea.Batch(cmd, spinnerTickCmd())
+	} else if !updated.hasActiveSession() {
+		updated.spinnerActive = false
+	}
 	repaint := m.repaintPending && !updated.busy
 	if updated.selected.Kind == "" && m.mode != updated.mode && (m.hasDialog() || updated.hasDialog()) {
 		if updated.busy {
@@ -528,6 +594,17 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case tea.MouseMsg:
+		if m.pluginFocused && m.pluginSession != nil {
+			if data := encodeMouseMsg(msg, 4, m.pluginBodyHeight(), max(1, m.width)); len(data) > 0 {
+				sess := m.pluginSession
+				return m, func() tea.Msg {
+					_ = sess.Write(data)
+					return nil
+				}
+			}
+		}
+		return m, nil
 	case previewInit:
 		m.previewStartedOnce = true
 		return m, nil
@@ -666,7 +743,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.moveInFlight || m.orderDirty || msg.orderGen != m.orderGen {
 			tasks = preserveLocalOrder(tasks, m.tasks)
 		}
-		m.tasks, m.ready = tasks, true
+		m.tasks, m.tmuxTasks, m.ready = tasks, msg.tmux, true
 		if m.mode == "search" {
 			m.searchCursor = refreshedCursor(m.searchRows(), searchID, m.searchCursor)
 		}
@@ -724,10 +801,19 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.settings = msg.settings
 		m.draft = msg.settings
+		m.pruneKeptPlugins()
 		m.tab = m.settingsTab()
 		m.settingsEditing = false
 		m.message = m.locale().Text("saved")
 		return m, m.startLoad()
+	case spinnerTick:
+		m.now = time.Now()
+		if !m.hasActiveSession() {
+			m.spinnerActive = false
+			return m, nil
+		}
+		m.spinFrame = (m.spinFrame + 1) % len(brailleSpinner)
+		return m, spinnerTickCmd()
 	case tick:
 		m.previewStartedOnce = true
 		m.now = time.Time(msg)
@@ -759,6 +845,12 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	case tea.KeyPressMsg:
 		k := msg.String()
+		if !m.suppressScrollArrowsUntil.IsZero() {
+			if (k == "up" || k == "down") && time.Now().Before(m.suppressScrollArrowsUntil) {
+				return m, nil
+			}
+			m.suppressScrollArrowsUntil = time.Time{}
+		}
 		if m.tooSmall() {
 			if k == "q" || k == "ctrl+c" {
 				return m.quit()
@@ -895,6 +987,10 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// Decouple from TUI lifetime once confirmed so attaching to another
 			// task or quitting does not cancel an in-flight stop request.
 			stopCtx := context.WithoutCancel(m.ctx)
+			if isTmuxID(id) {
+				name := m.targetName
+				return m, func() tea.Msg { return stopFinished{id: id, err: m.catalog.KillTmuxSession(stopCtx, name)} }
+			}
 			return m, func() tea.Msg { return stopFinished{id: id, err: m.catalog.Stop(stopCtx, string(id))} }
 		}
 		if m.mode == "name-conflict" {
@@ -920,7 +1016,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if k == "enter" {
 				name := strings.TrimSpace(m.input.Value())
 				kind, id := m.mode, m.target
-				if kind == "new" && name == "" {
+				if (kind == "new" && name == "") || (kind == "rename" && isTmuxID(id)) {
 					return m.submitName(kind, name)
 				}
 				m.busy = true
@@ -953,7 +1049,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					return m, nil
 				}
 				return m, m.startSaveOrder()
-			case "q", "esc":
+			case "q":
 				return m.quit()
 			case "left", "h", "shift+tab":
 				m.selectTab(m.tab - 1)
@@ -966,7 +1062,27 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					listHeight, _ := m.browseHeights()
 					pageSize = max(1, listHeight)
 				}
+				prevCursor := m.cursors[tabRunning]
 				m.cursors[tabRunning] = scrollRow(k, m.cursors[tabRunning], pageSize, len(m.rows(m.tab))-1)
+				if m.cursors[tabRunning] != prevCursor {
+					m.previewOffset = 0
+				}
+				return m, nil
+			case "[", "]", "alt+up", "alt+down":
+				if m.tab == tabRunning && m.previewVisible() {
+					_, previewContent := m.browseHeights()
+					step := max(1, previewContent/2)
+					switch k {
+					case "[":
+						m.scrollPreview(step)
+					case "]":
+						m.scrollPreview(-step)
+					case "alt+up":
+						m.scrollPreview(3)
+					case "alt+down":
+						m.scrollPreview(-3)
+					}
+				}
 				return m, nil
 			case "r", "f5":
 				m.err = nil
@@ -997,6 +1113,13 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					if !active(r) {
 						return m, nil
 					}
+					if isTmuxRecord(r) {
+						if msg.String() == "H" {
+							return m, nil
+						}
+						m.selected = Selection{Kind: "attach-tmux", ID: r.Spec.ID, Name: tmuxRecordName(r), State: m.state()}
+						return m.quit()
+					}
 					m.selected = Selection{Kind: "attach", ID: r.Spec.ID, State: m.state(), FullHistory: msg.String() == "H"}
 					return m.quit()
 				}
@@ -1011,6 +1134,9 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.err = nil
 				m.message = ""
 				if k == "c" {
+					if isTmuxRecord(r) {
+						return m, nil
+					}
 					if !active(r) {
 						m.message = m.locale().Text("finished_hint")
 						return m, nil
@@ -1143,8 +1269,10 @@ func (m *model) adjustSetting(step int) {
 	case 4:
 		m.draft.ShowPreview = !m.draft.ShowPreview
 	case 5:
-		m.draft.SwitchLimitKB = cycle(m.draft.SwitchLimitKB, config.SwitchLimitOptions(), step)
+		m.draft.ShowTmux = !m.draft.ShowTmux
 	case 6:
+		m.draft.SwitchLimitKB = cycle(m.draft.SwitchLimitKB, config.SwitchLimitOptions(), step)
+	case 7:
 		m.draft.BurstLimitKB = cycle(m.draft.BurstLimitKB, config.BurstLimitOptions(), step)
 	default:
 		idx := m.settingRow - baseSettingsCount
@@ -1161,6 +1289,7 @@ func (m *model) adjustSetting(step int) {
 func (m model) quit() (tea.Model, tea.Cmd) {
 	m.stopPreview()
 	m.stopPluginSession()
+	m.closeAllKeptPlugins()
 	m.quitting = true
 	if m.syncOutput && m.selected.Kind != "" && m.armSyncExit != nil {
 		m.armSyncExit.Store(true)
@@ -1286,6 +1415,11 @@ func Run(ctx context.Context, catalog Backend, input io.Reader, output io.Writer
 		progOpts = append(progOpts, tea.WithColorProfile(colorprofile.TrueColor))
 	}
 	program := tea.NewProgram(m, progOpts...)
+	// Disable terminal Alternate Scroll Mode (?1007) while the TUI alt-screen is
+	// active so trackpad/wheel momentum after Ctrl+Q does not synthesize Up/Down
+	// arrow keys and scroll the session list. Restore it when leaving the TUI.
+	_, _ = io.WriteString(output, "\x1b[?1007l")
+	defer func() { _, _ = io.WriteString(output, "\x1b[?1007h") }()
 	done := make(chan struct{})
 	defer close(done)
 	go func() {
@@ -1308,6 +1442,9 @@ func Run(ctx context.Context, catalog Backend, input io.Reader, output io.Writer
 	}
 	if ok && final.pluginCancel != nil {
 		final.pluginCancel()
+	}
+	if ok {
+		final.closeAllKeptPlugins()
 	}
 	if ok && final.saveDone != nil {
 		select {

@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
@@ -101,16 +102,90 @@ func (m model) tabs(width int) string {
 	}
 	return strings.Join(labels, gap)
 }
-func (m model) rowText(r task.Record, c columns) string {
-	marker := "○"
-	if active(r) {
-		marker = "●"
-	}
+
+const activeOutputWindow = 2500 * time.Millisecond
+
+var brailleSpinner = [...]string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
+
+func (m model) sessionActivity(r task.Record) string {
 	if r.Health == "unreachable" {
-		marker = "!"
+		return "unreachable"
 	}
+	if !active(r) {
+		return ""
+	}
+	if r.Runtime != nil && r.Runtime.AlertAt != nil {
+		return "alert"
+	}
+	if r.Runtime != nil && r.Runtime.LastOutputAt != nil && m.now.Sub(*r.Runtime.LastOutputAt) <= activeOutputWindow {
+		return "active"
+	}
+	if r.Resources != nil && r.Resources.CPUAvailable && r.Resources.CPUPercent > 1.0 {
+		return "active"
+	}
+	return "idle"
+}
+
+func (m model) hasActiveSession() bool {
+	if m.quitting || m.tab != tabRunning || m.mode != "" {
+		return false
+	}
+	for _, r := range m.rows(tabRunning) {
+		if m.sessionActivity(r) == "active" {
+			return true
+		}
+	}
+	return false
+}
+
+func sessionCommand(r task.Record) string {
+	if r.Resources != nil && strings.TrimSpace(r.Resources.ForegroundCommand) != "" {
+		return safe(filepath.Base(strings.TrimSpace(r.Resources.ForegroundCommand)))
+	}
+	if len(r.Spec.Command) > 0 {
+		return safe(filepath.Base(r.Spec.Command[0]))
+	}
+	return "—"
+}
+
+func sessionDir(r task.Record) string {
+	if r.Resources != nil && r.Resources.CurrentDir != "" {
+		return r.Resources.CurrentDir
+	}
+	if r.Runtime != nil && r.Runtime.CurrentDir != "" {
+		return r.Runtime.CurrentDir
+	}
+	return r.Spec.Dir
+}
+
+func (m model) statusIcon(r task.Record) string {
+	switch m.sessionActivity(r) {
+	case "unreachable":
+		return "!"
+	case "alert":
+		return "★"
+	case "active":
+		return brailleSpinner[m.spinFrame%len(brailleSpinner)]
+	default:
+		if isTmuxRecord(r) {
+			return "◇"
+		}
+		if active(r) {
+			return "●"
+		}
+		return "○"
+	}
+}
+
+func (m model) columnHeader(c columns) string {
+	t, p := m.locale().Text, m.palette()
+	return "  " + p.muted.Render(c.render(t("session"), t("command_col"), t("dir_col"), t("id"), t("uptime"), t("cpu"), t("memory")))
+}
+
+func (m model) rowText(r task.Record, c columns, selected bool) string {
+	marker := m.statusIcon(r)
 	cpu, mem := "—", "—"
-	if r.Resources != nil {
+	if !isTmuxRecord(r) && r.Resources != nil {
 		mem = memory(r.Resources.MemoryBytes)
 		if r.Resources.CPUAvailable {
 			cpu = fmt.Sprintf("%.1f%%", r.Resources.CPUPercent)
@@ -118,21 +193,90 @@ func (m model) rowText(r task.Record, c columns) string {
 			cpu = "…"
 		}
 	}
-	return c.render(marker+" "+safe(r.Spec.Name), m.shortID(r.Spec.ID), duration(elapsed(r, m.now)), cpu, mem)
+	dir := "—"
+	if d := sessionDir(r); d != "" {
+		dir = displayPath(d)
+	}
+	return c.render(marker+" "+safe(r.Spec.Name), sessionCommand(r), dir, m.shortID(r.Spec.ID), duration(elapsed(r, m.now)), cpu, mem)
 }
 func (m model) showResourcesNow() bool {
 	return m.settings.ShowResources && m.width >= 78 && m.height >= 18
 }
 func (m model) columns(width int) columns {
+	t := m.locale().Text
 	c := layout(width, m.showResourcesNow())
+	rows := m.rows(tabRunning)
+
+	// Measure actual content widths so every right-anchored column fits tightly
+	// to its content with zero wasted padding, while Name takes the left side.
 	if c.id > 0 {
-		longest := c.id
-		for _, r := range m.tasks {
-			longest = max(longest, len(m.shortID(r.Spec.ID)))
+		w := max(4, ansi.StringWidth(t("id")))
+		for _, r := range rows {
+			w = max(w, ansi.StringWidth(m.shortID(r.Spec.ID)))
 		}
-		c.name = max(1, c.name-(longest-c.id))
-		c.id = longest
+		c.id = w
 	}
+	if c.age > 0 {
+		w := max(8, ansi.StringWidth(t("uptime")))
+		for _, r := range rows {
+			w = max(w, ansi.StringWidth(duration(elapsed(r, m.now))))
+		}
+		c.age = w
+	}
+	if c.cpu > 0 {
+		w := max(5, ansi.StringWidth(t("cpu")))
+		for _, r := range rows {
+			if !isTmuxRecord(r) && r.Resources != nil && r.Resources.CPUAvailable {
+				w = max(w, len(fmt.Sprintf("%.1f%%", r.Resources.CPUPercent)))
+			}
+		}
+		c.cpu = w
+	}
+	if c.mem > 0 {
+		w := max(7, ansi.StringWidth(t("memory")))
+		for _, r := range rows {
+			if !isTmuxRecord(r) && r.Resources != nil {
+				w = max(w, len(memory(r.Resources.MemoryBytes)))
+			}
+		}
+		c.mem = w
+	}
+	if c.cmd > 0 {
+		w := ansi.StringWidth(t("command_col"))
+		for _, r := range rows {
+			w = max(w, ansi.StringWidth(sessionCommand(r)))
+		}
+		c.cmd = min(18, max(4, w))
+	}
+	if c.dir > 0 {
+		w := ansi.StringWidth(t("dir_col"))
+		for _, r := range rows {
+			if d := sessionDir(r); d != "" {
+				w = max(w, ansi.StringWidth(displayPath(d)))
+			}
+		}
+		c.dir = min(48, max(8, w))
+	}
+
+	reserved := func() int {
+		sum := 0
+		for _, v := range []int{c.cmd, c.dir, c.id, c.age, c.cpu, c.mem} {
+			if v > 0 {
+				sum += v + 2
+			}
+		}
+		return sum
+	}
+	minName := 16
+	if deficit := minName - (width - reserved()); deficit > 0 && c.dir > 10 {
+		shrink := min(deficit, c.dir-10)
+		c.dir -= shrink
+	}
+	if deficit := minName - (width - reserved()); deficit > 0 && c.cmd > 6 {
+		shrink := min(deficit, c.cmd-6)
+		c.cmd -= shrink
+	}
+	c.name = max(1, width-reserved())
 	return c
 }
 func (p palette) card(line string, width int, selected bool) string {
@@ -205,11 +349,11 @@ func (m model) detail(width int) string {
 	} else if m.isStopping(r.Spec.ID) && (r.Runtime == nil || !r.Runtime.State.Finished()) {
 		state = string(task.Stopping)
 	}
-	command := ""
-	if len(r.Spec.Command) > 0 {
-		command = safe(filepath.Base(r.Spec.Command[0]))
+	command := sessionCommand(r)
+	line := safe(r.Spec.Name) + " · " + m.locale().Text(state) + " · " + command
+	if d := sessionDir(r); d != "" {
+		line += " · " + displayPath(d)
 	}
-	line := safe(r.Spec.Name) + " · " + m.locale().Text(state) + " · " + command + " · " + displayPath(r.Spec.Dir)
 	if r.Runtime != nil && r.Runtime.ExitCode != nil {
 		line += fmt.Sprintf(" · %s %d", m.locale().Text("exit_code"), *r.Runtime.ExitCode)
 	}
@@ -288,6 +432,7 @@ func (m model) settingsView(width int) []string {
 		[2]string{t("interval"), m.retentionLabel(int64(m.draft.RefreshSeconds))},
 		[2]string{t("resources"), onOff(m.draft.ShowResources)},
 		[2]string{t("show_preview"), onOff(m.draft.ShowPreview)},
+		[2]string{t("show_tmux"), onOff(m.draft.ShowTmux)},
 		[2]string{t("switch_limit"), config.FormatBurstLimit(m.draft.SwitchLimitKB)},
 		[2]string{t("burst_limit"), config.FormatBurstLimit(m.draft.BurstLimitKB)},
 	)
@@ -335,6 +480,7 @@ func (m model) helpView(width int) []string {
 		{"Enter", t("help_enter")},
 		{"↑ / ↓", t("select")},
 		{"← / →", t("tabs")},
+		{"[ / ]", t("help_scroll_preview")},
 		{"n", t("new")},
 		{"Ctrl+F", t("search_sessions")},
 		{"s", t("stop_action")},
@@ -344,7 +490,7 @@ func (m model) helpView(width int) []string {
 		{"c", t("connection_modes")},
 		{",", t("settings")},
 		{"r / F5", t("refresh")},
-		{"q / Esc", t("quit")},
+		{"q / Ctrl+C", t("quit")},
 	})
 	return lines
 }
@@ -393,7 +539,7 @@ func (m model) View() tea.View {
 		lines = []string{m.header(width), "", m.tabs(width), p.rule(width)}
 		c := m.columns(max(1, width-2))
 		if !compact {
-			lines = append(lines, "  "+p.muted.Render(c.render(t("session"), t("id"), t("uptime"), t("cpu"), t("memory"))))
+			lines = append(lines, m.columnHeader(c))
 		}
 		rows := m.rows(m.tab)
 		footer := m.footer(width)
@@ -410,7 +556,7 @@ func (m model) View() tea.View {
 			drawn = 1
 		} else {
 			for i := start; i < min(len(rows), start+visible); i++ {
-				lines = append(lines, p.card(m.rowText(rows[i], c), width, i == cursor))
+				lines = append(lines, p.card(m.rowText(rows[i], c, i == cursor), width, i == cursor))
 				drawn++
 			}
 		}
@@ -433,5 +579,8 @@ func (m model) View() tea.View {
 	}
 	view := tea.NewView(content)
 	view.AltScreen = true
+	if m.pluginFocused {
+		view.MouseMode = tea.MouseModeCellMotion
+	}
 	return view
 }

@@ -55,10 +55,17 @@ func (d settingsDocument) MarshalJSON() ([]byte, error) {
 	if err != nil || d.fields == nil {
 		return known, err
 	}
-	if err := json.Unmarshal(known, &d.fields); err != nil {
+	merged := make(map[string]json.RawMessage, len(d.fields))
+	for k, v := range d.fields {
+		merged[k] = v
+	}
+	// Fields with omitempty (such as disabled_plugins) disappear from known when
+	// cleared back to their zero value; delete stale keys so re-enabling persists.
+	delete(merged, "disabled_plugins")
+	if err := json.Unmarshal(known, &merged); err != nil {
 		return nil, err
 	}
-	return json.Marshal(d.fields)
+	return json.Marshal(merged)
 }
 
 func (s *JSON) UpdateSettings(ctx context.Context, edit config.SettingsEdit) (config.Settings, error) {

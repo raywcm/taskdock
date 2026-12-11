@@ -155,7 +155,15 @@
     "plugin_preview_hint": "Enter control · ←/→ tabs · q quit",
     "plugin_control_hint": "Controlling plugin · Esc exit control",
     "plugin_loading": "Starting plugin…",
-    "plugin_unavailable": "Plugin unavailable"
+    "plugin_unavailable": "Plugin unavailable",
+    "status_col": "Status",
+    "command_col": "Command",
+    "dir_col": "Dir",
+    "activity_active": "Active",
+    "activity_idle": "Idle",
+    "activity_alert": "Alert",
+    "help_scroll_preview": "Scroll preview up/down",
+    "show_tmux": "Tmux sessions"
   },
   "cli": {
     "disconnect existing controllers and take control": "disconnect existing controllers and take control",

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Real terminal background replies: automatic palettes and app OSC 11 passthrough."""
-import json,os,pathlib,sys,tempfile
+import json,os,pathlib,re,sys,tempfile
 from integration import ENV,Harness,until,wait_output
 from screen_regression import Terminal
 from ui_regression import wait_view
@@ -98,7 +98,7 @@ def test_terminal_theme(h):
     until(lambda: appearance(h) == ('terminal', 'light'))
     wait_view(fd, term, lambda view: '‹ Light ›' in view)
     os.write(fd, b'\x1b')
-    wait_view(fd, term, lambda view: '› ● theme-work' in view)
+    wait_view(fd, term, lambda view: bool(re.search(r'› [●⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] theme-work\b', view)))
     assert selected('theme-work').fg == 'blue'
     os.write(fd, b's')
     wait_view(fd, term, lambda view: '› [ Cancel ]' in view)
@@ -111,12 +111,12 @@ def test_terminal_theme(h):
     os.write(fd, b'c')
     wait_view(fd, term, lambda view: '› Shared' in view)
     os.write(fd, b'\x1b')
-    wait_view(fd, term, lambda view: '› ● theme-work' in view)
+    wait_view(fd, term, lambda view: bool(re.search(r'› [●⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] theme-work\b', view)))
     os.write(fd, b'\x06')
     wait_view(fd, term, lambda view: '› theme-work [' in view)
     assert selected('> ').fg == 'default', 'search prompt has a fixed foreground'
     os.write(fd, b'\x1b')
-    wait_view(fd, term, lambda view: '› ● theme-work' in view)
+    wait_view(fd, term, lambda view: bool(re.search(r'› [●⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] theme-work\b', view)))
     os.write(fd, b'q')
     assert h.join(pid) == 0
 
@@ -124,9 +124,9 @@ def test_terminal_theme(h):
     ENV['NO_COLOR'] = '1'
     pid, fd = h.spawn_tty()
     term = Terminal()
-    wait_view(fd, term, lambda view: '› ● theme-work' in view and 'second' in view)
+    wait_view(fd, term, lambda view: bool(re.search(r'› [●⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] theme-work\b', view)) and 'second' in view)
     os.write(fd, b'\x1b[B')
-    wait_view(fd, term, lambda view: '› ● second' in view)
+    wait_view(fd, term, lambda view: bool(re.search(r'› [●⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] second\b', view)))
     assert selected('second').fg == selected('second').bg == 'default' and not selected('second').reverse
     os.write(fd, b'q')
     assert h.join(pid) == 0

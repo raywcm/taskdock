@@ -53,3 +53,39 @@ func TestNestedInteractiveCommandsAreRejectedButManagementIsAllowed(t *testing.T
 		t.Fatal("nested management rejected", err)
 	}
 }
+
+func TestPluginCLIAddListRemove(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "state")
+	run := func(args ...string) (string, error) {
+		root := NewRoot()
+		var out, errBuf bytes.Buffer
+		root.SetOut(&out)
+		root.SetErr(&errBuf)
+		root.SetArgs(append([]string{"--state-dir", stateDir}, args...))
+		err := root.Execute()
+		return out.String(), err
+	}
+
+	out, err := run("plugin", "ls")
+	if err != nil || !strings.Contains(out, "No plugins installed") {
+		t.Fatalf("empty plugin ls: out=%q err=%v", out, err)
+	}
+	out, err = run("plugin", "add", "demo", "--title", "Monitor", "--zh", "性能", "--order", "10", "--keep-alive", "--", "/bin/sh", "-c", "true")
+	if err != nil || !strings.HasSuffix(strings.TrimSpace(out), filepath.Join("plugins", "demo.json")) {
+		t.Fatalf("plugin add: out=%q err=%v", out, err)
+	}
+	out, err = run("plugin", "ls")
+	if err != nil || !strings.Contains(out, "demo") || !strings.Contains(out, "[keep-alive]") {
+		t.Fatalf("plugin ls: out=%q err=%v", out, err)
+	}
+	jsonOut, err := run("plugin", "ls", "--json")
+	if err != nil || !strings.Contains(jsonOut, `"keep_alive": true`) || !strings.Contains(jsonOut, `"available": true`) {
+		t.Fatalf("plugin ls --json: out=%q err=%v", jsonOut, err)
+	}
+	if _, err := run("plugin", "rm", "demo"); err != nil {
+		t.Fatalf("plugin rm: %v", err)
+	}
+	if _, err := run("plugin", "rm", "demo"); err == nil {
+		t.Fatal("removing absent plugin succeeded")
+	}
+}

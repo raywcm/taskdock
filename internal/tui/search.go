@@ -19,12 +19,10 @@ func (m *model) openSearch() tea.Cmd {
 
 func (m model) searchRows() []task.Record {
 	query := strings.Fields(strings.ToLower(m.input.Value()))
-	rows := make([]task.Record, 0, len(m.tasks))
-	for _, r := range m.tasks {
-		if !m.visibleRunning(r) {
-			continue
-		}
-		text := strings.ToLower(r.Spec.Name + " " + string(r.Spec.ID) + " " + r.Spec.Dir + " " + strings.Join(r.Spec.Command, " "))
+	all := m.rows(tabRunning)
+	rows := make([]task.Record, 0, len(all))
+	for _, r := range all {
+		text := strings.ToLower(r.Spec.Name + " " + string(r.Spec.ID) + " " + sessionDir(r) + " " + sessionCommand(r) + " " + strings.Join(r.Spec.Command, " "))
 		matches := true
 		for _, word := range query {
 			if !strings.Contains(text, word) {
@@ -73,7 +71,11 @@ func (m model) updateSearch(msg tea.Msg) (tea.Model, tea.Cmd) {
 					break
 				}
 			}
-			m.selected = Selection{Kind: "attach", ID: r.Spec.ID, State: m.state()}
+			if isTmuxRecord(r) {
+				m.selected = Selection{Kind: "attach-tmux", ID: r.Spec.ID, Name: tmuxRecordName(r), State: m.state()}
+			} else {
+				m.selected = Selection{Kind: "attach", ID: r.Spec.ID, State: m.state()}
+			}
 			return m.quit()
 		}
 	}
@@ -114,6 +116,6 @@ func (m model) searchView(width int) []string {
 	if count > 0 {
 		position = cursor + 1
 	}
-	lines = append(lines, p.muted.Render(fmt.Sprintf("%d / %d · %d %s", position, count, len(m.tasks), t("sessions"))), "")
+	lines = append(lines, p.muted.Render(fmt.Sprintf("%d / %d · %d %s", position, count, len(m.rows(tabRunning)), t("sessions"))), "")
 	return lines
 }

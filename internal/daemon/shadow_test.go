@@ -486,3 +486,26 @@ func TestShadowPreviewSnapshotAndWatch(t *testing.T) {
 		t.Fatalf("full-height alt preview missing top header: %+v", altFull.Lines)
 	}
 }
+
+func TestAltScreenSnapshotPreservesWrappedURLAndOSC8(t *testing.T) {
+	s := newShadowScreen(task.Size{Rows: 8, Cols: 32})
+	defer s.Close()
+
+	longURL := "https://accounts.google.com/o/oauth2/v2/auth?client_id=abcdef&state=xyz12345"
+	// Alt-screen app prints a long plain URL wrapping across 3 rows plus an OSC 8 boxed link.
+	s.Write([]byte("\x1b[?1049h\x1b[2;1H" + longURL))
+	s.Write([]byte("\x1b[6;1H\x1b]8;;" + longURL + "\x1b\\Sign in\x1b]8;;\x1b\\"))
+
+	snap := s.AttachSnapshot()
+	// Soft-wrapped rows 2->3->4 must NOT have CUP (\x1b[3;1H or \x1b[4;1H) inserted between them,
+	// so terminals keep the wrapped URL contiguous and clickable as one link.
+	if bytes.Contains(snap, []byte("\x1b[3;1H")) || bytes.Contains(snap, []byte("\x1b[4;1H")) {
+		t.Fatalf("alt-screen snapshot broke soft-wrapped URL with explicit CUP: %q", snap)
+	}
+	if !bytes.Contains(snap, []byte("\x1b[2;1H"+longURL)) {
+		t.Fatalf("alt-screen snapshot did not keep wrapped URL contiguous: %q", snap)
+	}
+	if !bytes.Contains(snap, []byte("\x1b]8;;"+longURL+"\x1b\\Sign in\x1b]8;;\x1b\\")) {
+		t.Fatalf("alt-screen snapshot dropped OSC 8 hyperlink: %q", snap)
+	}
+}

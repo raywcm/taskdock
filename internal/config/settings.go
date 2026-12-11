@@ -29,6 +29,7 @@ type Settings struct {
 	RefreshSeconds  int      `json:"refresh_seconds"`
 	ShowResources   bool     `json:"show_resources"`
 	ShowPreview     bool     `json:"show_preview"`
+	ShowTmux        bool     `json:"show_tmux"`
 	DefaultTab      string   `json:"default_tab"`
 	SwitchLimitKB   int      `json:"switch_limit_kb,omitempty"`
 	BurstLimitKB    int      `json:"burst_limit_kb,omitempty"`
@@ -42,6 +43,7 @@ func (s *Settings) UnmarshalJSON(data []byte) error {
 		*fields
 		ColorMode   *string `json:"color_mode"`
 		ShowPreview *bool   `json:"show_preview"`
+		ShowTmux    *bool   `json:"show_tmux"`
 	}{fields: (*fields)(s)}
 	if err := json.Unmarshal(data, &doc); err != nil {
 		return err
@@ -56,6 +58,9 @@ func (s *Settings) UnmarshalJSON(data []byte) error {
 	}
 	if doc.ShowPreview == nil {
 		s.ShowPreview = true
+	}
+	if doc.ShowTmux == nil {
+		s.ShowTmux = true
 	}
 	if s.DefaultTab == "stop" || s.DefaultTab == "tmux" || s.DefaultTab == "browse" {
 		s.DefaultTab = "running"
@@ -102,6 +107,7 @@ func (s Settings) Equal(other Settings) bool {
 		s.RefreshSeconds == other.RefreshSeconds &&
 		s.ShowResources == other.ShowResources &&
 		s.ShowPreview == other.ShowPreview &&
+		s.ShowTmux == other.ShowTmux &&
 		s.DefaultTab == other.DefaultTab &&
 		s.SwitchLimitKB == other.SwitchLimitKB &&
 		s.BurstLimitKB == other.BurstLimitKB &&
@@ -149,6 +155,9 @@ func (draft Settings) EditsFrom(before Settings) SettingsEdit {
 		if draft.ShowPreview != before.ShowPreview {
 			current.ShowPreview = draft.ShowPreview
 		}
+		if draft.ShowTmux != before.ShowTmux {
+			current.ShowTmux = draft.ShowTmux
+		}
 		if draft.DefaultTab != before.DefaultTab {
 			current.DefaultTab = draft.DefaultTab
 		}
@@ -186,6 +195,7 @@ func Defaults() Settings {
 		RefreshSeconds: 2,
 		ShowResources:  true,
 		ShowPreview:    true,
+		ShowTmux:       true,
 		DefaultTab:     "running",
 		SwitchLimitKB:  DefaultSwitchLimitKB,
 		BurstLimitKB:   DefaultBurstLimitKB,
@@ -339,6 +349,15 @@ func With(s Settings, key, value string) (Settings, error) {
 			s.ShowPreview = false
 		default:
 			return s, errors.New("preview must be on or off")
+		}
+	case "tmux":
+		switch value {
+		case "on", "true":
+			s.ShowTmux = true
+		case "off", "false":
+			s.ShowTmux = false
+		default:
+			return s, errors.New("tmux must be on or off")
 		}
 	case "default-tab":
 		s.DefaultTab = value

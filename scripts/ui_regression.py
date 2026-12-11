@@ -43,7 +43,7 @@ def main():
             assert len(shortcut_rows)==1 and shortcut_rows[0]==terminal.display[0], 'shortcuts must share the brand row'
             selected=next(i for i,row in enumerate(terminal.display) if 'live-work' in row)
             row=terminal.display[selected].strip()
-            assert row.startswith('› ● live-work') and '┌' not in text and '┘' not in text, 'selection must occupy one terminal row'
+            assert re.match(r'^› [●⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] live-work\b', row) and '┌' not in text and '┘' not in text, f'selection must occupy one terminal row: {row!r}'
             x=terminal.display[selected].index('live-work')
             assert terminal.current.buffer[selected][x].bold and not terminal.current.buffer[selected][x].reverse
             wait_view(fd,terminal,lambda text:bool(re.search(r'[1-9]\d*(?:\.\d+)?%',text)) and 'MiB' in text)
@@ -133,11 +133,11 @@ def main():
             until(lambda:b'SLOW-READY' in h.cli('logs',slow).stdout and b'OTHER-READY' in h.cli('logs',other).stdout)
             pid,fd=h.spawn_tty();terminal=Terminal()
             wait_view(fd,terminal,lambda text:'slow-stop' in text and 'fast-other' in text)
-            slow_row=next(i for i,l in enumerate(terminal.display) if '● slow-stop' in l)
-            other_row=next(i for i,l in enumerate(terminal.display) if '● fast-other' in l)
-            if not any('› ● slow-stop' in l for l in terminal.display):
+            slow_row=next(i for i,l in enumerate(terminal.display) if re.search(r'[●⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] slow-stop\b', l))
+            other_row=next(i for i,l in enumerate(terminal.display) if re.search(r'[●⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] fast-other\b', l))
+            if not any(re.search(r'› [●⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] slow-stop\b', l) for l in terminal.display):
                 os.write(fd,b'\x1b[A' if slow_row<other_row else b'\x1b[B')
-                wait_view(fd,terminal,lambda text:'› ● slow-stop' in text)
+                wait_view(fd,terminal,lambda text:bool(re.search(r'› [●⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] slow-stop\b', text)))
             os.write(fd,b's');wait_view(fd,terminal,lambda text:'Stop this session' in text)
             os.write(fd,b'y')
             wait_view(fd,terminal,lambda text:'Stop this session' not in text and 'slow-stop' not in text and 'Stopping' in text and 'fast-other' in text)
@@ -152,11 +152,11 @@ def main():
             until(lambda:b'RAPID-FIRST-READY' in h.cli('logs',first).stdout and b'RAPID-SECOND-READY' in h.cli('logs',second).stdout)
             pid,fd=h.spawn_tty();terminal=Terminal()
             wait_view(fd,terminal,lambda text:'rapid-first' in text and 'rapid-second' in text)
-            first_row=next(i for i,l in enumerate(terminal.display) if '● rapid-first' in l)
-            second_row=next(i for i,l in enumerate(terminal.display) if '● rapid-second' in l)
-            if not any('› ● rapid-first' in l for l in terminal.display):
+            first_row=next(i for i,l in enumerate(terminal.display) if re.search(r'[●⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] rapid-first\b', l))
+            second_row=next(i for i,l in enumerate(terminal.display) if re.search(r'[●⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] rapid-second\b', l))
+            if not any(re.search(r'› [●⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] rapid-first\b', l) for l in terminal.display):
                 os.write(fd,b'\x1b[A' if first_row<second_row else b'\x1b[B')
-                wait_view(fd,terminal,lambda text:'› ● rapid-first' in text)
+                wait_view(fd,terminal,lambda text:bool(re.search(r'› [●⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] rapid-first\b', text)))
             to_second=b'\x1b[B' if first_row<second_row else b'\x1b[A'
             to_first=b'\x1b[A' if first_row<second_row else b'\x1b[B'
             os.write(fd,b'\r')
@@ -171,10 +171,10 @@ def main():
             wait_view(fd,terminal,lambda text:'RAPID-FIRST-READY' in text)
             # 3) Coalesced Ctrl+Q + arrow without Enter lands on rapid-second and stays there after async refresh.
             os.write(fd,b'\x11'+to_second)
-            wait_view(fd,terminal,lambda text:'› ● rapid-second' in text)
+            wait_view(fd,terminal,lambda text:bool(re.search(r'› [●⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] rapid-second\b', text)))
             time.sleep(0.3)
             terminal.feed(drain(fd,.1))
-            assert any('› ● rapid-second' in l for l in terminal.display), 'async refresh snapped cursor away from rapid-second:\n'+'\n'.join(terminal.display)
+            assert any(re.search(r'› [●⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] rapid-second\b', l) for l in terminal.display), 'async refresh snapped cursor away from rapid-second:\n'+'\n'.join(terminal.display)
             os.write(fd,b'q');drain(fd);assert h.join(pid)==0
             h.cli('stop',first);h.cli('stop',second)
             print('PASS TaskDock/version, single-line arrow selection, short ID, sampled child CPU/RSS, tab filtering, F1/? help, F5 refresh, three-tab navigation/settings editor, one-line shortcuts, five languages, no metrics explanation, saved retention policy and default tab')

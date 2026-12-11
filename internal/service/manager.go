@@ -206,10 +206,12 @@ func (m *Manager) CreateWindow(ctx context.Context, name, windowName string, arg
 	if err != nil {
 		return task.Record{}, err
 	}
-	if name == "" {
-		name = "task-" + string(id[:8])
+	now := time.Now()
+	autoName := name == ""
+	if autoName {
+		name = now.Local().Format("20060102-150405")
 	}
-	spec := task.Spec{SchemaVersion: 1, ID: id, Name: name, WindowName: windowName, Command: argv, Dir: dir, Size: size, CaptureInitial: capture, CreatedAt: time.Now().UTC()}
+	spec := task.Spec{SchemaVersion: 1, ID: id, Name: name, WindowName: windowName, Command: argv, Dir: dir, Size: size, CaptureInitial: capture, CreatedAt: now.UTC()}
 	if err := spec.Validate(); err != nil {
 		return task.Record{}, err
 	}
@@ -227,6 +229,11 @@ func (m *Manager) CreateWindow(ctx context.Context, name, windowName string, arg
 	}
 	for _, r := range records {
 		if activeRecord(r) && r.Spec.Name == name {
+			if autoName {
+				name = SuggestedName(records, name, "")
+				spec.Name = name
+				break
+			}
 			// Preserve the exact name match for new -A, even when the name
 			// is also the full ID or ID prefix of another task.
 			return r, &NameConflictError{Name: name, Suggestion: SuggestedName(records, name, "")}

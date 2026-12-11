@@ -172,3 +172,36 @@ func TestTerminalControlStringsAndED2(t *testing.T) {
 		t.Fatal("expected ED 3 to invoke onClearScrollback")
 	}
 }
+
+func TestTerminalPreservesOSC8HyperlinksAcrossWrapAndReflow(t *testing.T) {
+	longURL := "https://accounts.google.com/o/oauth2/v2/auth?client_id=1234567890&redirect_uri=http://localhost:8080/callback&response_type=code&scope=openid%20email"
+	term := NewTerminal(40, 8, nil, nil, nil)
+	term.Write([]byte("\x1b]8;id=login;" + longURL + "\x1b\\" + longURL + "\x1b]8;;\x1b\\\r\nplain"))
+
+	r0 := term.RenderMainRow(0)
+	r1 := term.RenderMainRow(1)
+	if !r0.Wrapped || !strings.Contains(r0.Text, "\x1b]8;id=login;"+longURL+"\x1b\\") || !strings.HasSuffix(r0.Text, "\x1b]8;;\x1b\\") {
+		t.Fatalf("row 0 lost OSC 8 hyperlink or wrap: %+v", r0)
+	}
+	if !strings.Contains(r1.Text, "\x1b]8;id=login;"+longURL+"\x1b\\") {
+		t.Fatalf("row 1 continuation lost OSC 8 hyperlink: %+v", r1)
+	}
+	// Plain line after closing OSC 8 must not carry the link.
+	for y := 0; y < 8; y++ {
+		row := term.RenderMainRow(y)
+		if strings.Contains(row.Text, "plain") && strings.Contains(row.Text, "\x1b]8;") {
+			t.Fatalf("plain line leaked OSC 8 hyperlink: %q", row.Text)
+		}
+	}
+
+	// Widening reflows the linked URL onto a single continuous row preserving OSC 8.
+	term.Resize(200, 8)
+	wide := term.RenderMainRow(0)
+	if wide.Wrapped {
+		t.Fatalf("widened URL should no longer wrap: %+v", wide)
+	}
+	want := "\x1b]8;id=login;" + longURL + "\x1b\\" + longURL + "\x1b]8;;\x1b\\"
+	if wide.Text != want {
+		t.Fatalf("widened OSC 8 row mismatch:\ngot:  %q\nwant: %q", wide.Text, want)
+	}
+}

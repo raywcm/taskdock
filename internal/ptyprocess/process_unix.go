@@ -174,6 +174,7 @@ __tdock_prompt() {
   fi
   __TDOCK_PREFIX="[$n] "
   PS1="${__TDOCK_PREFIX}${PS1}"
+  printf '\033]7;file://%s%s\007' "${HOSTNAME:-localhost}" "$PWD"
 }
 if [ -z "${TDOCK_NO_PROMPT:-}" ]; then
   PROMPT_COMMAND="${PROMPT_COMMAND:+$PROMPT_COMMAND;}__tdock_prompt"
@@ -218,6 +219,7 @@ __tdock_precmd() {
   fi
   __TDOCK_PREFIX="[$n] "
   PROMPT="${__TDOCK_PREFIX}${PROMPT}"
+  printf '\033]7;file://%s%s\007' "${HOST:-localhost}" "$PWD"
 }
 if [ -z "${TDOCK_NO_PROMPT:-}" ]; then
   autoload -Uz add-zsh-hook

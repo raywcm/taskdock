@@ -155,7 +155,15 @@
     "plugin_preview_hint": "Enter controlar · ←/→ pestañas · q salir",
     "plugin_control_hint": "Controlando complemento · Esc salir del control",
     "plugin_loading": "Iniciando complemento…",
-    "plugin_unavailable": "Complemento no disponible"
+    "plugin_unavailable": "Complemento no disponible",
+    "status_col": "Estado",
+    "command_col": "Comando",
+    "dir_col": "Dir",
+    "activity_active": "Activo",
+    "activity_idle": "Espera",
+    "activity_alert": "Alerta",
+    "help_scroll_preview": "Desplazar vista previa",
+    "show_tmux": "Sesiones tmux"
   },
   "cli": {
     "disconnect existing controllers and take control": "desconectar a los controladores y tomar el control",

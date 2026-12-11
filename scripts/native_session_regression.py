@@ -7,6 +7,7 @@ import json
 import os
 import pathlib
 import re
+import select
 import shutil
 import signal
 import struct
@@ -542,10 +543,19 @@ def check_tui_two_phase_viewport_first_and_backfill(h):
 
     tui_pid, tui_fd = h.spawn_tty()
     tui_term = Terminal()
-    # Answer the startup DECRQM ?2026$p + DA1 probe immediately.
-    probe_raw = wait_output(tui_fd, b"\x1b[?2026$p\x1b[c", timeout=5)
-    tui_term.feed(probe_raw)
+    # Answer the startup DECRQM ?2026$p + DA1 probe immediately (without
+    # wait_output's 50ms post-match drain) so slow CI runners never miss the
+    # 80ms startup probe window.
+    probe_raw = bytearray()
+    probe_deadline = time.monotonic() + 5.0
+    while b"\x1b[?2026$p\x1b[c" not in probe_raw:
+        rem = probe_deadline - time.monotonic()
+        assert rem > 0, f"timed out waiting for ?2026 probe: {bytes(probe_raw)!r}"
+        rlist, _, _ = select.select([tui_fd], [], [], min(0.05, rem))
+        if rlist:
+            probe_raw += os.read(tui_fd, 4096)
     os.write(tui_fd, b"\x1b[?2026;2$y\x1b[?62;22c")
+    tui_term.feed(bytes(probe_raw))
     wait_view(tui_fd, tui_term, lambda s: "two-phase-sess" in s and "Memory" in s)
 
     # Enter two-phase-sess: phase 1 (viewport closest to live output, ending in
@@ -553,11 +563,16 @@ def check_tui_two_phase_viewport_first_and_backfill(h):
     # + second TWO-PHASE-PROMPT>.
     os.write(tui_fd, b"\r")
     raw = wait_output(tui_fd, b"HIST-001", timeout=5)
-    while raw.count(b"TWO-PHASE-PROMPT>") < 2:
-        raw += drain(tui_fd, 0.05)
-
     idx_bridge = raw.find(b"\x1b[?2026h\x1b[?1049l")
-    idx_p1_prompt = raw.find(b"TWO-PHASE-PROMPT>")
+    assert idx_bridge >= 0, f"missing ?2026 exit bridge in output: {raw[:200]!r}"
+    p2_deadline = time.monotonic() + 5.0
+    while raw[idx_bridge:].count(b"TWO-PHASE-PROMPT>") < 2 and time.monotonic() < p2_deadline:
+        raw += drain(tui_fd, 0.05)
+    assert raw[idx_bridge:].count(b"TWO-PHASE-PROMPT>") >= 2, (
+        f"missing phase 2 prompt: count={raw[idx_bridge:].count(b'TWO-PHASE-PROMPT>')}"
+    )
+
+    idx_p1_prompt = raw.find(b"TWO-PHASE-PROMPT>", idx_bridge)
     idx_p1_end = raw.find(b"\x1b[?2026l", idx_p1_prompt)
     idx_p2_banner = raw.find(b"Ctrl+Q or F12 to detach", idx_p1_end)
     idx_hist001 = raw.find(b"HIST-001", idx_p2_banner)
@@ -566,7 +581,7 @@ def check_tui_two_phase_viewport_first_and_backfill(h):
         idx_bridge >= 0
         and idx_bridge < idx_p1_prompt < idx_p1_end < idx_p2_banner < idx_hist001 < idx_p2_prompt
     ), (idx_bridge, idx_p1_prompt, idx_p1_end, idx_p2_banner, idx_hist001, idx_p2_prompt)
-    assert b"HIST-001" not in raw[:idx_p1_end], "phase 1 unexpectedly included old scrollback"
+    assert b"HIST-001" not in raw[idx_bridge:idx_p1_end], "phase 1 unexpectedly included old scrollback"
     tui_term.feed(raw)
     assert "TWO-PHASE-PROMPT>" in "\n".join(tui_term.main.display)
 
@@ -652,11 +667,11 @@ def check_browse_live_preview_without_resize(h):
     pid, fd = h.spawn_tty(size=(40, 100))
     term = Terminal(100, 40)
     try:
-        wait_view(fd, term, lambda s: "browse-live" in s and "━━ browse-live ━" in s and "BROWSE-INIT-1" in s)
+        wait_view(fd, term, lambda s: "browse-live" in s and bool(re.search(r"━━ [●⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] browse-live · ", s)) and "BROWSE-INIT-1" in s)
         assert "read-only" not in "\n".join(term.display)
 
         # Verify Sessions uses golden-ratio lower split (divider sits near row ~18 of 40).
-        div_row = next(i for i, line in enumerate(term.display) if "━━ browse-live ━" in line)
+        div_row = next(i for i, line in enumerate(term.display) if re.search(r"━━ [●⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] browse-live · ", line))
         assert 14 <= div_row <= 22, f"unexpected golden-ratio divider row {div_row} in 40-row terminal"
 
         # Trigger new PTY output while staying on Sessions: live push appears immediately without resizing PTY.
@@ -717,7 +732,7 @@ def check_plugin_tab_live_preview_and_handoff(h):
         # Settings can disable the plugin and remove its tab.
         os.write(fd, b",")
         wait_view(fd, term, lambda s: "Plugin · Monitor" in s, timeout=3)
-        os.write(fd, b"\x1b[B" * 7 + b"\x1b[C\r")
+        os.write(fd, b"\x1b[B" * 8 + b"\x1b[C\r")
         wait_view(fd, term, lambda s: "Settings saved" in s and "Monitor" not in term.display[2], timeout=3)
         os.write(fd, b"q")
         assert h.join(pid) == 0
@@ -725,6 +740,85 @@ def check_plugin_tab_live_preview_and_handoff(h):
         manifest.unlink(missing_ok=True)
         h.cli("settings", "set", "plugin:demo", "on")
     print("PASS Tab Plugin renders live full-width preview, controls in-place with Enter/Esc, and toggles in Settings", flush=True)
+
+
+def check_auto_name_alert_preview_scroll_and_plugin_cli(h):
+    """Auto-generated session names use timestamps, detached bell sets/clears alert_at,
+    '[' / ']' scrolls the read-only preview pane, and 'tdock plugin add/ls/rm' works."""
+    # 1. Auto-generated timestamp session name + rapid same-second dedup.
+    r1 = json.loads(h.cli("new", "--json", "--", "/bin/sh", "-c", "sleep 30").stdout)
+    r2 = json.loads(h.cli("new", "--json", "--", "/bin/sh", "-c", "sleep 30").stdout)
+    try:
+        name1, name2 = r1["spec"]["name"], r2["spec"]["name"]
+        assert re.fullmatch(r"\d{8}-\d{6}(-\d+)?", name1), f"expected timestamp auto-name, got {name1!r}"
+        assert re.fullmatch(r"\d{8}-\d{6}(-\d+)?", name2), f"expected timestamp auto-name, got {name2!r}"
+        assert name1 != name2, f"auto-names collided: {name1!r}"
+    finally:
+        h.cli("stop", r1["spec"]["id"])
+        h.cli("stop", r2["spec"]["id"])
+        h.cli("delete", r1["spec"]["id"])
+        h.cli("delete", r2["spec"]["id"])
+
+    # 2. Detached session emitting 40 lines + standalone BEL sets alert_at and scrolls in preview.
+    alert_script = (
+        "import sys, time\n"
+        "for i in range(1, 41):\n"
+        "    print(f'SCROLL-LINE-{i:02d}', flush=True)\n"
+        "sys.stdout.write('\\a')\n"
+        "sys.stdout.flush()\n"
+        "time.sleep(30)\n"
+    )
+    h.cli("new", "-ds", "bell-scroll", "--", sys.executable, "-c", alert_script)
+    try:
+        until(
+            lambda: any(
+                item["spec"]["name"] == "bell-scroll"
+                and item.get("runtime", {}).get("alert_at")
+                and item.get("runtime", {}).get("last_output_at")
+                for item in json.loads(h.cli("ls", "--json").stdout)
+            ),
+            5,
+        )
+        # Wide TUI shows ★ alert icon, Command/Dir columns (no Status column), divider metadata, and '[' / ']' scrolls preview.
+        pid, fd = h.spawn_tty(size=(24, 140))
+        term = Terminal(140, 24)
+        wait_view(
+            fd,
+            term,
+            lambda s: "★ bell-scroll" in s and "Command" in s and "━━ ★ bell-scroll · " in s and "SCROLL-LINE-40" in s,
+            timeout=5,
+        )
+        os.write(fd, b"[")
+        wait_view(fd, term, lambda s: "· ↑" in s and "SCROLL-LINE-40" not in s, timeout=3)
+        os.write(fd, b"]")
+        wait_view(fd, term, lambda s: "· ↑" not in s and "SCROLL-LINE-40" in s, timeout=3)
+        # Esc on main Sessions list must NOT quit TaskDock.
+        os.write(fd, b"\x1b")
+        time.sleep(0.15)
+        term.feed(drain(fd, 0.05))
+        assert "bell-scroll" in "\n".join(term.display), "Esc unexpectedly quit TaskDock"
+        os.write(fd, b"q")
+        assert h.join(pid) == 0
+
+        # Attaching clears alert_at.
+        apid, afd = h.spawn_tty("attach", "bell-scroll", size=(24, 80))
+        wait_output(afd, b"SCROLL-LINE-40", timeout=5)
+        os.write(afd, b"\x11")
+        assert h.join(apid) == 0
+        items = [x for x in json.loads(h.cli("ls", "--json").stdout) if x["spec"]["name"] == "bell-scroll"]
+        assert items and not items[0].get("runtime", {}).get("alert_at"), f"attach did not clear alert_at: {items}"
+    finally:
+        h.cli("stop", "bell-scroll")
+        h.cli("delete", "bell-scroll")
+
+    # 3. tdock plugin add / ls / rm CLI round-trip.
+    add_res = h.cli("plugin", "add", "cli-demo", "--title", "Demo", "--zh", "演示", "--keep-alive", "--", "/bin/sh", "-c", "true")
+    assert add_res.returncode == 0, add_res.stderr
+    ls_json = json.loads(h.cli("plugin", "ls", "--json").stdout)
+    assert any(p["id"] == "cli-demo" and p.get("keep_alive") and p.get("available") for p in ls_json), ls_json
+    rm_res = h.cli("plugin", "rm", "cli-demo")
+    assert rm_res.returncode == 0, rm_res.stderr
+    print("PASS timestamp auto-names, bell alert badge, preview scroll '['/']', and plugin CLI", flush=True)
 
 
 def main():
@@ -746,6 +840,7 @@ def main():
             check_tui_two_phase_viewport_first_and_backfill(h)
             check_browse_live_preview_without_resize(h)
             check_plugin_tab_live_preview_and_handoff(h)
+            check_auto_name_alert_preview_scroll_and_plugin_cli(h)
         finally:
             h.cleanup()
 

@@ -28,6 +28,24 @@ type pluginFrame struct {
 	ok    bool
 }
 
+type keptPlugin struct {
+	session service.PluginSession
+	cancel  context.CancelFunc
+	ch      <-chan protocol.PreviewMessage
+	cols    int
+	rows    int
+	mode    string
+}
+
+func (m model) pluginByID(id string) (config.Plugin, bool) {
+	for _, p := range m.allPlugins {
+		if p.ID == id {
+			return p, true
+		}
+	}
+	return config.Plugin{}, false
+}
+
 func (m model) activePlugins() []config.Plugin {
 	if len(m.allPlugins) == 0 {
 		return nil
@@ -99,11 +117,85 @@ func (m *model) stopPluginSession() {
 	m.pluginGen++
 }
 
+func (m *model) closeAllKeptPlugins() {
+	for id, kept := range m.keptPlugins {
+		if kept != nil {
+			if kept.session != nil {
+				_ = kept.session.Close()
+			}
+			if kept.cancel != nil {
+				kept.cancel()
+			}
+		}
+		delete(m.keptPlugins, id)
+	}
+}
+
+func (m *model) pruneKeptPlugins() {
+	for id, kept := range m.keptPlugins {
+		if m.settings.PluginEnabled(id) {
+			continue
+		}
+		if kept != nil {
+			if kept.session != nil {
+				_ = kept.session.Close()
+			}
+			if kept.cancel != nil {
+				kept.cancel()
+			}
+		}
+		delete(m.keptPlugins, id)
+	}
+}
+
+func (m *model) stashOrStopPluginSession() {
+	if m.pluginID != "" && m.pluginSession != nil && m.pluginCancel != nil && !m.quitting {
+		if p, ok := m.pluginByID(m.pluginID); ok && p.KeepAlive && m.settings.PluginEnabled(p.ID) {
+			if m.keptPlugins == nil {
+				m.keptPlugins = make(map[string]*keptPlugin)
+			}
+			if prev, exists := m.keptPlugins[p.ID]; exists && prev != nil {
+				if prev.session != nil {
+					_ = prev.session.Close()
+				}
+				if prev.cancel != nil {
+					prev.cancel()
+				}
+			}
+			m.keptPlugins[p.ID] = &keptPlugin{
+				session: m.pluginSession,
+				cancel:  m.pluginCancel,
+				ch:      m.pluginCh,
+				cols:    m.pluginCols,
+				rows:    m.pluginRows,
+				mode:    m.pluginMode,
+			}
+			m.pluginSession = nil
+			m.pluginCancel = nil
+			m.pluginCh = nil
+			m.pluginID = ""
+			m.pluginCols = 0
+			m.pluginRows = 0
+			m.pluginMode = ""
+			m.pluginFocused = false
+			m.pluginLoading = false
+			m.pluginErr = nil
+			m.pluginGen++
+			return
+		}
+	}
+	m.stopPluginSession()
+}
+
 func (m *model) reconcilePluginSession() tea.Cmd {
 	plugin, ok := m.currentPlugin()
 	if !ok || m.quitting || m.mode == "help" || m.mode == "search" {
 		if m.pluginSession != nil || m.pluginCancel != nil || m.pluginID != "" {
-			m.stopPluginSession()
+			if m.quitting {
+				m.stopPluginSession()
+			} else {
+				m.stashOrStopPluginSession()
+			}
 		}
 		return nil
 	}
@@ -112,7 +204,7 @@ func (m *model) reconcilePluginSession() tea.Cmd {
 	colorMode := m.palette().colorMode
 	if rows <= 0 {
 		if m.pluginSession != nil || m.pluginCancel != nil || m.pluginID != "" {
-			m.stopPluginSession()
+			m.stashOrStopPluginSession()
 		}
 		return nil
 	}
@@ -132,14 +224,47 @@ func (m *model) reconcilePluginSession() tea.Cmd {
 		return nil
 	}
 
-	if m.pluginSession != nil {
-		_ = m.pluginSession.Close()
-		m.pluginSession = nil
+	if m.pluginSession != nil || m.pluginCancel != nil || m.pluginID != "" {
+		if m.pluginID == plugin.ID && m.pluginMode != colorMode {
+			m.stopPluginSession()
+		} else {
+			m.stashOrStopPluginSession()
+		}
 	}
-	if m.pluginCancel != nil {
-		m.pluginCancel()
-		m.pluginCancel = nil
+
+	// Resume a keep-alive session instantly when returning to its tab.
+	if kept, ok := m.keptPlugins[plugin.ID]; ok && kept != nil {
+		delete(m.keptPlugins, plugin.ID)
+		if kept.mode == colorMode && kept.session != nil && kept.cancel != nil {
+			m.pluginGen++
+			m.pluginID = plugin.ID
+			m.pluginSession = kept.session
+			m.pluginCancel = kept.cancel
+			m.pluginCh = kept.ch
+			m.pluginCols = cols
+			m.pluginRows = rows
+			m.pluginMode = colorMode
+			m.pluginLoading = false
+			m.pluginErr = nil
+			waitCmd := waitPluginFrame(m.pluginGen, plugin.ID, m.pluginCh)
+			if kept.cols != cols || kept.rows != rows {
+				sess := kept.session
+				resizeCmd := func() tea.Msg {
+					_ = sess.Resize(cols, rows)
+					return nil
+				}
+				return tea.Batch(waitCmd, resizeCmd)
+			}
+			return waitCmd
+		}
+		if kept.session != nil {
+			_ = kept.session.Close()
+		}
+		if kept.cancel != nil {
+			kept.cancel()
+		}
 	}
+
 	m.pluginCh = nil
 	m.pluginGen++
 	m.pluginID = plugin.ID
@@ -331,4 +456,74 @@ func encodeKeyPress(msg tea.KeyPressMsg) []byte {
 		return append([]byte(nil), buf[:n]...)
 	}
 	return nil
+}
+
+// encodeMouseMsg translates a Bubble Tea v2 MouseMsg into an SGR 1006 mouse
+// escape sequence relative to the plugin viewport (starting at screen row topOffset).
+func encodeMouseMsg(msg tea.MouseMsg, topOffset, bodyHeight, width int) []byte {
+	mouse := msg.Mouse()
+	row := mouse.Y - topOffset + 1
+	col := mouse.X + 1
+	if row < 1 || row > bodyHeight || col < 1 || col > width {
+		return nil
+	}
+	mods := 0
+	if mouse.Mod&tea.ModShift != 0 {
+		mods |= 4
+	}
+	if mouse.Mod&tea.ModAlt != 0 {
+		mods |= 8
+	}
+	if mouse.Mod&tea.ModCtrl != 0 {
+		mods |= 16
+	}
+	buttonCode := func(btn tea.MouseButton) (int, bool) {
+		switch btn {
+		case ansi.MouseLeft:
+			return 0, true
+		case ansi.MouseMiddle:
+			return 1, true
+		case ansi.MouseRight:
+			return 2, true
+		default:
+			return 0, false
+		}
+	}
+	switch msg.(type) {
+	case tea.MouseClickMsg:
+		cb, ok := buttonCode(mouse.Button)
+		if !ok {
+			return nil
+		}
+		return []byte(fmt.Sprintf("\x1b[<%d;%d;%dM", cb|mods, col, row))
+	case tea.MouseReleaseMsg:
+		cb, ok := buttonCode(mouse.Button)
+		if !ok {
+			cb = 0
+		}
+		return []byte(fmt.Sprintf("\x1b[<%d;%d;%dm", cb|mods, col, row))
+	case tea.MouseWheelMsg:
+		var cb int
+		switch mouse.Button {
+		case ansi.MouseWheelUp:
+			cb = 64
+		case ansi.MouseWheelDown:
+			cb = 65
+		case ansi.MouseWheelLeft:
+			cb = 66
+		case ansi.MouseWheelRight:
+			cb = 67
+		default:
+			return nil
+		}
+		return []byte(fmt.Sprintf("\x1b[<%d;%d;%dM", cb|mods, col, row))
+	case tea.MouseMotionMsg:
+		cb, ok := buttonCode(mouse.Button)
+		if !ok {
+			return nil
+		}
+		return []byte(fmt.Sprintf("\x1b[<%d;%d;%dM", (cb+32)|mods, col, row))
+	default:
+		return nil
+	}
 }

@@ -155,7 +155,15 @@
     "plugin_preview_hint": "Enter 操作 · ←/→ タブ · q 終了",
     "plugin_control_hint": "プラグイン操作中 · Esc 操作終了",
     "plugin_loading": "プラグインを起動中…",
-    "plugin_unavailable": "プラグインを開けません"
+    "plugin_unavailable": "プラグインを開けません",
+    "status_col": "状態",
+    "command_col": "コマンド",
+    "dir_col": "場所",
+    "activity_active": "出力中",
+    "activity_idle": "待機",
+    "activity_alert": "通知",
+    "help_scroll_preview": "プレビューを上下スクロール",
+    "show_tmux": "Tmux セッション"
   },
   "cli": {
     "disconnect existing controllers and take control": "既存の操作接続を切断して引き継ぐ",

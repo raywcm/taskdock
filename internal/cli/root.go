@@ -63,11 +63,13 @@ func NewRoot() *cobra.Command {
 			var conflict *task.Spec
 			var nameConflict *service.NameConflictError
 			var lastMain terminal.MainSessionCursor
+			var touchedMain bool
 			var pendingInput []byte
+			var suppressScrollArrowsUntil time.Time
 			// Keep the terminal in raw mode across TUI <-> attach transitions so
 			// rapid post-detach keystrokes are neither echoed nor translated by
 			// canonical mode (ICRNL would turn Enter '\r' into '\n' / Ctrl+J).
-			return terminal.WithRaw(input, func() error {
+			return terminal.WithRawPause(input, func(pause func(func() error) error) error {
 				syncOutput, probeUnread := terminal.ProbeSyncOutput(cmd.Context(), 80*time.Millisecond)
 				pendingInput = probeUnread
 				releaseSync := func(held bool) {
@@ -75,27 +77,39 @@ func NewRoot() *cobra.Command {
 						_, _ = io.WriteString(output, "\x1b[?2026l")
 					}
 				}
+				cleanupExit := func(held bool) {
+					releaseSync(held)
+					if touchedMain {
+						_ = terminal.ClearTerminal(output)
+					} else {
+						_ = terminal.ResetModesMain(output)
+					}
+				}
 				includeUserPlugins := stateDir == "" && os.Getenv("TDOCK_STATE_DIR") == "" && os.Getenv("MTASK_STATE_DIR") == ""
+				includeTmux := includeUserPlugins || os.Getenv("TDOCK_ENABLE_TMUX") == "1"
 				for {
 					action, err := tui.Run(cmd.Context(), manager, input, output, notice, tui.Options{
-						Plugins:      config.LoadPlugins(manager.Store.Root(), includeUserPlugins),
-						Version:      Version,
-						State:        viewState,
-						Conflict:     conflict,
-						NameConflict: nameConflict,
-						PendingInput: pendingInput,
-						SyncOutput:   syncOutput,
+						Plugins:                   config.LoadPlugins(manager.Store.Root(), includeUserPlugins),
+						Version:                   Version,
+						State:                     viewState,
+						Conflict:                  conflict,
+						NameConflict:              nameConflict,
+						PendingInput:              pendingInput,
+						SyncOutput:                syncOutput,
+						SuppressScrollArrowsUntil: suppressScrollArrowsUntil,
+						IncludeTmux:               includeTmux,
 					})
 					notice = nil
 					conflict = nil
 					nameConflict = nil
 					pendingInput = nil
+					suppressScrollArrowsUntil = time.Time{}
 					if err != nil {
-						releaseSync(action.SyncHeld)
+						cleanupExit(action.SyncHeld)
 						return err
 					}
 					if action.Kind == "" {
-						releaseSync(action.SyncHeld)
+						cleanupExit(action.SyncHeld)
 						return nil
 					}
 					viewState = action.State
@@ -115,9 +129,13 @@ func NewRoot() *cobra.Command {
 						}
 						res, err := terminal.AttachWithOptions(cmd.Context(), manager.Store.Root(), r, input, output, terminal.AttachOptions{Mode: action.Mode, NoStatus: noStatus, FromTUI: true, Resume: lastMain, SyncOutput: syncOutput, SyncHeld: action.SyncHeld, FullHistory: action.FullHistory})
 						if res.TouchedMain {
+							touchedMain = true
 							lastMain = res.MainCursor
 						}
 						pendingInput = res.UnreadInput
+						if res.RecentScroll {
+							suppressScrollArrowsUntil = time.Now().Add(400 * time.Millisecond)
+						}
 						if err != nil {
 							notice = fmt.Errorf("attach: %w", err)
 							var remote *ipc.RemoteError
@@ -125,6 +143,13 @@ func NewRoot() *cobra.Command {
 								spec := r.Spec
 								conflict = &spec
 							}
+						}
+					case "attach-tmux":
+						releaseSync(action.SyncHeld)
+						if err := pause(func() error {
+							return terminal.AttachTmux(cmd.Context(), action.Name, input, output)
+						}); err != nil {
+							notice = fmt.Errorf("tmux: %w", err)
 						}
 					case "new":
 						shell := defaultShell()
@@ -145,6 +170,7 @@ func NewRoot() *cobra.Command {
 						var res terminal.AttachResult
 						res, notice = attachCreated(cmd.Context(), manager, r, input, output, noStatus, true, syncOutput, action.SyncHeld)
 						if res.TouchedMain {
+							touchedMain = true
 							lastMain = res.MainCursor
 						}
 						pendingInput = res.UnreadInput
@@ -465,7 +491,7 @@ func NewRoot() *cobra.Command {
 			return json.NewEncoder(cmd.OutOrStdout()).Encode(settings)
 		}
 		l := i18n.New(settings.Language)
-		_, err = fmt.Fprintf(cmd.OutOrStdout(), "TaskDock · %s\n%s: %s (%s)\n%s: %s\n%s: %ds\n%s: %t\n%s: %t\n%s: %s\n%s: %s\n%s: %s\n", l.Text("settings"), l.Text("language"), settings.Language, l.Language, l.Text("color_mode"), settings.ColorMode, l.Text("interval"), settings.RefreshSeconds, l.Text("resources"), settings.ShowResources, l.Text("show_preview"), settings.ShowPreview, l.Text("switch_limit"), config.FormatBurstLimit(settings.SwitchLimitKB), l.Text("burst_limit"), config.FormatBurstLimit(settings.BurstLimitKB), l.Text("default_tab"), settings.DefaultTab)
+		_, err = fmt.Fprintf(cmd.OutOrStdout(), "TaskDock · %s\n%s: %s (%s)\n%s: %s\n%s: %ds\n%s: %t\n%s: %t\n%s: %t\n%s: %s\n%s: %s\n%s: %s\n", l.Text("settings"), l.Text("language"), settings.Language, l.Language, l.Text("color_mode"), settings.ColorMode, l.Text("interval"), settings.RefreshSeconds, l.Text("resources"), settings.ShowResources, l.Text("show_preview"), settings.ShowPreview, l.Text("show_tmux"), settings.ShowTmux, l.Text("switch_limit"), config.FormatBurstLimit(settings.SwitchLimitKB), l.Text("burst_limit"), config.FormatBurstLimit(settings.BurstLimitKB), l.Text("default_tab"), settings.DefaultTab)
 		return err
 	}}
 	preferences.Flags().Bool("json", false, "print JSON")
@@ -487,6 +513,7 @@ func NewRoot() *cobra.Command {
 		return m.Store.SaveSettings(cmd.Context(), config.Defaults())
 	}})
 	root.AddCommand(preferences)
+	root.AddCommand(pluginCommand(&stateDir, openStore))
 	root.AddCommand(sendInputCommand(openStore))
 	configureLocalization(root, &stateDir)
 	return root

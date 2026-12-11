@@ -52,6 +52,8 @@ func (s *Sampler) Sample(ctx context.Context, records []task.Record) map[task.ID
 	for pid, p := range snapshot {
 		children[p.parent] = append(children[p.parent], pid)
 	}
+	fgPIDs := make(map[task.ID][2]int)
+	pidList := make([]int, 0, len(records)*2)
 	for _, r := range records {
 		if r.Runtime == nil || r.Health != "online" {
 			continue
@@ -65,6 +67,7 @@ func (s *Sampler) Sample(ctx context.Context, records []task.Record) map[task.ID
 		// The pane's controlling terminal names its foreground process group.
 		// Prefer the group leader; background jobs and their children never name the window.
 		sample.ForegroundCommand = root.command
+		fgPID := root.pid
 		seen := map[int]bool{}
 		pending := []int{root.pid}
 		for len(pending) > 0 {
@@ -80,6 +83,7 @@ func (s *Sampler) Sample(ctx context.Context, records []task.Record) map[task.ID
 			}
 			if p.pid == root.foreground && p.group == root.foreground {
 				sample.ForegroundCommand = p.command
+				fgPID = p.pid
 			}
 			sample.ProcessCount++
 			sample.MemoryBytes += p.memory
@@ -93,6 +97,23 @@ func (s *Sampler) Sample(ctx context.Context, records []task.Record) map[task.ID
 			sample.CPUPercent = 0
 		}
 		result[r.Spec.ID] = sample
+		fgPIDs[r.Spec.ID] = [2]int{fgPID, root.pid}
+		pidList = append(pidList, fgPID)
+		if fgPID != root.pid {
+			pidList = append(pidList, root.pid)
+		}
+	}
+	if len(pidList) > 0 {
+		cwds := processCWDs(ctx, pidList)
+		for id, pair := range fgPIDs {
+			sample := result[id]
+			if dir := cwds[pair[0]]; dir != "" {
+				sample.CurrentDir = dir
+			} else if dir := cwds[pair[1]]; dir != "" {
+				sample.CurrentDir = dir
+			}
+			result[id] = sample
+		}
 	}
 	s.previous = snapshot
 	s.at = now

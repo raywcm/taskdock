@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/raywcm/taskdock/internal/config"
 	"github.com/raywcm/taskdock/internal/daemon"
@@ -54,88 +55,108 @@ func NewRoot() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			size := terminal.CurrentSize(input)
 			var notice error
-			var viewState tui.State
+			viewState := tui.State{Width: int(size.Cols), Height: int(size.Rows)}
 			var conflict *task.Spec
 			var nameConflict *service.NameConflictError
 			var lastMain terminal.MainSessionCursor
-			for {
-				action, err := tui.Run(cmd.Context(), manager, input, output, notice, tui.Options{AgentctlPath: agentctlPath(), Version: Version, State: viewState, Conflict: conflict, NameConflict: nameConflict})
-				notice = nil
-				conflict = nil
-				nameConflict = nil
-				if err != nil {
-					return err
-				}
-				if action.Kind == "" {
-					return nil
-				}
-				viewState = action.State
-				switch action.Kind {
+			var pendingInput []byte
+			// Keep the terminal in raw mode across TUI <-> attach transitions so
+			// rapid post-detach keystrokes are neither echoed nor translated by
+			// canonical mode (ICRNL would turn Enter '\r' into '\n' / Ctrl+J).
+			return terminal.WithRaw(input, func() error {
+				for {
+					action, err := tui.Run(cmd.Context(), manager, input, output, notice, tui.Options{
+						AgentctlPath: agentctlPath(),
+						Version:      Version,
+						State:        viewState,
+						Conflict:     conflict,
+						NameConflict: nameConflict,
+						PendingInput: pendingInput,
+					})
+					notice = nil
+					conflict = nil
+					nameConflict = nil
+					pendingInput = nil
+					if err != nil {
+						return err
+					}
+					if action.Kind == "" {
+						return nil
+					}
+					viewState = action.State
+					switch action.Kind {
 
-				case "attach":
-					r, err := manager.Resolve(cmd.Context(), string(action.ID))
-					if err != nil {
-						notice = err
-						continue
-					}
-					if r.Runtime == nil {
-						notice = errors.New("task has not started")
-						continue
-					}
-					res, err := terminal.AttachWithOptions(cmd.Context(), manager.Store.Root(), r, input, output, terminal.AttachOptions{Mode: action.Mode, NoStatus: noStatus, FromTUI: true, Resume: lastMain})
-					if res.TouchedMain {
-						lastMain = res.MainCursor
-					}
-					if err != nil {
-						notice = fmt.Errorf("attach: %w", err)
-						var remote *ipc.RemoteError
-						if errors.As(err, &remote) && remote.Code == "busy" {
-							spec := r.Spec
-							conflict = &spec
+					case "attach":
+						r, err := manager.Resolve(cmd.Context(), string(action.ID))
+						if err != nil {
+							notice = err
+							continue
+						}
+						if r.Runtime == nil {
+							notice = errors.New("task has not started")
+							continue
+						}
+						res, err := terminal.AttachWithOptions(cmd.Context(), manager.Store.Root(), r, input, output, terminal.AttachOptions{Mode: action.Mode, NoStatus: noStatus, FromTUI: true, Resume: lastMain})
+						if res.TouchedMain {
+							lastMain = res.MainCursor
+						}
+						pendingInput = res.UnreadInput
+						if err != nil {
+							notice = fmt.Errorf("attach: %w", err)
+							var remote *ipc.RemoteError
+							if errors.As(err, &remote) && remote.Code == "busy" {
+								spec := r.Spec
+								conflict = &spec
+							}
+						}
+					case "new":
+						shell := defaultShell()
+						name := action.Name
+						r, err := manager.Create(cmd.Context(), name, []string{shell}, workingDir(), terminal.CurrentSize(input), true)
+						if err != nil {
+							notice = err
+							var collision *service.NameConflictError
+							if errors.As(err, &collision) {
+								nameConflict = collision
+							}
+							continue
+						}
+						viewState.Tab = "running"
+						viewState.Selected = r.Spec.ID
+						viewState.Tasks = append(slices.Clone(viewState.Tasks), r)
+						var res terminal.AttachResult
+						res, notice = attachCreated(cmd.Context(), manager, r, input, output, noStatus, true)
+						if res.TouchedMain {
+							lastMain = res.MainCursor
+						}
+						pendingInput = res.UnreadInput
+					case "agents":
+						executable := agentctlPath()
+						if executable == "" {
+							notice = errors.New("agentctl not found in PATH")
+							continue
+						}
+						r, err := manager.EnsureAgents(cmd.Context(), executable, terminal.CurrentSize(input))
+						if err != nil {
+							notice = err
+							continue
+						}
+						res, err := terminal.AttachWithOptions(cmd.Context(), manager.Store.Root(), r, input, output, terminal.AttachOptions{Mode: protocol.AttachShared, FromTUI: true, Resume: lastMain})
+						if res.TouchedMain {
+							lastMain = res.MainCursor
+						}
+						pendingInput = res.UnreadInput
+						if err != nil {
+							notice = fmt.Errorf("agents: %w", err)
 						}
 					}
-				case "new":
-					shell := defaultShell()
-					name := action.Name
-					r, err := manager.Create(cmd.Context(), name, []string{shell}, workingDir(), terminal.CurrentSize(input), true)
-					if err != nil {
-						notice = err
-						var collision *service.NameConflictError
-						if errors.As(err, &collision) {
-							nameConflict = collision
-						}
-						continue
-					}
-					viewState = tui.State{Tab: "running", Selected: r.Spec.ID}
-					var res terminal.AttachResult
-					res, notice = attachCreated(cmd.Context(), manager, r, input, output, noStatus, true)
-					if res.TouchedMain {
-						lastMain = res.MainCursor
-					}
-				case "agents":
-					executable := agentctlPath()
-					if executable == "" {
-						notice = errors.New("agentctl not found in PATH")
-						continue
-					}
-					r, err := manager.EnsureAgents(cmd.Context(), executable, terminal.CurrentSize(input))
-					if err != nil {
-						notice = err
-						continue
-					}
-					res, err := terminal.AttachWithOptions(cmd.Context(), manager.Store.Root(), r, input, output, terminal.AttachOptions{Mode: protocol.AttachShared, FromTUI: true, Resume: lastMain})
-					if res.TouchedMain {
-						lastMain = res.MainCursor
-					}
-					if err != nil {
-						notice = fmt.Errorf("agents: %w", err)
+					if cmd.Context().Err() != nil {
+						return cmd.Context().Err()
 					}
 				}
-				if cmd.Context().Err() != nil {
-					return cmd.Context().Err()
-				}
-			}
+			})
 		}}
 	root.SetIn(os.Stdin)
 	root.SetOut(os.Stdout)

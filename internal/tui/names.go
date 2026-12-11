@@ -11,7 +11,7 @@ func (m model) submitName(kind, name string) (tea.Model, tea.Cmd) {
 	m.nameKind = kind
 	if kind == "new" {
 		m.selected = Selection{Kind: "new", Name: name, State: m.state()}
-		return m, tea.Quit
+		return m.quit()
 	}
 	id := m.target
 	m.mode = ""

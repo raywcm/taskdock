@@ -319,3 +319,39 @@ func TestCtrlBDDetachesAndForwardsOthers(t *testing.T) {
 		t.Fatalf("ForwardDetach altered Ctrl+B d: out=%q done=%v", out, done)
 	}
 }
+
+func TestHasIncompleteEscape(t *testing.T) {
+	complete := []string{
+		"",
+		"j",
+		"\r",
+		"\x1b[B",
+		"\x1b[A\r",
+		"\x1b[1;2B",
+		"\x1b[113;5:3u",
+		"\x1bOB",
+		"\x1b\x1b[B",
+		"\x1b]11;rgb:0000/0000/0000\x07",
+		"\x1b]11;rgb:0000/0000/0000\x1b\\",
+	}
+	for _, s := range complete {
+		if HasIncompleteEscape([]byte(s)) {
+			t.Fatalf("expected complete sequence for %q", s)
+		}
+	}
+	incomplete := []string{
+		"\x1b",
+		"\x1b[",
+		"\x1b[1;",
+		"\x1bO",
+		"\x1b[B\x1b",
+		"\x1b[B\x1b[",
+		"\x1b\x1b",
+		"\x1b]11;rgb:0000",
+	}
+	for _, s := range incomplete {
+		if !HasIncompleteEscape([]byte(s)) {
+			t.Fatalf("expected incomplete sequence for %q", s)
+		}
+	}
+}

@@ -13,6 +13,7 @@ import (
 
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
+	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/raywcm/taskdock/internal/config"
 	"github.com/raywcm/taskdock/internal/i18n"
 	"github.com/raywcm/taskdock/internal/protocol"
@@ -46,8 +47,12 @@ type Backend interface {
 	SaveOrder(context.Context, []task.ID) error
 }
 type State struct {
-	Tab      string
-	Selected task.ID
+	Tab        string
+	Selected   task.ID
+	Tasks      []task.Record
+	Background color.Color
+	Width      int
+	Height     int
 }
 type Options struct {
 	AgentctlPath string
@@ -55,6 +60,7 @@ type Options struct {
 	State        State
 	Conflict     *task.Spec
 	NameConflict *service.NameConflictError
+	PendingInput []byte
 }
 type Selection struct {
 	Kind  string
@@ -122,6 +128,7 @@ type model struct {
 	cancelLoad                           context.CancelFunc
 	message                              string
 	background                           color.Color
+	initCmds                             []tea.Cmd
 }
 
 func newModel(ctx context.Context, catalog Backend, notice error, options Options) model {
@@ -139,7 +146,43 @@ func newModel(ctx context.Context, catalog Backend, notice error, options Option
 	inputStyle.Focused.Prompt = inputStyle.Focused.Text
 	inputStyle.Cursor.Color = nil
 	edit.SetStyles(inputStyle)
-	m := model{agentctlPath: options.AgentctlPath, ctx: ctx, catalog: catalog, input: edit, width: 80, height: 24, settings: settings, err: notice, version: options.Version, initial: options.State.Selected, now: time.Now()}
+	width, height := 80, 24
+	if options.State.Width > 0 && options.State.Height > 0 {
+		width, height = options.State.Width, options.State.Height
+	}
+	edit.SetWidth(max(4, min(68, width-6)-9))
+	m := model{
+		agentctlPath: options.AgentctlPath,
+		ctx:          ctx,
+		catalog:      catalog,
+		input:        edit,
+		width:        width,
+		height:       height,
+		settings:     settings,
+		err:          notice,
+		version:      options.Version,
+		initial:      options.State.Selected,
+		now:          time.Now(),
+		background:   options.State.Background,
+	}
+	if len(options.State.Tasks) > 0 {
+		m.tasks = slices.Clone(options.State.Tasks)
+		m.shortIDs = task.ShortIDs(m.tasks)
+		m.ready = true
+		if m.initial != "" {
+			rows := m.rows(tabRunning)
+			for i, r := range rows {
+				if r.Spec.ID == m.initial {
+					m.cursors[tabRunning] = i
+					m.initial = ""
+					break
+				}
+			}
+			if m.initial != "" {
+				m.cursors[tabRunning] = min(m.cursors[tabRunning], max(0, len(rows)-1))
+			}
+		}
+	}
 	tab := options.State.Tab
 	if tab == "" {
 		tab = settings.DefaultTab
@@ -172,7 +215,7 @@ func newModel(ctx context.Context, catalog Backend, notice error, options Option
 var connectionModes = [...]string{protocol.AttachTakeover, protocol.AttachReadOnly, protocol.AttachShared}
 
 func (m model) connectionSelection() Selection {
-	return Selection{Kind: "attach", ID: m.target, State: State{Tab: "running", Selected: m.target}, Mode: connectionModes[m.connectChoice]}
+	return Selection{Kind: "attach", ID: m.target, State: m.stateFor("running", m.target), Mode: connectionModes[m.connectChoice]}
 }
 func (m model) locale() i18n.Locale {
 	if m.mode == "settings" {
@@ -245,12 +288,35 @@ func (m model) current() (task.Record, bool) {
 	}
 	return rows[i], true
 }
-func (m model) state() State {
-	s := State{Tab: tabNames[m.tab]}
-	if r, ok := m.current(); ok {
-		s.Selected = r.Spec.ID
+func (m model) snapshotTasks() []task.Record {
+	if !m.ready {
+		return nil
 	}
-	return s
+	tasks := make([]task.Record, 0, len(m.tasks))
+	for _, r := range m.tasks {
+		if m.isStopping(r.Spec.ID) || m.isOptimisticallyStopped(r.Spec.ID) {
+			continue
+		}
+		tasks = append(tasks, r)
+	}
+	return tasks
+}
+func (m model) stateFor(tab string, selected task.ID) State {
+	return State{
+		Tab:        tab,
+		Selected:   selected,
+		Tasks:      m.snapshotTasks(),
+		Background: m.background,
+		Width:      m.width,
+		Height:     m.height,
+	}
+}
+func (m model) state() State {
+	var selected task.ID
+	if r, ok := m.current(); ok {
+		selected = r.Spec.ID
+	}
+	return m.stateFor(tabNames[m.tab], selected)
 }
 
 // selectTab cancels unsaved previews and keeps task-list cursors independent.
@@ -378,7 +444,13 @@ func preserveLocalOrder(incoming, local []task.Record) []task.Record {
 }
 func tickCmd() tea.Cmd { return tea.Tick(time.Second, func(t time.Time) tea.Msg { return tick(t) }) }
 func (m model) Init() tea.Cmd {
-	return tea.Batch(func() tea.Msg { return tick(time.Now()) }, tea.RequestBackgroundColor)
+	cmds := make([]tea.Cmd, 0, len(m.initCmds)+2)
+	cmds = append(cmds, func() tea.Msg { return tick(time.Now()) })
+	if m.background == nil {
+		cmds = append(cmds, tea.RequestBackgroundColor)
+	}
+	cmds = append(cmds, m.initCmds...)
+	return tea.Batch(cmds...)
 }
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	next, cmd := m.update(msg)
@@ -699,6 +771,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if !m.swapSelected(direction) {
 					return m, nil
 				}
+				m.initial = ""
 				m.orderGen++
 				m.err = nil
 				if m.moveInFlight {
@@ -713,6 +786,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "right", "l", "tab":
 				m.selectTab(m.tab + 1)
 			case "up", "k", "down", "j", "pgup", "pgdown", "home", "end":
+				m.initial = ""
 				m.cursors[m.tab] = scrollRow(k, m.cursors[m.tab], max(1, m.height-8), len(m.rows(m.tab))-1)
 				return m, nil
 			case "r", "f5":
@@ -898,6 +972,44 @@ func (m model) quit() (tea.Model, tea.Cmd) {
 	return m, tea.Quit
 }
 
+func decodePendingKeys(raw []byte) []tea.KeyPressMsg {
+	var dec uv.EventDecoder
+	var keys []tea.KeyPressMsg
+	for len(raw) > 0 {
+		n, ev := dec.Decode(raw)
+		if n <= 0 {
+			break
+		}
+		raw = raw[n:]
+		switch e := ev.(type) {
+		case uv.KeyPressEvent:
+			keys = append(keys, tea.KeyPressMsg(e))
+		case uv.MultiEvent:
+			for _, sub := range e {
+				if k, ok := sub.(uv.KeyPressEvent); ok {
+					keys = append(keys, tea.KeyPressMsg(k))
+				}
+			}
+		}
+	}
+	return keys
+}
+
+func (m *model) applyPendingInput(raw []byte) []tea.Cmd {
+	var cmds []tea.Cmd
+	for _, key := range decodePendingKeys(raw) {
+		next, cmd := m.Update(key)
+		*m = next.(model)
+		if cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+		if m.quitting {
+			break
+		}
+	}
+	return cmds
+}
+
 func Run(ctx context.Context, catalog Backend, input io.Reader, output io.Writer, notice error, options Options) (Selection, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -905,6 +1017,13 @@ func Run(ctx context.Context, catalog Backend, input io.Reader, output io.Writer
 		return Selection{}, nil
 	}
 	m := newModel(ctx, catalog, notice, options)
+	if len(options.PendingInput) > 0 {
+		pendingCmds := m.applyPendingInput(options.PendingInput)
+		if m.quitting && !m.moveInFlight && len(m.stopping) == 0 && !m.busy {
+			return m.selected, nil
+		}
+		m.initCmds = pendingCmds
+	}
 	// main owns process signals. Bridge cancellation into a graceful model quit
 	// instead of killing Bubble Tea's context: the killed path closes its input
 	// reader without joining it, and skips the final empty alternate-screen frame.

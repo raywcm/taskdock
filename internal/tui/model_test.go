@@ -950,3 +950,82 @@ func TestRefreshClearsTransientCatalogErrorOnly(t *testing.T) {
 		t.Fatalf("wrong status after recovery: %s", got)
 	}
 }
+
+func TestCachedStateAllowsImmediateNavigationBeforeLoad(t *testing.T) {
+	prev := readyModel(t)
+	prev.width, prev.height = 120, 40
+	prev.background = color.Black
+	f := prev.catalog.(*fakeBackend)
+	firstID := prev.tasks[0].Spec.ID
+	secondID := prev.tasks[1].Spec.ID
+
+	// Returning from detach carries the cached task list, terminal size, and background.
+	state := prev.state()
+	if state.Selected != firstID || len(state.Tasks) != len(prev.tasks) || state.Width != 120 || state.Height != 40 || state.Background != color.Black {
+		t.Fatalf("unexpected saved state: %+v", state)
+	}
+
+	m := newModel(context.Background(), f, nil, Options{Version: "0.2.0-test", State: state})
+	if !m.ready || m.cursors[tabRunning] != 0 || m.width != 120 || m.height != 40 || m.background != color.Black {
+		t.Fatalf("model did not restore cached state immediately: ready=%v cursor=%d size=%dx%d bg=%v", m.ready, m.cursors[tabRunning], m.width, m.height, m.background)
+	}
+	// Cached background avoids re-querying OSC 11 and flashing ClearScreen.
+	if batch, ok := m.Init()().(tea.BatchMsg); ok && len(batch) != 1 {
+		t.Fatalf("expected only tick cmd when background is cached, got %d cmds", len(batch))
+	}
+
+	// Move down immediately before the async refresh finishes.
+	next, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+	m = next.(model)
+	cur, ok := m.current()
+	if !ok || cur.Spec.ID != secondID {
+		t.Fatalf("expected cursor on second session before load, got %v (ok=%v)", cur.Spec.ID, ok)
+	}
+
+	// Async refresh arrives afterwards: cursor must stay on the user's new selection.
+	next, _ = m.Update(loaded{tasks: f.records, generation: m.generation})
+	m = next.(model)
+	cur, ok = m.current()
+	if !ok || cur.Spec.ID != secondID {
+		t.Fatalf("loaded snapped cursor back: got %v, want %v", cur.Spec.ID, secondID)
+	}
+}
+
+func TestPendingInputSwitchesSessionImmediately(t *testing.T) {
+	prev := readyModel(t)
+	f := prev.catalog.(*fakeBackend)
+	secondID := prev.tasks[1].Spec.ID
+	state := prev.state()
+
+	for _, raw := range [][]byte{
+		[]byte("\x1b[B\r"),              // CSI Down + Enter
+		[]byte("\x1b[113;5:3u\x1bOB\r"), // Kitty Ctrl+Q release + SS3 Down + Enter
+	} {
+		sel, err := Run(context.Background(), f, strings.NewReader(""), &strings.Builder{}, nil, Options{
+			Version:      "0.2.0-test",
+			State:        state,
+			PendingInput: raw,
+		})
+		if err != nil {
+			t.Fatalf("Run(%q) failed: %v", raw, err)
+		}
+		if sel.Kind != "attach" || sel.ID != secondID || sel.State.Selected != secondID {
+			t.Fatalf("Run(%q) selected %+v, want attach %v", raw, sel, secondID)
+		}
+	}
+}
+
+func TestPendingInputDownMovesCursorBeforeLiveInput(t *testing.T) {
+	prev := readyModel(t)
+	f := prev.catalog.(*fakeBackend)
+	secondID := prev.tasks[1].Spec.ID
+	m := newModel(context.Background(), f, nil, Options{Version: "0.2.0-test", State: prev.state()})
+	cmds := m.applyPendingInput([]byte("\x1b[B"))
+	if m.quitting || len(cmds) != 0 {
+		t.Fatalf("unexpected quit/cmds after Down: quitting=%v cmds=%d", m.quitting, len(cmds))
+	}
+	cur, ok := m.current()
+	if !ok || cur.Spec.ID != secondID {
+		t.Fatalf("cursor did not move to second session: got %v (ok=%v)", cur.Spec.ID, ok)
+	}
+}

@@ -145,8 +145,40 @@ def main():
             os.write(fd,b'\x11');wait_view(fd,terminal,lambda text:'fast-other' in text)
             os.write(fd,b'q');drain(fd);assert h.join(pid)==0
             h.cli('stop',other);h.finished(slow)
+            # Rapid Ctrl+Q + arrow + Enter switching (both coalesced in one write and sequential) must work reliably.
+            first=h.create('rapid-first',sys.executable,'-c','print("RAPID-FIRST-READY",flush=True); import sys; sys.stdin.read()')
+            second=h.create('rapid-second',sys.executable,'-c','print("RAPID-SECOND-READY",flush=True); import sys; sys.stdin.read()')
+            until(lambda:b'RAPID-FIRST-READY' in h.cli('logs',first).stdout and b'RAPID-SECOND-READY' in h.cli('logs',second).stdout)
+            pid,fd=h.spawn_tty();terminal=Terminal()
+            wait_view(fd,terminal,lambda text:'rapid-first' in text and 'rapid-second' in text)
+            first_row=next(i for i,l in enumerate(terminal.display) if '● rapid-first' in l)
+            second_row=next(i for i,l in enumerate(terminal.display) if '● rapid-second' in l)
+            if not any('rapid-first · ' in l for l in terminal.display):
+                os.write(fd,b'\x1b[A' if first_row<second_row else b'\x1b[B')
+                wait_view(fd,terminal,lambda text:'rapid-first · ' in text)
+            to_second=b'\x1b[B' if first_row<second_row else b'\x1b[A'
+            to_first=b'\x1b[A' if first_row<second_row else b'\x1b[B'
+            os.write(fd,b'\r')
+            wait_view(fd,terminal,lambda text:'RAPID-FIRST-READY' in text)
+            # 1) Single coalesced write: Ctrl+Q + arrow + Enter switches straight to rapid-second.
+            os.write(fd,b'\x11'+to_second+b'\r')
+            wait_view(fd,terminal,lambda text:'RAPID-SECOND-READY' in text)
+            # 2) Rapid sequential writes (5ms apart, faster than async list/resource reload) switch back to rapid-first.
+            os.write(fd,b'\x11');time.sleep(0.005)
+            os.write(fd,to_first);time.sleep(0.005)
+            os.write(fd,b'\r')
+            wait_view(fd,terminal,lambda text:'RAPID-FIRST-READY' in text)
+            # 3) Coalesced Ctrl+Q + arrow without Enter lands on rapid-second and stays there after async refresh.
+            os.write(fd,b'\x11'+to_second)
+            wait_view(fd,terminal,lambda text:'rapid-second · ' in text)
+            time.sleep(0.3)
+            terminal.feed(drain(fd,.1))
+            assert any('rapid-second · ' in l for l in terminal.display), 'async refresh snapped cursor away from rapid-second:\n'+'\n'.join(terminal.display)
+            os.write(fd,b'q');drain(fd);assert h.join(pid)==0
+            h.cli('stop',first);h.cli('stop',second)
             print('PASS TaskDock/version, single-line arrow selection, short ID, sampled child CPU/RSS, tab filtering, F1/? help, F5 refresh, three-tab navigation/settings editor, one-line shortcuts, five languages, no metrics explanation, saved retention policy and default tab')
             print('PASS five-language stop confirmation with name/ID, Enter cancellation protects process, explicit y stops, and stop does not block other tasks')
+            print('PASS rapid Ctrl+Q + arrow + Enter switching works for both coalesced and fast sequential keystrokes')
         finally:h.cleanup()
 
 if __name__=='__main__':main()

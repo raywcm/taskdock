@@ -291,5 +291,69 @@ func (d *EscapeDecoder) EscapeTimeout() time.Duration {
 	return 50 * time.Millisecond
 }
 
+// HasIncompleteEscape reports whether b ends with an unfinished ANSI escape
+// sequence (bare ESC, CSI, SS3, or OSC) whose remaining bytes may still be in
+// flight on the terminal descriptor.
+func HasIncompleteEscape(b []byte) bool {
+	i := 0
+	for i < len(b) {
+		if b[i] != 0x1b {
+			i++
+			continue
+		}
+		if i+1 >= len(b) {
+			return true
+		}
+		switch b[i+1] {
+		case 0x1b:
+			i++
+		case '[':
+			j := i + 2
+			for j < len(b) && b[j] >= 0x20 && b[j] <= 0x3f && j-i < inputEscapeLimit {
+				j++
+			}
+			if j >= len(b) {
+				return true
+			}
+			if b[j] >= 0x40 && b[j] <= 0x7e {
+				i = j + 1
+			} else {
+				i = j
+			}
+		case 'O':
+			j := i + 2
+			for j < len(b) && b[j] >= '0' && b[j] <= '9' && j-i < inputEscapeLimit {
+				j++
+			}
+			if j >= len(b) {
+				return true
+			}
+			i = j + 1
+		case ']':
+			j := i + 2
+			terminated := false
+			for j < len(b) && j-i < 512 {
+				if b[j] == 0x07 {
+					i = j + 1
+					terminated = true
+					break
+				}
+				if b[j] == 0x1b && j+1 < len(b) && b[j+1] == '\\' {
+					i = j + 2
+					terminated = true
+					break
+				}
+				j++
+			}
+			if !terminated {
+				return j-i < 512
+			}
+		default:
+			i += 2
+		}
+	}
+	return false
+}
+
 // FlushEscape forwards a standalone Esc or truncated escape sequence.
 func (d *EscapeDecoder) FlushEscape() []byte { return d.flushEscape() }

@@ -45,6 +45,7 @@ type AttachResult struct {
 	ExitCode    int
 	TouchedMain bool
 	MainCursor  MainSessionCursor
+	UnreadInput []byte
 
 	submittedInput bool
 }
@@ -296,7 +297,11 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 						submittedInput = submittedInput || bytes.ContainsAny(data, "\r\n")
 					}
 					if detach {
-						events <- event{result: AttachResult{Detached: true}}
+						var rem []byte
+						if options.FromTUI && len(decoder.Remaining) > 0 {
+							rem = completeTrailingEscape(attachCtx, fd, slices.Clone(decoder.Remaining), 50*time.Millisecond)
+						}
+						events <- event{result: AttachResult{Detached: true, UnreadInput: rem}}
 						return
 					}
 				}
@@ -579,6 +584,24 @@ func (t *altScreenTracker) Active() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.active
+}
+
+func completeTrailingEscape(ctx context.Context, fd int, rem []byte, timeout time.Duration) []byte {
+	if !HasIncompleteEscape(rem) {
+		return rem
+	}
+	deadline := time.Now().Add(timeout)
+	var extra [64]byte
+	for HasIncompleteEscape(rem) && len(rem) < 512 {
+		n, err := readTTYUntil(ctx, fd, extra[:], deadline)
+		if n > 0 {
+			rem = append(rem, extra[:n]...)
+		}
+		if err != nil {
+			break
+		}
+	}
+	return rem
 }
 
 // Bounded native waits allow cancellation without closing the descriptor

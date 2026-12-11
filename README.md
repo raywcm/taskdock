@@ -49,7 +49,7 @@ curl -fsSL https://github.com/raywcm/taskdock/releases/latest/download/install.s
 Installs to `~/.local/bin` (add it to `PATH`) with SHA-256 verification on Linux
 and macOS (`amd64`/`arm64`). Running tasks stay alive across upgrades. Archives
 and Deb/RPM packages are on the [releases](https://github.com/raywcm/taskdock/releases)
-page; see [installation options](docs/installation.md) for custom prefixes or versions.
+page; see [docs/usage.md](docs/usage.md#install-and-packages) for custom prefixes or versions.
 
 ### Build from source
 
@@ -141,9 +141,7 @@ mouse input into the tool, and `Esc` to return to the tab bar.
 
 ## Docs
 
-- [Usage](docs/usage.md) · [Compatibility](docs/compatibility.md)
-- [Installation](docs/installation.md) · [Testing](docs/stability.md)
-- [Architecture](docs/architecture.md) · [Protocol](docs/protocol.md)
-- [Language packs](docs/i18n.md) · [Roadmap](docs/roadmap.md)
+- [Usage](docs/usage.md): CLI reference, keys, tmux, settings, plugins, install, and recovery
+- [Architecture](docs/architecture.md): broker design, shadow screen, protocol v1, testing, and language packs
 
 [MIT License](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)

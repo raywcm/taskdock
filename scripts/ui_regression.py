@@ -47,9 +47,9 @@ def main():
             x=terminal.display[selected].index('live-work')
             assert terminal.current.buffer[selected][x].bold and not terminal.current.buffer[selected][x].reverse
             wait_view(fd,terminal,lambda text:bool(re.search(r'[1-9]\d*(?:\.\d+)?%',text)) and 'MiB' in text)
-            os.write(fd,b'\x1b[C')
+            os.write(fd,b'\x1b[C') # Sessions -> Settings
             text=wait_view(fd,terminal,lambda text:'Language' in text and 'live-work' not in text)
-            os.write(fd,b'\x1b[Z') # Shift+Tab
+            os.write(fd,b'\x1b[Z') # Shift+Tab -> Sessions
             wait_view(fd,terminal,lambda text:'live-work' in text)
             os.write(fd,b'\x1bOP') # F1
             wait_view(fd,terminal,lambda text:'Keyboard shortcuts' in text and 'Ctrl+Q' in text and 'F2' in text)
@@ -61,37 +61,38 @@ def main():
             wait_view(fd,terminal,lambda text:'Keyboard shortcuts' in text)
             os.write(fd,b'?')
             wait_view(fd,terminal,lambda text:'live-work' in text and 'Keyboard shortcuts' not in text)
-            os.write(fd,b'\t') # Running -> Settings
+            os.write(fd,b'\t') # Sessions -> Settings
             text=wait_view(fd,terminal,lambda text:'Language' in text and 'Enter edit' in text)
             assert version in text and version not in terminal.display[0], 'version belongs in settings'
-            tab_row=next(i for i,row in enumerate(terminal.display) if all(label in row for label in ('Running','Settings')))
+            tab_row=next(i for i,row in enumerate(terminal.display) if all(label in row for label in ('Sessions','Settings')))
             tab_x=terminal.display[tab_row].index('Settings')
             assert '› Settings' in terminal.display[tab_row] and terminal.current.buffer[tab_row][tab_x].bold
             assert 'live-work' not in text and 'completed-work' not in text
             assert 'RSS' not in text and '100%' not in text and 'metrics_hint' not in text
-            os.write(fd,b'\x1b[D') # Settings -> Running
+            os.write(fd,b'\x1b[D') # Settings -> Sessions
             wait_view(fd,terminal,lambda text:'live-work' in text and 'Memory' in text)
             os.write(fd,b',') # Shortcut directly focuses settings editor
-            wait_view(fd,terminal,lambda text:'Language' in text and 'CPU / memory' in text)
+            text=wait_view(fd,terminal,lambda text:'Language' in text and 'CPU / memory' in text and 'Session preview' in text and 'Quick replay' in text and 'Full history' in text)
+            assert 'Theme' not in text, 'Theme row should be removed from Settings'
             os.write(fd,b'\x1b[D') # English -> simplified Chinese, preview before saving
             wait_view(fd,terminal,lambda text:'语言' in text and '设置' in text)
             os.write(fd,b'\r')
-            wait_view(fd,terminal,lambda text:'设置已保存' in text and '运行中' in text)
+            wait_view(fd,terminal,lambda text:'设置已保存' in text and '会话' in text)
             assert json.loads(h.cli('settings','--json').stdout)['language']=='zh-CN'
             assert 'live-work' not in '\n'.join(terminal.display), 'save unexpectedly left the settings tab'
-            os.write(fd,b'\x1b[D') # Settings -> Running
+            os.write(fd,b'\x1b[D') # Settings -> Sessions
             wait_view(fd,terminal,lambda text:'live-work' in text)
             os.write(fd,b',');wait_view(fd,terminal,lambda text:'刷新间隔' in text)
-            os.write(fd,b'\x1b[B' * 4 + b'\x1b[C\r')
+            os.write(fd,b'\x1b[B' * 3 + b'\x1b[C\r')
             wait_view(fd,terminal,lambda text:'设置已保存' in text and '刷新间隔' in text)
             assert json.loads(h.cli('settings','--json').stdout)['show_resources'] is False
-            os.write(fd,b'\x1b[Z') # Settings -> Running
+            os.write(fd,b'\x1b[Z') # Settings -> Sessions
             wait_view(fd,terminal,lambda text:'live-work' in text and 'CPU' not in text)
             os.write(fd,b'q');drain(fd);assert h.join(pid)==0
             for code,native,running_label,language_label in [
-                ('ja','日本語','実行中','言語'),
-                ('es','Español','En ejecución','Idioma'),
-                ('fr','Français','En cours','Langue'),
+                ('ja','日本語','セッション','言語'),
+                ('es','Español','Sesiones','Idioma'),
+                ('fr','Français','Sessions','Langue'),
             ]:
                 h.cli('settings','set','language',code)
                 pid,fd=h.spawn_tty();terminal=Terminal()
@@ -134,9 +135,9 @@ def main():
             wait_view(fd,terminal,lambda text:'slow-stop' in text and 'fast-other' in text)
             slow_row=next(i for i,l in enumerate(terminal.display) if '● slow-stop' in l)
             other_row=next(i for i,l in enumerate(terminal.display) if '● fast-other' in l)
-            if not any('slow-stop · ' in l for l in terminal.display):
+            if not any('› ● slow-stop' in l for l in terminal.display):
                 os.write(fd,b'\x1b[A' if slow_row<other_row else b'\x1b[B')
-                wait_view(fd,terminal,lambda text:'slow-stop · ' in text)
+                wait_view(fd,terminal,lambda text:'› ● slow-stop' in text)
             os.write(fd,b's');wait_view(fd,terminal,lambda text:'Stop this session' in text)
             os.write(fd,b'y')
             wait_view(fd,terminal,lambda text:'Stop this session' not in text and 'slow-stop' not in text and 'Stopping' in text and 'fast-other' in text)
@@ -153,9 +154,9 @@ def main():
             wait_view(fd,terminal,lambda text:'rapid-first' in text and 'rapid-second' in text)
             first_row=next(i for i,l in enumerate(terminal.display) if '● rapid-first' in l)
             second_row=next(i for i,l in enumerate(terminal.display) if '● rapid-second' in l)
-            if not any('rapid-first · ' in l for l in terminal.display):
+            if not any('› ● rapid-first' in l for l in terminal.display):
                 os.write(fd,b'\x1b[A' if first_row<second_row else b'\x1b[B')
-                wait_view(fd,terminal,lambda text:'rapid-first · ' in text)
+                wait_view(fd,terminal,lambda text:'› ● rapid-first' in text)
             to_second=b'\x1b[B' if first_row<second_row else b'\x1b[A'
             to_first=b'\x1b[A' if first_row<second_row else b'\x1b[B'
             os.write(fd,b'\r')
@@ -170,10 +171,10 @@ def main():
             wait_view(fd,terminal,lambda text:'RAPID-FIRST-READY' in text)
             # 3) Coalesced Ctrl+Q + arrow without Enter lands on rapid-second and stays there after async refresh.
             os.write(fd,b'\x11'+to_second)
-            wait_view(fd,terminal,lambda text:'rapid-second · ' in text)
+            wait_view(fd,terminal,lambda text:'› ● rapid-second' in text)
             time.sleep(0.3)
             terminal.feed(drain(fd,.1))
-            assert any('rapid-second · ' in l for l in terminal.display), 'async refresh snapped cursor away from rapid-second:\n'+'\n'.join(terminal.display)
+            assert any('› ● rapid-second' in l for l in terminal.display), 'async refresh snapped cursor away from rapid-second:\n'+'\n'.join(terminal.display)
             os.write(fd,b'q');drain(fd);assert h.join(pid)==0
             h.cli('stop',first);h.cli('stop',second)
             print('PASS TaskDock/version, single-line arrow selection, short ID, sampled child CPU/RSS, tab filtering, F1/? help, F5 refresh, three-tab navigation/settings editor, one-line shortcuts, five languages, no metrics explanation, saved retention policy and default tab')

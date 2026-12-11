@@ -32,7 +32,6 @@ while not data.endswith(b'\a'):
 os.write(1, b'APP-COLOR:' + data.hex().encode())
 """
     h.cli('settings', 'set', 'color-mode', 'auto')
-    h.cli('settings', 'set', 'theme', 'classic')
     ref = h.create('palette-query', sys.executable, '-c', app)
     until(lambda: b'WAITING' in h.cli('logs', ref).stdout)
     pid, fd = h.spawn_tty('attach', ref)
@@ -47,13 +46,10 @@ os.write(1, b'APP-COLOR:' + data.hex().encode())
 
 def check_palettes(h):
     palettes = [
-        ('classic', 'light', '006c70', 'f6f8fc'),
-        ('classic', 'dark', '70e1c8', '141a26'),
-        ('terminal', 'light', 'blue', 'default'),
-        ('terminal', 'dark', 'brightcyan', 'default'),
+        ('light', 'blue', 'default'),
+        ('dark', 'brightcyan', 'default'),
     ]
-    for theme, mode, accent, background in palettes:
-        h.cli('settings', 'set', 'theme', theme)
+    for mode, accent, background in palettes:
         opposite = 'dark' if mode == 'light' else 'light'
         for preference, detected in [('auto', mode), (mode, opposite)]:
             h.cli('settings', 'set', 'color-mode', preference)
@@ -61,21 +57,26 @@ def check_palettes(h):
             term = Terminal()
             term.feed(wait_output(fd, b'\x1b]11;?'))
             os.write(fd, reply(detected))
-            wait_view(fd, term, lambda view: 'theme-work' in view and term.current.buffer[0][2].fg == accent)
-            assert term.current.buffer[0][2].bg == background, (theme, preference, mode)
-            if theme == 'terminal':
-                assert term.display[3].strip() == '━' * (term.columns - 4)
-                assert term.current.buffer[3][term.display[3].index('━')].fg == 'default'
+            wait_view(fd, term, lambda view: 'theme-work' in view and term.current.buffer[0][0].fg == accent)
+            assert term.current.buffer[0][0].bg == background, (preference, mode)
+            assert term.display[3].strip() == '━' * term.columns
+            assert term.current.buffer[3][0].fg == 'default'
             line = next(line for line in term.display if 'theme-work' in line)
             cell = term.current.buffer[term.display.index(line)][line.index('theme-work')]
-            assert cell.reverse == (theme == 'classic') and ('›' in line) == (theme == 'terminal')
+            assert not cell.reverse and '›' in line
             os.write(fd, b'q')
             assert h.join(pid) == 0
 
 
 def test_terminal_theme(h):
-    h.cli('settings', 'set', 'theme', 'classic')
-    h.cli('settings', 'set', 'color-mode', 'light')
+    # Legacy settings.json with theme="classic" migrates cleanly to terminal.
+    settings_path = h.state / 'settings.json'
+    settings_path.write_text(json.dumps({
+        'schema_version': 1, 'language': 'en', 'theme': 'classic',
+        'color_mode': 'light', 'refresh_seconds': 2, 'show_resources': True,
+        'default_tab': 'running',
+    }))
+    assert appearance(h) == ('terminal', 'light')
     pid, fd = h.spawn_tty()
     term = Terminal()
     def selected(label):
@@ -83,22 +84,19 @@ def test_terminal_theme(h):
         return term.current.buffer[term.display.index(row)][row.index(label)]
 
     wait_view(fd, term, lambda view: 'theme-work' in view)
-    os.write(fd, b',\x1b[B\x1b[C')  # Settings, Theme, Classic -> Terminal
-    wait_view(fd, term, lambda view: '› Theme' in view and '‹ Terminal ›' in view)
-    assert selected('› Theme').fg == 'blue' and appearance(h) == ('classic', 'light')
-    os.write(fd, b'\x1b[B\x1b[D')  # Color mode, Light -> Dark
+    os.write(fd, b',\x1b[B\x1b[D')  # Settings -> Color mode, Light -> Dark preview
     wait_view(fd, term, lambda view: '› Color mode' in view and '‹ Dark ›' in view)
-    assert selected('› Color mode').fg == 'brightcyan' and appearance(h) == ('classic', 'light')
+    assert selected('› Color mode').fg == 'brightcyan' and appearance(h) == ('terminal', 'light')
     os.write(fd, b'\x1b')
-    wait_view(fd, term, lambda view: '‹ Classic ›' in view and '‹ Light ›' in view)
+    wait_view(fd, term, lambda view: '‹ Light ›' in view and 'Theme' not in view)
     h.cli('settings', 'set', 'refresh', '5')
-    h.cli('settings', 'set', 'color-mode', 'dark')
-    os.write(fd, b',\x1b[A\x1b[C\r')  # Save only the style, merging the external color change.
+    h.cli('settings', 'set', 'switch-limit', '128k')
+    os.write(fd, b',\x1b[D\r')  # Save Color mode Dark, merging external refresh and switch-limit changes.
     until(lambda: appearance(h) == ('terminal', 'dark'))
-    wait_view(fd, term, lambda view: '5 seconds' in view and '‹ Dark ›' in view)
-    os.write(fd, b',\x1b[B\x1b[C\r')
+    wait_view(fd, term, lambda view: '5 seconds' in view and '128 KB' in view and '‹ Dark ›' in view)
+    os.write(fd, b',\x1b[C\r')  # Color mode Dark -> Light and save.
     until(lambda: appearance(h) == ('terminal', 'light'))
-    wait_view(fd, term, lambda view: '‹ Light ›' in view and '‹ Terminal ›' in view)
+    wait_view(fd, term, lambda view: '‹ Light ›' in view)
     os.write(fd, b'\x1b')
     wait_view(fd, term, lambda view: '› ● theme-work' in view)
     assert selected('theme-work').fg == 'blue'
@@ -149,7 +147,7 @@ def main():
             assert not received(h, ref), 'manager background replies reached the application'
             check_app_background_query(h)
             test_terminal_theme(h)
-            print('PASS Classic and Terminal on light/dark backgrounds, automatic/manual palettes, '
+            print('PASS Terminal palette on light/dark backgrounds, legacy classic migration, automatic/manual color modes, '
                   'independent edits, direct OSC 11 app passthrough, transparent dialogs and monochrome selection')
         finally:
             h.cleanup()

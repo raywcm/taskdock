@@ -160,14 +160,24 @@ func Connect(ctx context.Context, state string, r task.Runtime, mode string, siz
 	return connect(ctx, state, r, mode, size, "")
 }
 
+// ConnectPreview opens a lightweight, read-only shadow preview stream that
+// never changes PTY size or acquires a writer lease.
+func ConnectPreview(ctx context.Context, state string, r task.Runtime, rows int) (*Session, error) {
+	rows = min(200, max(1, rows))
+	size := task.Size{Rows: uint16(rows), Cols: 80}
+	return connectWithOptions(ctx, state, r, "preview", &size, "", false, AttachRequest{})
+}
+
 type ResumeCursor struct {
 	Seq   uint64
 	Epoch uint64
 }
 
 type AttachRequest struct {
-	Resume          *ResumeCursor
-	BurstLimitBytes int
+	Resume           *ResumeCursor
+	BurstLimitBytes  int
+	ReplayLimitBytes int
+	TwoPhaseSnapshot bool
 }
 
 // ConnectAttachment probes capabilities before requesting a non-default mode.
@@ -242,7 +252,9 @@ func connectWithOptions(ctx context.Context, state string, r task.Runtime, mode 
 	s := &Session{Conn: u, Encoder: protocol.NewEncoder(u)}
 	hello := protocol.HelloMessage{TaskID: r.TaskID, InstanceID: r.InstanceID, Mode: mode, Size: size}
 	hello.Snapshot = snapshot
+	hello.TwoPhaseSnapshot = req.TwoPhaseSnapshot
 	hello.BurstLimitBytes = req.BurstLimitBytes
+	hello.ReplayLimitBytes = req.ReplayLimitBytes
 	if req.Resume != nil {
 		hello.HasCursor = true
 		hello.SinceSeq = req.Resume.Seq

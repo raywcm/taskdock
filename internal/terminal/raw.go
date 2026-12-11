@@ -41,6 +41,8 @@ type EscapeDecoder struct {
 	Transform func([]byte) []byte
 	// Report consumes terminal replies owned by an embedded manager.
 	Report func([]byte) bool
+	// OnExpand runs when the user invokes the Ctrl+B e or F11 full-history shortcut.
+	OnExpand func()
 	// Remaining contains bytes after a handled command, for pane switching.
 	Remaining         []byte
 	pending           uint16
@@ -127,7 +129,8 @@ func (d *EscapeDecoder) Feed(input []byte) (output []byte, detach bool) {
 }
 
 const (
-	keyF12 uint16 = 256 + iota
+	keyF11 uint16 = 256 + iota
+	keyF12
 	keyPasteStart
 	keyRelease
 	// KeyCtrlEnter is distinct only in enhanced terminal keyboard encodings.
@@ -149,6 +152,11 @@ func (d *EscapeDecoder) consume(raw []byte, key uint16) ([]byte, bool) {
 		d.pending, d.prefix = 0, nil
 		return nil, true
 	}
+	if key == keyF11 && !d.ForwardDetach && d.OnExpand != nil {
+		d.pending, d.prefix = 0, nil
+		d.OnExpand()
+		return nil, false
+	}
 	if d.pending != 0 {
 		if key == keyRelease && len(d.prefix)+len(raw) <= 256 {
 			d.prefix = append(d.prefix, raw...)
@@ -158,6 +166,10 @@ func (d *EscapeDecoder) consume(raw []byte, key uint16) ([]byte, bool) {
 		d.pending, d.prefix = 0, nil
 		if key == 'd' || (prefix == 0x02 && key == 0x04) {
 			return nil, true
+		}
+		if prefix == 0x02 && (key == 'e' || key == 'E' || key == 0x05) && d.OnExpand != nil {
+			d.OnExpand()
+			return nil, false
 		}
 		if key == prefix {
 			if d.Transform != nil {
@@ -227,7 +239,10 @@ func escapeKey(raw []byte) uint16 {
 	}
 	// Caps/Num lock do not change these shortcuts.
 	mods := (modifiers - 1) &^ (64 | 128)
-	if final == '~' && code == 24 && len(parts) <= 2 && mods == 0 {
+	if final == '~' && (code == 23 || code == 24) && len(parts) <= 2 && mods == 0 {
+		if code == 23 {
+			return keyF11
+		}
 		return keyF12
 	}
 	if final == '~' && code == 27 && len(parts) == 3 {
@@ -246,6 +261,8 @@ func escapeKey(raw []byte) uint16 {
 			return 0x02
 		case 100:
 			return 0x04
+		case 101:
+			return 0x05
 		case 113:
 			return 0x11
 		case 102:
@@ -254,6 +271,9 @@ func escapeKey(raw []byte) uint16 {
 	}
 	if code == 100 && mods == 0 {
 		return 'd'
+	}
+	if (code == 101 || code == 69) && (mods == 0 || mods == 1) {
+		return 'e'
 	}
 	return 0
 }

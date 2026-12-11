@@ -69,14 +69,6 @@ func (m model) dialog(base string) string {
 	}
 	boxStyle := lipgloss.NewStyle().Width(width).Padding(1, 2).Border(lipgloss.RoundedBorder()).BorderForeground(p.accent.GetForeground())
 	dimStyle := p.muted
-	if !p.terminal {
-		bg, fg, border := "#202C3D", "#EFF5FF", "#F2C078"
-		if p.colorMode == "light" {
-			bg, fg, border = "#FFFFFF", "#243141", "#986000"
-		}
-		boxStyle = boxStyle.BorderForeground(lipgloss.Color(border)).Background(lipgloss.Color(bg)).Foreground(lipgloss.Color(fg))
-		dimStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("#697586"))
-	}
 	box := boxStyle.Render(strings.Join(body, "\n"))
 	x := max(0, (m.width-lipgloss.Width(box))/2)
 	y := max(0, (m.height-lipgloss.Height(box))/2)

@@ -33,6 +33,8 @@ const (
 	Stop
 	Notice
 	GuardedInput
+	Expand
+	Preview
 )
 
 type Frame struct {
@@ -84,11 +86,11 @@ func (e *Encoder) Write(f Frame) error {
 }
 
 func validate(kind Kind, size uint64) error {
-	if kind < Hello || kind > GuardedInput {
+	if kind < Hello || kind > Preview {
 		return fmt.Errorf("unknown frame kind: %d", kind)
 	}
 	limit := uint64(MaxControlPayload)
-	if kind == Input || kind == Output || kind == GuardedInput {
+	if kind == Input || kind == Output || kind == GuardedInput || kind == Expand || kind == Preview {
 		limit = MaxPayload
 	}
 	if size > limit {
@@ -116,18 +118,20 @@ func writeAll(w io.Writer, p []byte) error {
 
 // Control payloads are UTF-8 JSON. Input and Output payloads are opaque bytes.
 type HelloMessage struct {
-	Preview         bool       `json:"preview,omitempty"`
-	Snapshot        bool       `json:"snapshot,omitempty"`
-	HasCursor       bool       `json:"has_cursor,omitempty"`
-	SinceSeq        uint64     `json:"since_seq,omitempty"`
-	DeltaEpoch      uint64     `json:"delta_epoch,omitempty"`
-	BurstLimitBytes int        `json:"burst_limit_bytes,omitempty"`
-	TaskID          task.ID    `json:"task_id"`
-	InstanceID      task.ID    `json:"instance_id"`
-	Mode            string     `json:"mode"` // "attach" or "control"
-	Size            *task.Size `json:"size,omitempty"`
-	AttachMode      string     `json:"attach_mode,omitempty"`
-	Capabilities    []string   `json:"capabilities,omitempty"`
+	Preview          bool       `json:"preview,omitempty"`
+	Snapshot         bool       `json:"snapshot,omitempty"`
+	TwoPhaseSnapshot bool       `json:"two_phase_snapshot,omitempty"`
+	HasCursor        bool       `json:"has_cursor,omitempty"`
+	SinceSeq         uint64     `json:"since_seq,omitempty"`
+	DeltaEpoch       uint64     `json:"delta_epoch,omitempty"`
+	BurstLimitBytes  int        `json:"burst_limit_bytes,omitempty"`
+	ReplayLimitBytes int        `json:"replay_limit_bytes,omitempty"`
+	TaskID           task.ID    `json:"task_id"`
+	InstanceID       task.ID    `json:"instance_id"`
+	Mode             string     `json:"mode"` // "attach" or "control"
+	Size             *task.Size `json:"size,omitempty"`
+	AttachMode       string     `json:"attach_mode,omitempty"`
+	Capabilities     []string   `json:"capabilities,omitempty"`
 }
 
 type WelcomeMessage struct {
@@ -141,6 +145,7 @@ type WelcomeMessage struct {
 	Seq           uint64     `json:"seq,omitempty"`
 	DeltaEpoch    uint64     `json:"delta_epoch,omitempty"`
 	SnapshotBytes uint64     `json:"snapshot_bytes,omitempty"`
+	ViewportBytes uint64     `json:"viewport_bytes,omitempty"`
 	Size          *task.Size `json:"size,omitempty"`
 	Capabilities  []string   `json:"capabilities,omitempty"`
 }
@@ -153,6 +158,8 @@ const (
 	SnapshotCapability        = "snapshot-v1"
 	AltScreenStateCapability  = "alt-screen-state-v1"
 	DeltaReplayCapability     = "delta-replay-v1"
+	ExpandHistoryCapability   = "expand-history-v1"
+	PreviewStreamCapability   = "preview-stream-v1"
 	AttachExclusive           = "exclusive"
 	AttachTakeover            = "takeover"
 	AttachReadOnly            = "readonly"
@@ -164,10 +171,11 @@ func ValidAttachMode(mode string) bool {
 }
 
 type NoticeMessage struct {
-	Type      string     `json:"type"` // "role" or "refresh"
-	SizeOwner bool       `json:"size_owner,omitempty"`
-	Writers   int        `json:"writers,omitempty"`
-	Size      *task.Size `json:"size,omitempty"`
+	Type       string     `json:"type"` // "role" or "refresh"
+	SizeOwner  bool       `json:"size_owner,omitempty"`
+	Writers    int        `json:"writers,omitempty"`
+	Size       *task.Size `json:"size,omitempty"`
+	DeltaEpoch uint64     `json:"delta_epoch,omitempty"`
 }
 
 type ErrorMessage struct {
@@ -184,4 +192,15 @@ type GuardedInputMessage struct {
 	PID  int    `json:"pid"`
 	Data []byte `json:"data"`
 	Idle bool   `json:"idle,omitempty"`
+}
+
+type ExpandMessage struct {
+	LimitBytes int `json:"limit_bytes,omitempty"`
+}
+
+type PreviewMessage struct {
+	Lines     []string `json:"lines"`
+	AltScreen bool     `json:"alt_screen,omitempty"`
+	Cols      int      `json:"cols,omitempty"`
+	Rows      int      `json:"rows,omitempty"`
 }

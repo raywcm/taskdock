@@ -10,8 +10,8 @@ import (
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/charmbracelet/x/ansi/parser"
-	"github.com/charmbracelet/x/vt"
 	"github.com/raywcm/taskdock/internal/config"
+	"github.com/raywcm/taskdock/internal/protocol"
 	"github.com/raywcm/taskdock/internal/task"
 	"github.com/raywcm/taskdock/internal/vtscreen"
 )
@@ -19,32 +19,40 @@ import (
 const (
 	maxShadowPending        = 256 * 1024
 	shadowWriteChunkBytes   = 32 * 1024
-	shadowStagingScrollback = 4096
 	defaultSnapshotBytes    = config.DefaultBurstLimitKB * 1024
-	minSnapshotBytes        = config.MinBurstLimitKB * 1024
+	minSnapshotBytes        = config.MinSwitchLimitKB * 1024
 	maxScrollbackStoreBytes = config.MaxBurstLimitKB * 1024
+	maxDetachCheckpoints    = 8
+	maxDetachLagBytes       = 64 * 1024
 )
 
 // scrollbackLog stores pre-rendered scrollback lines bounded by their actual
 // wire byte size so snapshots can scale up to MaxBurstLimitKB without retaining
-// tens of megabytes of vt cell structs.
+// tens of megabytes of vt cell structs. Each entry retains soft-wrap metadata
+// so replayed snapshots reflow cleanly when the terminal width changes.
 type scrollbackLog struct {
-	lines      []string
-	head       int
-	totalBytes int
-	maxBytes   int
+	lines       []vtscreen.ScrollbackLine
+	head        int
+	totalBytes  int
+	maxBytes    int
+	totalSeq    uint64
+	epoch       uint64
+	curByteSeq  uint64
+	lastByteSeq uint64
 }
 
-func (l *scrollbackLog) push(line string) {
+func (l *scrollbackLog) push(line vtscreen.ScrollbackLine) {
+	l.totalSeq++
+	l.lastByteSeq = l.curByteSeq
 	if l.maxBytes <= 0 {
 		return
 	}
-	lineBytes := len(line) + 5 // "\r\n" + "\x1b[K"
+	lineBytes := len(line.Text) + 5 // conservative upper bound for "\r\n" + "\x1b[K"
 	l.lines = append(l.lines, line)
 	l.totalBytes += lineBytes
 	for l.totalBytes > l.maxBytes && l.head < len(l.lines) {
-		l.totalBytes -= len(l.lines[l.head]) + 5
-		l.lines[l.head] = ""
+		l.totalBytes -= len(l.lines[l.head].Text) + 5
+		l.lines[l.head] = vtscreen.ScrollbackLine{}
 		l.head++
 	}
 	if l.head >= 256 && l.head*2 >= len(l.lines) {
@@ -55,21 +63,66 @@ func (l *scrollbackLog) push(line string) {
 	}
 }
 
-func (l *scrollbackLog) tail(maxBytes int) []string {
+func (l *scrollbackLog) clear() {
+	clear(l.lines)
+	l.lines = l.lines[:0]
+	l.head = 0
+	l.totalBytes = 0
+	l.epoch++
+}
+
+func (l *scrollbackLog) breakLastWrap() {
+	if len(l.lines) > l.head {
+		l.lines[len(l.lines)-1].Wrapped = false
+	}
+}
+
+func (l *scrollbackLog) since(sinceSeq uint64, maxBytes int) ([]vtscreen.ScrollbackLine, bool) {
+	if sinceSeq > l.totalSeq {
+		return nil, false
+	}
+	if sinceSeq == l.totalSeq {
+		return nil, true
+	}
+	retained := uint64(len(l.lines) - l.head)
+	firstSeq := l.totalSeq - retained
+	if sinceSeq < firstSeq {
+		return nil, false
+	}
+	start := l.head + int(sinceSeq-firstSeq)
+	total := 0
+	for i := start; i < len(l.lines); i++ {
+		total += len(l.lines[i].Text) + 5
+		if total > maxBytes {
+			return nil, false
+		}
+	}
+	return l.lines[start:], true
+}
+
+func (l *scrollbackLog) tailLines(n int) []vtscreen.ScrollbackLine {
+	if n <= 0 || l.head >= len(l.lines) {
+		return nil
+	}
+	start := max(l.head, len(l.lines)-n)
+	return l.lines[start:]
+}
+
+func (l *scrollbackLog) tail(maxBytes int) []vtscreen.ScrollbackLine {
 	if maxBytes <= 0 || l.head >= len(l.lines) {
 		return nil
 	}
 	total := 0
 	start := len(l.lines)
 	for i := len(l.lines) - 1; i >= l.head; i-- {
-		lineBytes := len(l.lines[i]) + 5 // "\r\n" + "\x1b[K"
+		lineBytes := len(l.lines[i].Text) + 5 // conservative upper bound for "\r\n" + "\x1b[K"
 		if total+lineBytes > maxBytes {
 			break
 		}
 		total += lineBytes
 		start = i
 	}
-	for start < len(l.lines) && l.lines[start] == "" {
+	for start < len(l.lines) && !l.lines[start].Wrapped && l.lines[start].Text == "" {
 		start++
 	}
 	if start >= len(l.lines) {
@@ -78,9 +131,20 @@ func (l *scrollbackLog) tail(maxBytes int) []string {
 	return l.lines[start:]
 }
 
-type shadowResizeOp struct {
-	bytes []byte
-	size  task.Size
+type shadowOp struct {
+	bytes    []byte
+	endSeq   uint64
+	dropped  bool
+	isResize bool
+	size     task.Size
+	isDetach bool
+}
+
+type detachCheckpoint struct {
+	byteSeq           uint64
+	sbSeq             uint64
+	sbEpoch           uint64
+	lastScrollByteSeq uint64
 }
 
 type shadowRing struct {
@@ -89,24 +153,26 @@ type shadowRing struct {
 	full bool
 }
 
-func (r *shadowRing) write(p []byte) {
+func (r *shadowRing) write(p []byte) bool {
 	if len(p) == 0 {
-		return
+		return false
 	}
 	if len(p) >= maxShadowPending {
+		dropped := r.full || r.head > 0 || len(p) > maxShadowPending
 		if len(r.buf) < maxShadowPending {
 			r.buf = make([]byte, maxShadowPending)
 		}
 		copy(r.buf, p[len(p)-maxShadowPending:])
 		r.head = 0
 		r.full = true
-		return
+		return dropped
 	}
 	if !r.full && len(r.buf)+len(p) <= maxShadowPending {
 		r.buf = append(r.buf, p...)
 		r.head = len(r.buf)
-		return
+		return false
 	}
+	dropped := r.full || len(r.buf)+len(p) > maxShadowPending
 	if len(r.buf) < maxShadowPending {
 		next := make([]byte, maxShadowPending)
 		copy(next, r.buf)
@@ -123,6 +189,7 @@ func (r *shadowRing) write(p []byte) {
 		r.head = copy(r.buf, p[n:])
 		r.full = true
 	}
+	return dropped
 }
 
 func (r *shadowRing) take() []byte {
@@ -171,72 +238,48 @@ var trackedPrivateModes = map[int]bool{
 // Lock ordering: emuMu -> mu (Write acquires only mu so PTY pump throughput is
 // never throttled by VT emulation during multi-megabyte bursts).
 type shadowScreen struct {
-	emuMu      sync.Mutex
-	e          *vt.Emulator
-	scrollback scrollbackLog
+	emuMu       sync.Mutex
+	e           *vtscreen.Terminal
+	scrollback  scrollbackLog
+	checkpoints []detachCheckpoint
 
-	mu           sync.Mutex
-	parser       *ansi.Parser
-	pending      shadowRing
-	resizeOps    []shadowResizeOp
-	opsBytes     int
-	wake         chan struct{}
-	stop         chan struct{}
-	workerDone   chan struct{}
-	drainDone    chan struct{}
-	closing      atomic.Bool
-	hasOutput    bool
-	altScreen    bool
-	cursorHidden bool
-	cursorStyle  int // -1 = unset
-	keypadApp    bool
-	insertMode   bool
-	modes        map[int]bool
-	pen          uv.Style
+	mu             sync.Mutex
+	parser         *ansi.Parser
+	pending        shadowRing
+	pendingDropped bool
+	streamSeq      uint64
+	ops            []shadowOp
+	opsBytes       int
+	wake           chan struct{}
+	stop           chan struct{}
+	workerDone     chan struct{}
+	closing        atomic.Bool
+	hasOutput      bool
+	altScreen      bool
+	cursorHidden   bool
+	cursorStyle    int // -1 = unset
+	keypadApp      bool
+	insertMode     bool
+	modes          map[int]bool
+	pen            uv.Style
+
+	notifyMu sync.Mutex
+	watchers map[chan struct{}]struct{}
 }
 
 func newShadowScreen(size task.Size) *shadowScreen {
 	cols := min(512, max(1, int(size.Cols)))
 	rows := min(256, max(1, int(size.Rows)))
-	e := vtscreen.New(cols, rows)
-	e.SetScrollbackSize(shadowStagingScrollback)
-	// Match standard xterm ED 2 on the main screen: clear the viewport without
-	// pushing full-screen redraw frames into scrollback on every repaint.
-	e.RegisterCsiHandler('J', func(params ansi.Params) bool {
-		n, _, _ := params.Param(0, 0)
-		if n != 2 || e.IsAltScreen() {
-			return false
-		}
-		for y := 0; y < e.Height(); y++ {
-			for x := 0; x < e.Width(); x++ {
-				e.SetCell(x, y, nil)
-			}
-		}
-		return true
-	})
 	s := &shadowScreen{
-		e:           e,
 		scrollback:  scrollbackLog{maxBytes: maxScrollbackStoreBytes},
 		wake:        make(chan struct{}, 1),
 		stop:        make(chan struct{}),
 		workerDone:  make(chan struct{}),
-		drainDone:   make(chan struct{}),
 		cursorStyle: -1,
 		modes:       make(map[int]bool),
 	}
+	s.e = vtscreen.NewTerminal(cols, rows, s.scrollback.push, s.scrollback.clear, s.scrollback.breakLastWrap)
 	s.parser = s.newModeParser()
-	// Discard emulator replies passively so x/vt's internal reply pipe never
-	// blocks while keeping the real terminal as the sole responder.
-	go func() {
-		defer close(s.drainDone)
-		buf := make([]byte, 4096)
-		for {
-			_, err := e.Read(buf)
-			if err != nil || s.closing.Load() {
-				return
-			}
-		}
-	}()
 	go s.runWorker()
 	return s
 }
@@ -257,47 +300,194 @@ func (s *shadowScreen) runWorker() {
 
 func (s *shadowScreen) flushPendingLocked() {
 	s.mu.Lock()
-	ops := s.resizeOps
-	s.resizeOps = nil
+	ops := s.ops
+	s.ops = nil
 	s.opsBytes = 0
 	chunk := s.pending.take()
+	chunkDropped := s.pendingDropped
+	s.pendingDropped = false
+	chunkEndSeq := s.streamSeq
 	s.mu.Unlock()
 	if s.closing.Load() {
 		return
 	}
+	changed := false
 	for _, op := range ops {
-		if len(op.bytes) > 0 {
-			s.writeEmulatorLocked(op.bytes)
+		if op.dropped {
+			s.scrollback.epoch++
 		}
-		s.applyEmulatorResizeLocked(op.size)
+		if len(op.bytes) > 0 {
+			s.writeEmulatorLocked(op.bytes, op.endSeq)
+			changed = true
+		}
+		if op.isResize {
+			s.applyEmulatorResizeLocked(op.size)
+			changed = true
+		}
+		if op.isDetach {
+			s.recordCheckpointLocked(op.endSeq)
+		}
+	}
+	if chunkDropped {
+		s.scrollback.epoch++
 	}
 	if len(chunk) > 0 {
-		s.writeEmulatorLocked(chunk)
+		s.writeEmulatorLocked(chunk, chunkEndSeq)
+		changed = true
+	}
+	if changed {
+		s.notifyWatchers()
 	}
 }
 
-func (s *shadowScreen) writeEmulatorLocked(p []byte) {
-	for len(p) > 0 {
-		n := min(len(p), shadowWriteChunkBytes)
-		_, _ = s.e.Write(p[:n])
-		s.drainScrollbackLocked()
-		p = p[n:]
+// Watch registers a non-blocking update signal fired after new PTY output or
+// resize changes are applied to the shadow screen.
+func (s *shadowScreen) Watch() (<-chan struct{}, func()) {
+	ch := make(chan struct{}, 1)
+	s.notifyMu.Lock()
+	if s.watchers == nil {
+		s.watchers = make(map[chan struct{}]struct{})
+	}
+	s.watchers[ch] = struct{}{}
+	s.notifyMu.Unlock()
+	return ch, func() {
+		s.notifyMu.Lock()
+		delete(s.watchers, ch)
+		s.notifyMu.Unlock()
 	}
 }
 
-func (s *shadowScreen) drainScrollbackLocked() {
-	sbLen := s.e.ScrollbackLen()
-	if sbLen <= 0 {
+func (s *shadowScreen) notifyWatchers() {
+	s.notifyMu.Lock()
+	for ch := range s.watchers {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+	s.notifyMu.Unlock()
+}
+
+// PreviewSnapshot returns the bottom maxLines of rendered SGR-styled screen
+// content for read-only browsing without altering PTY size or state.
+func (s *shadowScreen) PreviewSnapshot(maxLines int) protocol.PreviewMessage {
+	if s == nil || s.closing.Load() {
+		return protocol.PreviewMessage{}
+	}
+	if maxLines <= 0 {
+		maxLines = 40
+	}
+	maxLines = min(200, maxLines)
+	s.emuMu.Lock()
+	defer s.emuMu.Unlock()
+	s.flushPendingLocked()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	width := s.e.Width()
+	height := s.e.Height()
+	msg := protocol.PreviewMessage{
+		AltScreen: s.altScreen,
+		Cols:      width,
+		Rows:      height,
+	}
+	if !s.hasOutput {
+		return msg
+	}
+
+	var lines []string
+	if s.altScreen {
+		raw := make([]string, height)
+		end := -1
+		for y := 0; y < height; y++ {
+			if row, ok := s.e.RenderRowTrimmed(y); ok {
+				raw[y] = row
+				end = y
+			}
+		}
+		if end >= 0 {
+			start := max(0, end+1-maxLines)
+			lines = raw[start : end+1]
+		}
+	} else {
+		rows := make([]vtscreen.RenderedRow, height)
+		lastRow := -1
+		for y := 0; y < height; y++ {
+			row := s.e.RenderMainRow(y)
+			rows[y] = row
+			if row.Width > 0 {
+				lastRow = y
+			}
+		}
+		_, posY := s.e.CursorPosition()
+		curY := min(max(0, posY), max(0, height-1))
+		if lastRow >= 0 || curY > 0 || len(s.scrollback.lines) > s.scrollback.head {
+			endRow := max(lastRow, curY)
+			viewCount := endRow + 1
+			if viewCount >= maxLines {
+				start := viewCount - maxLines
+				lines = make([]string, 0, maxLines)
+				for y := start; y <= endRow; y++ {
+					lines = append(lines, rows[y].Text)
+				}
+			} else {
+				sb := s.scrollback.tailLines(maxLines - viewCount)
+				lines = make([]string, 0, len(sb)+viewCount)
+				for _, line := range sb {
+					lines = append(lines, line.Text)
+				}
+				for y := 0; y <= endRow; y++ {
+					lines = append(lines, rows[y].Text)
+				}
+			}
+		}
+	}
+
+	// Keep the serialized JSON frame comfortably inside protocol.MaxPayload.
+	const maxPreviewBytes = 44 * 1024
+	total := 0
+	start := len(lines)
+	for i := len(lines) - 1; i >= 0; i-- {
+		lineBytes := len(lines[i]) + 8
+		if total+lineBytes > maxPreviewBytes && start < len(lines) {
+			break
+		}
+		total += lineBytes
+		start = i
+	}
+	if start > 0 && start < len(lines) {
+		lines = append([]string(nil), lines[start:]...)
+	}
+	msg.Lines = lines
+	return msg
+}
+
+func (s *shadowScreen) recordCheckpointLocked(byteSeq uint64) {
+	cp := detachCheckpoint{
+		byteSeq:           byteSeq,
+		sbSeq:             s.scrollback.totalSeq,
+		sbEpoch:           s.scrollback.epoch,
+		lastScrollByteSeq: s.scrollback.lastByteSeq,
+	}
+	if n := len(s.checkpoints); n > 0 && s.checkpoints[n-1].byteSeq == byteSeq {
+		s.checkpoints[n-1] = cp
 		return
 	}
-	for y := 0; y < sbLen; y++ {
-		line, _ := vtscreen.RenderScrollbackRowTrimmed(s.e, y)
-		s.scrollback.push(line)
+	if len(s.checkpoints) >= maxDetachCheckpoints {
+		copy(s.checkpoints, s.checkpoints[1:])
+		s.checkpoints[len(s.checkpoints)-1] = cp
+		return
 	}
-	if sb := s.e.Scrollback(); sb != nil {
-		clear(sb.Lines())
+	s.checkpoints = append(s.checkpoints, cp)
+}
+
+func (s *shadowScreen) writeEmulatorLocked(p []byte, endSeq uint64) {
+	s.scrollback.curByteSeq = endSeq
+	for len(p) > 0 {
+		n := min(len(p), shadowWriteChunkBytes)
+		s.e.Write(p[:n])
+		p = p[n:]
 	}
-	s.e.ClearScrollback()
 }
 
 func (s *shadowScreen) applyEmulatorResizeLocked(size task.Size) {
@@ -307,6 +497,7 @@ func (s *shadowScreen) applyEmulatorResizeLocked(size task.Size) {
 		return
 	}
 	s.e.Resize(cols, rows)
+	s.scrollback.epoch++
 }
 
 func (s *shadowScreen) newModeParser() *ansi.Parser {
@@ -415,13 +606,33 @@ func (s *shadowScreen) Write(p []byte) {
 		return
 	}
 	s.hasOutput = true
+	s.streamSeq += uint64(len(p))
 	s.scanModesLocked(p)
-	s.pending.write(p)
+	if s.pending.write(p) {
+		s.pendingDropped = true
+	}
 	s.mu.Unlock()
 	select {
 	case s.wake <- struct{}{}:
 	default:
 	}
+}
+
+func (s *shadowScreen) enqueueOpLocked(op shadowOp) {
+	for len(s.ops) > 0 && s.opsBytes+len(op.bytes) > maxShadowPending {
+		if len(s.ops[0].bytes) > 0 {
+			op.dropped = true
+		}
+		s.opsBytes -= len(s.ops[0].bytes)
+		s.ops[0].bytes = nil
+		if len(s.ops) > 1 {
+			s.ops = s.ops[1:]
+		} else {
+			s.ops = s.ops[:0]
+		}
+	}
+	s.opsBytes += len(op.bytes)
+	s.ops = append(s.ops, op)
 }
 
 // Resize enqueues a non-blocking viewport resize at the current stream boundary
@@ -437,21 +648,55 @@ func (s *shadowScreen) Resize(size task.Size) {
 		return
 	}
 	tail := s.pending.take()
-	if len(tail) == 0 && len(s.resizeOps) > 0 {
-		s.resizeOps[len(s.resizeOps)-1].size = size
+	dropped := s.pendingDropped
+	s.pendingDropped = false
+	if len(tail) == 0 && !dropped && len(s.ops) > 0 && s.ops[len(s.ops)-1].isResize && !s.ops[len(s.ops)-1].isDetach {
+		s.ops[len(s.ops)-1].size = size
 	} else {
-		for len(s.resizeOps) > 0 && s.opsBytes+len(tail) > maxShadowPending {
-			s.opsBytes -= len(s.resizeOps[0].bytes)
-			s.resizeOps[0].bytes = nil
-			if len(s.resizeOps) > 1 {
-				s.resizeOps = s.resizeOps[1:]
-			} else {
-				s.resizeOps = s.resizeOps[:0]
-			}
-		}
-		s.opsBytes += len(tail)
-		s.resizeOps = append(s.resizeOps, shadowResizeOp{bytes: tail, size: size})
+		s.enqueueOpLocked(shadowOp{
+			bytes:    tail,
+			endSeq:   s.streamSeq,
+			dropped:  dropped,
+			isResize: true,
+			size:     size,
+		})
 	}
+	s.mu.Unlock()
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+}
+
+// RecordDetach marks a non-blocking stream boundary when a client disconnects
+// so a later return to the same session can update only the viewport and newly
+// scrolled lines even after megabytes of in-place spinner redraws.
+func (s *shadowScreen) RecordDetach(byteSeq uint64) {
+	if s.closing.Load() {
+		return
+	}
+	s.mu.Lock()
+	if s.closing.Load() {
+		s.mu.Unlock()
+		return
+	}
+	tail := s.pending.take()
+	dropped := s.pendingDropped
+	s.pendingDropped = false
+	seq := s.streamSeq
+	if byteSeq > seq {
+		seq = byteSeq
+	}
+	if len(tail) == 0 && !dropped && len(s.ops) > 0 && s.ops[len(s.ops)-1].isDetach && s.ops[len(s.ops)-1].endSeq == seq {
+		s.mu.Unlock()
+		return
+	}
+	s.enqueueOpLocked(shadowOp{
+		bytes:    tail,
+		endSeq:   seq,
+		dropped:  dropped,
+		isDetach: true,
+	})
 	s.mu.Unlock()
 	select {
 	case s.wake <- struct{}{}:
@@ -492,6 +737,90 @@ func (s *shadowScreen) AttachSnapshotLimit(maxBytes int) []byte {
 	return s.snapshot(false, maxBytes)
 }
 
+// AttachTwoPhaseSnapshotLimit renders a fast visible-viewport snapshot first
+// (phase 1) followed by the full scrollback+viewport snapshot (phase 2) when
+// the main screen has substantial scrollback history (>1 screen or >16 KiB).
+// For alternate screens or sessions with little scrollback, viewport is nil
+// and full holds the standard single-phase snapshot.
+func (s *shadowScreen) AttachTwoPhaseSnapshotLimit(maxBytes int) (viewport, full []byte) {
+	if s.closing.Load() {
+		return nil, nil
+	}
+	if maxBytes <= 0 {
+		maxBytes = defaultSnapshotBytes
+	} else {
+		maxBytes = min(maxScrollbackStoreBytes, max(minSnapshotBytes, maxBytes))
+	}
+	s.emuMu.Lock()
+	defer s.emuMu.Unlock()
+	s.flushPendingLocked()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.hasOutput {
+		return nil, nil
+	}
+	if s.altScreen {
+		return nil, s.renderLocked(false, maxBytes)
+	}
+	width := s.e.Width()
+	height := s.e.Height()
+	posX, posY := s.e.CursorPosition()
+	curY := min(max(0, posY), max(0, height-1))
+	curX := min(max(0, posX), max(0, width-1))
+
+	rows := make([]vtscreen.RenderedRow, height)
+	lastRow := -1
+	for y := 0; y < height; y++ {
+		row := s.e.RenderMainRow(y)
+		rows[y] = row
+		if row.Width > 0 {
+			lastRow = y
+		}
+	}
+	var modes bytes.Buffer
+	s.writeModesLocked(&modes)
+	endRow := max(lastRow, curY)
+	viewportBytes := 0
+	for y := 0; y <= endRow; y++ {
+		viewportBytes += len(rows[y].Text) + 5
+	}
+	const frameOverhead = 64
+	scrollbackBudget := max(0, maxBytes-viewportBytes-modes.Len()-frameOverhead)
+	sbRows := s.scrollback.tail(scrollbackBudget)
+	if len(sbRows) == 0 && lastRow < 0 && curY == 0 && curX == 0 {
+		return nil, modes.Bytes()
+	}
+	full = s.renderMainFrameLocked(false, sbRows, rows, endRow, curX, curY, width, viewportBytes, modes.Bytes())
+	sbBytes := 0
+	for _, line := range sbRows {
+		sbBytes += len(line.Text) + 5
+	}
+	if len(sbRows) <= height && sbBytes <= 16*1024 {
+		return nil, full
+	}
+	// Include only the bottom scrollback lines that will still be visible above
+	// rows[0..endRow] after phase 2, so phase 1 and phase 2 align pixel-for-pixel.
+	var phase1Sb []vtscreen.ScrollbackLine
+	if need := height - (endRow + 1); need > 0 && len(sbRows) > 0 {
+		used := 0
+		start := len(sbRows)
+		for i := len(sbRows) - 1; i >= 0 && used < need; i-- {
+			rowSpan := 1
+			if width > 0 && sbRows[i].Width > width {
+				rowSpan = (sbRows[i].Width + width - 1) / width
+			}
+			if used+rowSpan > need && start < len(sbRows) {
+				break
+			}
+			used += rowSpan
+			start = i
+		}
+		phase1Sb = sbRows[start:]
+	}
+	viewport = s.renderMainFrameLocked(false, phase1Sb, rows, endRow, curX, curY, width, viewportBytes, modes.Bytes())
+	return viewport, full
+}
+
 // ResyncSnapshot renders a full-screen synchronization sequence after a slow
 // client's output queue overflowed and skipped intermediate bytes.
 func (s *shadowScreen) ResyncSnapshot() []byte {
@@ -502,6 +831,156 @@ func (s *shadowScreen) ResyncSnapshot() []byte {
 // to maxBytes.
 func (s *shadowScreen) ResyncSnapshotLimit(maxBytes int) []byte {
 	return s.snapshot(true, maxBytes)
+}
+
+// DeltaSnapshotLimit renders an incremental main-screen update containing only
+// newly scrolled lines (since the matching detach checkpoint for sinceByteSeq)
+// plus the current viewport, without clearing existing terminal scrollback.
+// Returns (nil, false) when a full attach snapshot is required.
+func (s *shadowScreen) DeltaSnapshotLimit(sinceByteSeq uint64, maxBytes int) ([]byte, bool) {
+	if s.closing.Load() {
+		return nil, false
+	}
+	if maxBytes <= 0 {
+		maxBytes = defaultSnapshotBytes
+	} else {
+		maxBytes = min(maxScrollbackStoreBytes, max(minSnapshotBytes, maxBytes))
+	}
+	s.emuMu.Lock()
+	defer s.emuMu.Unlock()
+	s.flushPendingLocked()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.hasOutput || s.altScreen {
+		return nil, false
+	}
+	cp, ok := s.matchCheckpointLocked(sinceByteSeq)
+	if !ok {
+		return nil, false
+	}
+	return s.renderDeltaLocked(cp.sbSeq, maxBytes)
+}
+
+func (s *shadowScreen) matchCheckpointLocked(sinceByteSeq uint64) (detachCheckpoint, bool) {
+	for i := len(s.checkpoints) - 1; i >= 0; i-- {
+		cp := s.checkpoints[i]
+		if cp.sbEpoch != s.scrollback.epoch {
+			continue
+		}
+		if cp.byteSeq < sinceByteSeq || cp.byteSeq-sinceByteSeq > maxDetachLagBytes {
+			continue
+		}
+		if cp.byteSeq == sinceByteSeq || cp.lastScrollByteSeq <= sinceByteSeq {
+			return cp, true
+		}
+	}
+	return detachCheckpoint{}, false
+}
+
+func (s *shadowScreen) renderDeltaLocked(sinceSbSeq uint64, maxBytes int) ([]byte, bool) {
+	width := s.e.Width()
+	height := s.e.Height()
+	posX, posY := s.e.CursorPosition()
+	curY := min(max(0, posY), max(0, height-1))
+	curX := min(max(0, posX), max(0, width-1))
+
+	rows := make([]vtscreen.RenderedRow, height)
+	lastRow := -1
+	for y := 0; y < height; y++ {
+		row := s.e.RenderMainRow(y)
+		rows[y] = row
+		if row.Width > 0 {
+			lastRow = y
+		}
+	}
+	var modes bytes.Buffer
+	s.writeModesLocked(&modes)
+	endRow := max(lastRow, curY)
+	const frameOverhead = 96
+	fullViewportBytes := 0
+	for y := 0; y < height; y++ {
+		fullViewportBytes += len(rows[y].Text) + 5
+	}
+	sbBudget := max(0, maxBytes-fullViewportBytes-modes.Len()-frameOverhead)
+	newSbRows, ok := s.scrollback.since(sinceSbSeq, sbBudget)
+	if !ok {
+		return nil, false
+	}
+
+	var b bytes.Buffer
+	est := fullViewportBytes + modes.Len() + frameOverhead
+	for _, line := range newSbRows {
+		est += len(line.Text) + 5
+	}
+	b.Grow(est)
+	// Repaint in place from row 1 col 1 without ED 2 or ED 3 so the client's
+	// existing native scrollback buffer stays completely intact.
+	b.WriteString("\x1b[?2026h\x1b[?25l\x1b[0m\x1b[r\x1b[H")
+	emitEnd := endRow
+	if len(newSbRows) > 0 {
+		// Emit all height viewport rows after newSbRows so the terminal scrolls
+		// up by exactly len(newSbRows), pushing newSbRows into native scrollback
+		// right behind the previously rendered history.
+		emitEnd = height - 1
+	}
+	emitted := false
+	prevJoined := false
+	logicalWidth := 0
+	for i, line := range newSbRows {
+		if emitted && !prevJoined {
+			b.WriteString("\r\n")
+		}
+		b.WriteString(line.Text)
+		logicalWidth += line.Width
+		joinedToNext := false
+		if line.Wrapped {
+			if i+1 < len(newSbRows) {
+				next := newSbRows[i+1]
+				if next.Text != "" && (line.Width >= width || line.Width+next.FirstWidth > width) {
+					joinedToNext = true
+				}
+			} else if rows[0].Text != "" && (line.Width >= width || line.Width+rows[0].FirstWidth > width) {
+				joinedToNext = true
+			}
+		}
+		if !joinedToNext {
+			if width <= 0 || logicalWidth == 0 || logicalWidth%width != 0 {
+				b.WriteString("\x1b[K")
+			}
+			logicalWidth = 0
+		}
+		prevJoined = joinedToNext
+		emitted = true
+	}
+	for y := 0; y <= emitEnd; y++ {
+		if emitted && !prevJoined {
+			b.WriteString("\r\n")
+		}
+		row := rows[y]
+		b.WriteString(row.Text)
+		logicalWidth += row.Width
+		joinedToNext := false
+		if y < emitEnd && row.Wrapped && rows[y+1].Text != "" {
+			if row.Width >= width || row.Width+rows[y+1].FirstWidth > width {
+				joinedToNext = true
+			}
+		}
+		if !joinedToNext {
+			if width <= 0 || logicalWidth == 0 || logicalWidth%width != 0 {
+				b.WriteString("\x1b[K")
+			}
+			logicalWidth = 0
+		}
+		prevJoined = joinedToNext
+		emitted = true
+	}
+	if len(newSbRows) == 0 && emitEnd < height-1 {
+		fmt.Fprintf(&b, "\x1b[%d;1H\x1b[J", emitEnd+2)
+	}
+	fmt.Fprintf(&b, "\x1b[%d;%dH", curY+1, curX+1)
+	b.Write(modes.Bytes())
+	b.WriteString("\x1b[?2026l")
+	return b.Bytes(), true
 }
 
 func (s *shadowScreen) snapshot(fullReset bool, maxBytes int) []byte {
@@ -526,15 +1005,16 @@ func (s *shadowScreen) snapshot(fullReset bool, maxBytes int) []byte {
 
 func (s *shadowScreen) renderLocked(fullReset bool, maxBytes int) []byte {
 	var b bytes.Buffer
+	width := s.e.Width()
 	height := s.e.Height()
-	pos := s.e.CursorPosition()
-	curY := min(max(0, pos.Y), max(0, height-1))
-	curX := min(max(0, pos.X), max(0, s.e.Width()-1))
+	posX, posY := s.e.CursorPosition()
+	curY := min(max(0, posY), max(0, height-1))
+	curX := min(max(0, posX), max(0, width-1))
 
 	if s.altScreen {
 		b.WriteString("\x1b[?2026h\x1b[?1049h\x1b[?25l\x1b[0m\x1b[r\x1b[H\x1b[2J")
 		for y := 0; y < height; y++ {
-			if row, ok := vtscreen.RenderRowTrimmed(s.e, y); ok {
+			if row, ok := s.e.RenderRowTrimmed(y); ok {
 				fmt.Fprintf(&b, "\x1b[%d;1H%s", y+1, row)
 			}
 		}
@@ -544,24 +1024,25 @@ func (s *shadowScreen) renderLocked(fullReset bool, maxBytes int) []byte {
 		return b.Bytes()
 	}
 
-	rows := make([]string, height)
+	rows := make([]vtscreen.RenderedRow, height)
 	lastRow := -1
 	for y := 0; y < height; y++ {
-		if row, ok := vtscreen.RenderRowTrimmed(s.e, y); ok {
-			rows[y] = row
+		row := s.e.RenderMainRow(y)
+		rows[y] = row
+		if row.Width > 0 {
 			lastRow = y
 		}
 	}
 	// Main-screen attach & overflow resync: stream retained scrollback up to the
 	// remaining byte budget followed by the visible viewport inside Synchronized
-	// Output. Overflow resync first leaves any alternate screen and clears both
-	// viewport and scrollback so partial leaked burst prefixes are wiped cleanly.
+	// Output. Soft-wrapped rows omit hard CR/LF between continuations so modern
+	// terminals reflow history cleanly when widened or narrowed.
 	var modes bytes.Buffer
 	s.writeModesLocked(&modes)
 	endRow := max(lastRow, curY)
 	viewportBytes := 0
 	for y := 0; y <= endRow; y++ {
-		viewportBytes += len(rows[y]) + 5
+		viewportBytes += len(rows[y].Text) + 5
 	}
 	const frameOverhead = 64
 	scrollbackBudget := max(0, maxBytes-viewportBytes-modes.Len()-frameOverhead)
@@ -569,33 +1050,79 @@ func (s *shadowScreen) renderLocked(fullReset bool, maxBytes int) []byte {
 	if !fullReset && len(sbRows) == 0 && lastRow < 0 && curY == 0 && curX == 0 {
 		return modes.Bytes()
 	}
+	return s.renderMainFrameLocked(fullReset, sbRows, rows, endRow, curX, curY, width, viewportBytes, modes.Bytes())
+}
+
+func (s *shadowScreen) renderMainFrameLocked(fullReset bool, sbRows []vtscreen.ScrollbackLine, rows []vtscreen.RenderedRow, endRow, curX, curY, width, viewportBytes int, modes []byte) []byte {
+	var b bytes.Buffer
+	const frameOverhead = 64
+	est := viewportBytes + len(modes) + frameOverhead
+	for _, line := range sbRows {
+		est += len(line.Text) + 5
+	}
+	b.Grow(est)
 	if fullReset {
 		b.WriteString("\x1b[?2026h\x1b[?1049l\x1b[?25l\x1b[0m\x1b[r\x1b[H\x1b[2J\x1b[3J")
 	} else {
 		b.WriteString("\x1b[?2026h\x1b[?25l\x1b[0m")
 	}
-	emitted := 0
-	for _, line := range sbRows {
-		if emitted > 0 {
+	row0RunEnd := 0
+	for row0RunEnd < endRow && rows[row0RunEnd].Wrapped {
+		row0RunEnd++
+	}
+	emitted := false
+	prevJoined := false
+	logicalWidth := 0
+	for i, line := range sbRows {
+		if emitted && !prevJoined {
 			b.WriteString("\r\n")
 		}
-		b.WriteString(line)
-		b.WriteString("\x1b[K")
-		emitted++
+		b.WriteString(line.Text)
+		logicalWidth += line.Width
+		joinedToNext := false
+		if line.Wrapped {
+			if i+1 < len(sbRows) {
+				joinedToNext = sbRows[i+1].Text != ""
+			} else {
+				joinedToNext = rows[0].Text != "" && curY > row0RunEnd
+			}
+		}
+		if !joinedToNext {
+			if width <= 0 || logicalWidth == 0 || logicalWidth%width != 0 {
+				b.WriteString("\x1b[K")
+			}
+			logicalWidth = 0
+		}
+		prevJoined = joinedToNext
+		emitted = true
 	}
 	for y := 0; y <= endRow; y++ {
-		if emitted > 0 {
+		if emitted && !prevJoined {
 			b.WriteString("\r\n")
 		}
-		b.WriteString(rows[y])
-		b.WriteString("\x1b[K")
-		emitted++
+		row := rows[y]
+		b.WriteString(row.Text)
+		logicalWidth += row.Width
+		joinedToNext := false
+		if y < endRow && row.Wrapped && rows[y+1].Text != "" {
+			if row.Width >= width || row.Width+rows[y+1].FirstWidth > width {
+				joinedToNext = true
+			}
+		}
+		if !joinedToNext {
+			if width <= 0 || logicalWidth == 0 || logicalWidth%width != 0 {
+				b.WriteString("\x1b[K")
+			}
+			logicalWidth = 0
+		}
+		prevJoined = joinedToNext
+		emitted = true
 	}
 	if curY < endRow {
 		fmt.Fprintf(&b, "\x1b[%dA", endRow-curY)
 	}
 	fmt.Fprintf(&b, "\x1b[%dG", curX+1)
-	b.Write(modes.Bytes())
+	b.Write(modes)
 	b.WriteString("\x1b[?2026l")
 	return b.Bytes()
 }
@@ -640,11 +1167,4 @@ func (s *shadowScreen) Close() {
 		close(s.stop)
 	}
 	<-s.workerDone
-	s.emuMu.Lock()
-	// Trigger one DSR reply so the drain goroutine exits before e.Close()
-	// writes x/vt's non-atomic closed field.
-	_, _ = s.e.Write([]byte("\x1b[6n"))
-	<-s.drainDone
-	_ = s.e.Close()
-	s.emuMu.Unlock()
 }

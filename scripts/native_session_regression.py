@@ -134,12 +134,12 @@ def check_shell_prompt_prefix(h):
     ENV.pop("TDOCK_NO_PROMPT", None)
     try:
         ref = h.create("demo-shell", bash)
-        until(lambda: b"(demo-shell) " in h.cli("logs", ref).stdout, seconds=6)
+        until(lambda: b"[demo-shell] " in h.cli("logs", ref).stdout, seconds=6)
         h.cli("rename", ref, "renamed-shell")
         pid, fd = h.spawn_tty("attach", ref)
-        wait_output(fd, b"(demo-shell) ")
+        wait_output(fd, b"[demo-shell] ")
         os.write(fd, b"\r")
-        wait_output(fd, b"(renamed-shell) ")
+        wait_output(fd, b"[renamed-shell] ")
         os.write(fd, b"\x11")
         assert h.join(pid) == 0
         h.cli("stop", ref)
@@ -147,7 +147,7 @@ def check_shell_prompt_prefix(h):
     finally:
         ENV.clear()
         ENV.update(saved)
-    print("PASS interactive bash prompt shows (name) prefix and updates live on rename", flush=True)
+    print("PASS interactive bash prompt shows [name] prefix and updates live on rename", flush=True)
 
 
 def check_overflow_self_healing(h):
@@ -334,27 +334,54 @@ def check_reconnect_snapshot_follows_burst_limit(h):
     ref = h.create("snap-budget", sys.executable, "-c", script)
     until(lambda: b"SNAP-END>" in h.cli("logs", ref).stdout, seconds=15)
     try:
+        # 1. Default quick replay (switch-limit = 64k) loads ~64 KiB on attach,
+        # and pressing Ctrl+B e or F11 expands in-place to full burst-limit (512k).
+        h.cli("settings", "set", "switch-limit", "64k")
+        h.cli("settings", "set", "burst-limit", "512k")
+        pid0, fd0 = h.spawn_tty("attach", ref)
+        raw64 = wait_output(fd0, b"SNAP-END>", timeout=10)
+        os.write(fd0, b"\x02e")
+        expanded_ctrl_be = wait_output(fd0, b"SNAP-END>", timeout=10)
+        os.write(fd0, b"\x02d")
+        assert h.join(pid0) == 0
+
+        pid0b, fd0b = h.spawn_tty("attach", ref)
+        raw64b = wait_output(fd0b, b"SNAP-END>", timeout=10)
+        os.write(fd0b, b"\x1b[23~")
+        expanded_f11 = wait_output(fd0b, b"SNAP-END>", timeout=10)
+        os.write(fd0b, b"\x11")
+        assert h.join(pid0b) == 0
+
+        # 2. --full attaches directly with burst-limit (128k vs 512k).
         h.cli("settings", "set", "burst-limit", "128k")
-        pid1, fd1 = h.spawn_tty("attach", ref)
+        pid1, fd1 = h.spawn_tty("attach", "--full", ref)
         raw128 = wait_output(fd1, b"SNAP-END>", timeout=10)
         os.write(fd1, b"\x11")
         assert h.join(pid1) == 0
 
         h.cli("settings", "set", "burst-limit", "512k")
-        pid2, fd2 = h.spawn_tty("attach", ref)
+        pid2, fd2 = h.spawn_tty("attach", "--full", ref)
         raw512 = wait_output(fd2, b"SNAP-END>", timeout=10)
         os.write(fd2, b"\x11")
         assert h.join(pid2) == 0
     finally:
+        h.cli("settings", "set", "switch-limit", "64k")
         h.cli("settings", "set", "burst-limit", "512k")
         h.cli("stop", ref)
         h.cli("delete", ref)
 
-    assert 96 * 1024 <= len(raw128) <= 150 * 1024, f"128k reconnect snapshot out of range: {len(raw128)}"
-    assert 400 * 1024 <= len(raw512) <= 540 * 1024, f"512k reconnect snapshot out of range: {len(raw512)}"
+    assert 48 * 1024 <= len(raw64) <= 84 * 1024, f"64k quick replay out of range: {len(raw64)}"
+    assert 48 * 1024 <= len(raw64b) <= 84 * 1024, f"64k second quick replay out of range: {len(raw64b)}"
+    assert 400 * 1024 <= len(expanded_ctrl_be) <= 540 * 1024, f"Ctrl+B e expand snapshot out of range: {len(expanded_ctrl_be)}"
+    assert 400 * 1024 <= len(expanded_f11) <= 540 * 1024, f"F11 expand snapshot out of range: {len(expanded_f11)}"
+    assert 96 * 1024 <= len(raw128) <= 150 * 1024, f"128k full snapshot out of range: {len(raw128)}"
+    assert 400 * 1024 <= len(raw512) <= 540 * 1024, f"512k full snapshot out of range: {len(raw512)}"
+    assert b"ROW-05000" in raw64 and b"ROW-02500" not in raw64
+    assert b"ROW-02500" in expanded_ctrl_be and b"ROW-05000" in expanded_ctrl_be
+    assert b"ROW-02500" in expanded_f11 and b"ROW-05000" in expanded_f11
     assert b"ROW-05000" in raw128 and b"ROW-05000" in raw512
     assert b"ROW-02500" in raw512 and b"ROW-02500" not in raw128
-    print(f"PASS reconnect snapshot scales with burst-limit (128k->{len(raw128)//1024} KiB, 512k->{len(raw512)//1024} KiB)", flush=True)
+    print(f"PASS quick replay (64k->{len(raw64)//1024} KiB), Ctrl+B e/F11 expand (->{len(expanded_ctrl_be)//1024}/{len(expanded_f11)//1024} KiB), and --full (128k->{len(raw128)//1024} KiB, 512k->{len(raw512)//1024} KiB)", flush=True)
 
 
 def check_tui_session_switch_and_delta_resume(h):
@@ -433,6 +460,273 @@ def check_tui_session_switch_and_delta_resume(h):
     print("PASS TUI delta resume skips history reload across alt-screen visits and clears on session switch", flush=True)
 
 
+def check_tui_long_spinner_detach_resumes_without_scrollback_reload(h):
+    # Simulate agy blinking an in-place spinner for >600 KiB (>512 KiB burst
+    # limit) while detached in the TUI. Returning to the same session must update
+    # only the viewport incrementally without \x1b[3J or replaying HIST-001.
+    trigger = pathlib.Path(h.root) / "spinner-trigger"
+    done_flag = pathlib.Path(h.root) / "spinner-done"
+    script = "\n".join([
+        "import os, sys, time",
+        "for i in range(1, 121): sys.stdout.write(f'HIST-{i:03d} ' + 'x'*50 + '\\n')",
+        "sys.stdout.write('SPINNER-INIT\\n● working 0')",
+        "sys.stdout.flush()",
+        f"trig = {str(trigger)!r}",
+        f"done = {str(done_flag)!r}",
+        "while not os.path.exists(trig): time.sleep(0.05)",
+        "for batch in range(10):",
+        "    out = []",
+        "    for i in range(1800):",
+        "        g = '●' if i % 2 == 0 else '○'",
+        "        out.append(f'\\x1b[?25l\\r{g} working {batch}-{i}\\x1b[K\\x1b[?25h')",
+        "    sys.stdout.write(''.join(out))",
+        "    sys.stdout.flush()",
+        "    time.sleep(0.05)",
+        "sys.stdout.write('\\r● SPINNER-FINAL-OK\\x1b[K')",
+        "sys.stdout.flush()",
+        "open(done, 'w').write('ok')",
+        "input()",
+    ])
+    ref = h.create("agy-spinner", sys.executable, "-c", script)
+    until(lambda: b"SPINNER-INIT" in h.cli("logs", ref).stdout)
+
+    tui_pid, tui_fd = h.spawn_tty()
+    tui_term = Terminal()
+    wait_view(tui_fd, tui_term, lambda s: "agy-spinner" in s and "Memory" in s)
+
+    # First attach: loads initial scrollback + SPINNER-INIT.
+    os.write(tui_fd, b"\r")
+    first_raw = wait_output(tui_fd, b"working 0")
+    tui_term.feed(first_raw)
+    assert b"HIST-001" in first_raw
+    os.write(tui_fd, b"\x11")
+    wait_view(tui_fd, tui_term, lambda s: "agy-spinner" in s and "Memory" in s)
+
+    # Trigger >650 KiB of in-place spinner redraws while detached in TUI.
+    trigger.write_text("go")
+    until(lambda: done_flag.exists(), seconds=15)
+    time.sleep(0.15)
+
+    # Re-enter agy-spinner: must resume incrementally without clearing scrollback
+    # or replaying HIST-001, and with a compact wire payload (<32 KiB).
+    os.write(tui_fd, b"\r")
+    resume_raw = wait_output(tui_fd, b"SPINNER-FINAL-OK", timeout=10)
+    tui_term.feed(resume_raw)
+    after_tui = resume_raw.split(b"\x1b[?1049l", 1)[-1]
+    assert b"\x1b[3J" not in after_tui and b"\x1b[2J" not in after_tui, after_tui[:200]
+    assert b"HIST-001" not in resume_raw, "spinner resume unexpectedly replayed old scrollback"
+    assert len(resume_raw) < 32 * 1024, f"expected compact incremental resume, got {len(resume_raw)} bytes"
+    assert "SPINNER-FINAL-OK" in "\n".join(tui_term.main.display), tui_term.main.display
+
+    os.write(tui_fd, b"\x11")
+    wait_view(tui_fd, tui_term, lambda s: "agy-spinner" in s and "Memory" in s)
+    os.write(tui_fd, b"q")
+    assert h.join(tui_pid, on_output=tui_term.feed) == 0
+    h.cli("stop", ref)
+    h.cli("delete", ref)
+    print(f"PASS TUI long spinner detach (>650 KiB) resumes incrementally ({len(resume_raw)} B) without scrollback reload", flush=True)
+
+
+def check_tui_two_phase_viewport_first_and_backfill(h):
+    # Emulate a ?2026-capable terminal (iTerm2/Ghostty/WezTerm/Kitty/VS Code)
+    # replying to DECRQM ?2026$p + DA1: entering a session with long history must
+    # bridge ?2026h across TUI ?1049l, deliver phase 1 (viewport closest to live
+    # output) first, and silently backfill full scrollback in phase 2.
+    script = (
+        "import sys; "
+        "[sys.stdout.write(f'HIST-{i:03d} ' + 'x'*50 + '\\n') for i in range(1, 161)]; "
+        "sys.stdout.write('TWO-PHASE-PROMPT> '); sys.stdout.flush(); input()"
+    )
+    ref = h.create("two-phase-sess", sys.executable, "-c", script)
+    until(lambda: b"TWO-PHASE-PROMPT>" in h.cli("logs", ref).stdout)
+
+    tui_pid, tui_fd = h.spawn_tty()
+    tui_term = Terminal()
+    # Answer the startup DECRQM ?2026$p + DA1 probe immediately.
+    probe_raw = wait_output(tui_fd, b"\x1b[?2026$p\x1b[c", timeout=5)
+    tui_term.feed(probe_raw)
+    os.write(tui_fd, b"\x1b[?2026;2$y\x1b[?62;22c")
+    wait_view(tui_fd, tui_term, lambda s: "two-phase-sess" in s and "Memory" in s)
+
+    # Enter two-phase-sess: phase 1 (viewport closest to live output, ending in
+    # ?2026l) must arrive BEFORE phase 2's banner + HIST-001..HIST-160 backfill
+    # + second TWO-PHASE-PROMPT>.
+    os.write(tui_fd, b"\r")
+    raw = wait_output(tui_fd, b"HIST-001", timeout=5)
+    while raw.count(b"TWO-PHASE-PROMPT>") < 2:
+        raw += drain(tui_fd, 0.05)
+
+    idx_bridge = raw.find(b"\x1b[?2026h\x1b[?1049l")
+    idx_p1_prompt = raw.find(b"TWO-PHASE-PROMPT>")
+    idx_p1_end = raw.find(b"\x1b[?2026l", idx_p1_prompt)
+    idx_p2_banner = raw.find(b"Ctrl+Q or F12 to detach", idx_p1_end)
+    idx_hist001 = raw.find(b"HIST-001", idx_p2_banner)
+    idx_p2_prompt = raw.find(b"TWO-PHASE-PROMPT>", idx_hist001)
+    assert (
+        idx_bridge >= 0
+        and idx_bridge < idx_p1_prompt < idx_p1_end < idx_p2_banner < idx_hist001 < idx_p2_prompt
+    ), (idx_bridge, idx_p1_prompt, idx_p1_end, idx_p2_banner, idx_hist001, idx_p2_prompt)
+    assert b"HIST-001" not in raw[:idx_p1_end], "phase 1 unexpectedly included old scrollback"
+    tui_term.feed(raw)
+    assert "TWO-PHASE-PROMPT>" in "\n".join(tui_term.main.display)
+
+    os.write(tui_fd, b"\x11")
+    wait_view(tui_fd, tui_term, lambda s: "two-phase-sess" in s and "Memory" in s)
+    os.write(tui_fd, b"q")
+    assert h.join(tui_pid, on_output=tui_term.feed) == 0
+    h.cli("stop", ref)
+    h.cli("delete", ref)
+    print("PASS ?2026 terminal bridges TUI exit cleanly, paints viewport first, and backfills full scrollback", flush=True)
+
+
+def check_main_screen_reflow_on_widen(h):
+    ascii_para = (
+        "STREAMING-START "
+        + " ".join(f"word{i:02d}" for i in range(1, 20))
+        + " STREAMING-END"
+    )
+    cjk_para = "中文流式输出测试：这是一段在窄窗口下没有任何硬换行的长段落，窗口拉宽重新附着后应该完整展开到同一行，不能丢字也不能插入多余换行。"
+    script = "\n".join([
+        "import sys",
+        f"ascii_para = {ascii_para!r}",
+        f"cjk_para = {cjk_para!r}",
+        "for i in range(1, 25): sys.stdout.write(f'PAD-{i:02d}\\n')",
+        "sys.stdout.write(ascii_para + '\\n')",
+        "sys.stdout.write(cjk_para + '\\n')",
+        "sys.stdout.write('HARD-A\\nHARD-B\\n')",
+        "sys.stdout.write('REFLOW-READY> ')",
+        "sys.stdout.flush()",
+        "input()",
+    ])
+    ref = h.create("reflow-agent", sys.executable, "-c", script)
+    until(lambda: b"REFLOW-READY>" in h.cli("logs", ref).stdout)
+
+    # First attach at narrow 80 cols (the session's creation width): verify the
+    # replayed snapshot preserves soft-wrap (no hard CR/LF injected inside).
+    p1, f1 = h.spawn_tty("attach", ref)
+    raw_narrow = wait_output(f1, b"REFLOW-READY>")
+    assert ascii_para.encode() in raw_narrow, raw_narrow
+    assert cjk_para.encode("utf-8") in raw_narrow, raw_narrow
+    os.write(f1, b"\x11")
+    assert h.join(p1) == 0
+
+    # Re-attach from a wider 180-col terminal: both paragraphs must render on
+    # single unbroken lines while explicit hard newlines stay separate.
+    p2, f2 = h.spawn_tty("attach", ref, size=(30, 180))
+    t2 = Terminal(180, 30)
+    raw_wide = wait_output(f2, b"REFLOW-READY>")
+    t2.feed(raw_wide)
+    assert ascii_para.encode() in raw_wide, raw_wide
+    assert cjk_para.encode("utf-8") in raw_wide, raw_wide
+    rows = [line.rstrip() for line in t2.display]
+    assert any(ascii_para in row for row in rows), rows
+    assert any(cjk_para in row for row in rows), rows
+    hard_a_idx = next(i for i, row in enumerate(rows) if "HARD-A" in row)
+    assert "HARD-B" in rows[hard_a_idx + 1], rows[hard_a_idx:hard_a_idx + 3]
+
+    os.write(f2, b"\x11")
+    assert h.join(p2) == 0
+    h.cli("stop", ref)
+    h.cli("delete", ref)
+    print("PASS main-screen snapshots preserve soft wraps and reflow ASCII+CJK on widen", flush=True)
+
+
+def check_browse_live_preview_without_resize(h):
+    trigger = pathlib.Path(h.root) / "browse-trigger"
+    script = "\n".join([
+        "import fcntl, os, struct, sys, termios, time",
+        "def sz():",
+        "    r, c = struct.unpack('HHHH', fcntl.ioctl(1, termios.TIOCGWINSZ, b'\\x00'*8))[:2]",
+        "    return f'{r}x{c}'",
+        "sys.stdout.write(f'\\x1b[32mBROWSE-INIT-1\\x1b[0m INIT={sz()}\\n')",
+        "sys.stdout.flush()",
+        f"while not os.path.exists({str(trigger)!r}): time.sleep(0.02)",
+        "sys.stdout.write(f'BROWSE-LIVE-2 SIZE={sz()}\\nPROMPT> ')",
+        "sys.stdout.flush()",
+        "input()",
+    ])
+    ref = h.create("browse-live", sys.executable, "-c", script)
+    until(lambda: b"BROWSE-INIT-1" in h.cli("logs", ref).stdout)
+
+    # Open TUI on a larger 40x100 terminal: Sessions tab shows golden-ratio preview directly without resizing the 24x80 task.
+    pid, fd = h.spawn_tty(size=(40, 100))
+    term = Terminal(100, 40)
+    try:
+        wait_view(fd, term, lambda s: "browse-live" in s and "━━ browse-live ━" in s and "BROWSE-INIT-1" in s)
+        assert "read-only" not in "\n".join(term.display)
+
+        # Verify Sessions uses golden-ratio lower split (divider sits near row ~18 of 40).
+        div_row = next(i for i, line in enumerate(term.display) if "━━ browse-live ━" in line)
+        assert 14 <= div_row <= 22, f"unexpected golden-ratio divider row {div_row} in 40-row terminal"
+
+        # Trigger new PTY output while staying on Sessions: live push appears immediately without resizing PTY.
+        trigger.write_text("go")
+        wait_view(fd, term, lambda s: "BROWSE-LIVE-2" in s and "SIZE=24x80" in s, timeout=3)
+
+        # Enter attaches natively; Ctrl+Q returns straight back to Sessions with live preview.
+        os.write(fd, b"\r")
+        term.feed(wait_output(fd, b"PROMPT>"))
+        os.write(fd, b"\x11")
+        wait_view(fd, term, lambda s: "› Sessions" in s and "BROWSE-LIVE-2" in s)
+
+        os.write(fd, b"q")
+        assert h.join(pid) == 0
+    finally:
+        h.cli("stop", ref)
+        h.cli("delete", ref)
+    print("PASS Sessions tab streams live read-only preview in golden-ratio split with name-only divider and no PTY resize", flush=True)
+
+
+def check_plugin_tab_live_preview_and_handoff(h):
+    plugins_dir = h.state / "plugins"
+    plugins_dir.mkdir(parents=True, exist_ok=True)
+    plugin_script = "\n".join([
+        "import fcntl, os, struct, sys, termios, tty",
+        "r, c = struct.unpack('HHHH', fcntl.ioctl(1, termios.TIOCGWINSZ, b'\\x00'*8))[:2]",
+        "sys.stdout.write(f'\\x1b[?1049h\\x1b[H\\x1b[36mPLUGIN-OK {c}x{r}\\x1b[0m\\r\\n')",
+        "sys.stdout.flush()",
+        "tty.setraw(0)",
+        "while True:",
+        "    ch = os.read(0, 1)",
+        "    if not ch: break",
+        "    sys.stdout.write(f'KEY:{ch.decode(errors=\"ignore\")}\\r\\n')",
+        "    sys.stdout.flush()",
+    ])
+    manifest = plugins_dir / "demo.json"
+    manifest.write_text(json.dumps({
+        "id": "demo",
+        "title": "Monitor",
+        "titles": {"en": "Monitor", "zh-CN": "性能"},
+        "command": [sys.executable, "-c", plugin_script],
+        "order": 10,
+    }))
+    try:
+        pid, fd = h.spawn_tty(size=(30, 100))
+        term = Terminal(100, 30)
+        wait_view(fd, term, lambda s: "Sessions" in s and "Monitor" in s and "Settings" in s)
+        os.write(fd, b"\x1b[C")  # Sessions -> Monitor (plugin)
+        # Viewport height is 30 - 5 = 25, width = 100 (full-width, zero padding).
+        wait_view(fd, term, lambda s: "› Monitor" in s and "PLUGIN-OK 100x25" in s, timeout=5)
+        # Enter enables in-place control; keys go straight to the plugin; Esc exits control without restarting.
+        os.write(fd, b"\r")
+        wait_view(fd, term, lambda s: "Controlling plugin" in s, timeout=3)
+        os.write(fd, b"k")
+        wait_view(fd, term, lambda s: "KEY:k" in s, timeout=3)
+        os.write(fd, b"\x1b")
+        wait_view(fd, term, lambda s: "Enter control" in s and "KEY:k" in s, timeout=3)
+        # Settings can disable the plugin and remove its tab.
+        os.write(fd, b",")
+        wait_view(fd, term, lambda s: "Plugin · Monitor" in s, timeout=3)
+        os.write(fd, b"\x1b[B" * 7 + b"\x1b[C\r")
+        wait_view(fd, term, lambda s: "Settings saved" in s and "Monitor" not in term.display[2], timeout=3)
+        os.write(fd, b"q")
+        assert h.join(pid) == 0
+    finally:
+        manifest.unlink(missing_ok=True)
+        h.cli("settings", "set", "plugin:demo", "on")
+    print("PASS Tab Plugin renders live full-width preview, controls in-place with Enter/Esc, and toggles in Settings", flush=True)
+
+
 def main():
     binary = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "bin/tdock").resolve()
     with tempfile.TemporaryDirectory(prefix="tdock-native-") as root:
@@ -445,8 +739,13 @@ def main():
             check_shared_smallest_window_and_title(h)
             check_small_join_snapshot_resizes_first(h)
             check_main_screen_scrollback_restored_on_reconnect(h)
+            check_main_screen_reflow_on_widen(h)
             check_reconnect_snapshot_follows_burst_limit(h)
             check_tui_session_switch_and_delta_resume(h)
+            check_tui_long_spinner_detach_resumes_without_scrollback_reload(h)
+            check_tui_two_phase_viewport_first_and_backfill(h)
+            check_browse_live_preview_without_resize(h)
+            check_plugin_tab_live_preview_and_handoff(h)
         finally:
             h.cleanup()
 

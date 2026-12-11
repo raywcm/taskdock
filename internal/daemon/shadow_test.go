@@ -204,3 +204,285 @@ func TestShadowScreenScrollbackScalesWithByteBudget(t *testing.T) {
 		t.Fatalf("expected strictly growing snapshots with budget: 64K=%d 256K=%d 512K=%d 1M=%d", len(snap64), len(snap256), len(snap512), len(snap1M))
 	}
 }
+
+func TestShadowScreenReflowsSoftWrappedScrollbackAndViewportAcrossResize(t *testing.T) {
+	// Start narrow (40x6), like Hermes in a small split pane.
+	s := newShadowScreen(task.Size{Rows: 6, Cols: 40})
+	defer s.Close()
+
+	asciiPara := "This is a long streaming paragraph without hard newlines that wraps across multiple narrow rows and must reflow cleanly when widened."
+	cjkPara := "这是一段在窄窗口下流式输出的中文长段落，没有任何硬换行符，窗口拉宽之后切回会话时应该自动展开重排，不能丢字也不能多出空格。"
+	hardLine1 := "HARD-ROW-1"
+	hardLine2 := "HARD-ROW-2"
+
+	s.Write([]byte(asciiPara + "\r\n"))
+	s.Write([]byte(cjkPara + "\r\n"))
+	s.Write([]byte(hardLine1 + "\r\n"))
+	s.Write([]byte(hardLine2 + "\r\n"))
+	s.Write([]byte("prompt> "))
+
+	// 1. Snapshot at the SAME narrow width must NOT insert hard \r\n inside
+	// soft-wrapped paragraphs so the host terminal can reflow them later.
+	narrowSnap := string(s.AttachSnapshot())
+	if !strings.Contains(narrowSnap, asciiPara) {
+		t.Fatalf("narrow snapshot injected hard break inside ASCII paragraph: %q", narrowSnap)
+	}
+	if !strings.Contains(narrowSnap, cjkPara) {
+		t.Fatalf("narrow snapshot broke or corrupted CJK paragraph: %q", narrowSnap)
+	}
+
+	// 2. Widen to 180 cols and snapshot: both scrollback and viewport must
+	// replay as unbroken logical lines while keeping explicit hard newlines.
+	s.Resize(task.Size{Rows: 10, Cols: 180})
+	wideSnap := string(s.AttachSnapshot())
+	if !strings.Contains(wideSnap, asciiPara) {
+		t.Fatalf("wide snapshot did not keep ASCII paragraph unbroken: %q", wideSnap)
+	}
+	if !strings.Contains(wideSnap, cjkPara) {
+		t.Fatalf("wide snapshot did not keep CJK paragraph unbroken: %q", wideSnap)
+	}
+	if !strings.Contains(wideSnap, hardLine1+"\x1b[K\r\n"+hardLine2) {
+		t.Fatalf("expected explicit hard newline preserved between hard lines: %q", wideSnap)
+	}
+
+	// 3. Narrow down and widen back: viewport content must not be truncated.
+	s.Resize(task.Size{Rows: 6, Cols: 25})
+	s.Resize(task.Size{Rows: 10, Cols: 180})
+	roundTrip := string(s.AttachSnapshot())
+	if !strings.Contains(roundTrip, asciiPara) || !strings.Contains(roundTrip, cjkPara) || !strings.Contains(roundTrip, "prompt>") {
+		t.Fatalf("shrink+widen round-trip lost text: %q", roundTrip)
+	}
+}
+
+func TestShadowScreenFullWidthRuleDoesNotEraseLastColumn(t *testing.T) {
+	s := newShadowScreen(task.Size{Rows: 5, Cols: 20})
+	defer s.Close()
+
+	rule := strings.Repeat("-", 20)
+	s.Write([]byte(rule + "\r\nnext"))
+	snap := string(s.AttachSnapshot())
+	if strings.Contains(snap, rule+"\x1b[K") {
+		t.Fatalf("full-width line must not emit EL 0 at column cols-1: %q", snap)
+	}
+	if !strings.Contains(snap, rule+"\r\nnext") {
+		t.Fatalf("expected full-width rule preserved before next line: %q", snap)
+	}
+}
+
+func TestShadowScreenReflowStraddlingScrollbackBoundaryAndCursorAboveStatusBar(t *testing.T) {
+	// 4 rows x 30 cols: a 90-char paragraph wraps into 3 rows; pushing 2 more
+	// lines puts its first row in scrollback and its remaining 2 rows in viewport,
+	// with cursor positioned on the input row above a bottom status line.
+	s := newShadowScreen(task.Size{Rows: 4, Cols: 30})
+	defer s.Close()
+
+	para := "AAAAABBBBBCCCCCDDDDDEEEEEFFFFFGGGGGHHHHHIIIIIJJJJJKKKKKLLLLLMMMMMNNNNNOOOOO"
+	s.Write([]byte(para + "\r\n"))
+	s.Write([]byte("input> hello\r\n"))
+	s.Write([]byte("status-bar"))
+	// Move cursor back up to the end of "input> hello" (1 row above status-bar).
+	s.Write([]byte("\x1b[1A\x1b[13G"))
+
+	// Widen to 120 cols: paragraph spanning scrollback+viewport must rejoin into
+	// one unbroken line, and cursor must still move 1 row up to col 13.
+	s.Resize(task.Size{Rows: 6, Cols: 120})
+	snap := string(s.AttachSnapshot())
+	if !strings.Contains(snap, para) {
+		t.Fatalf("expected straddling paragraph rejoined unbroken across scrollback+viewport: %q", snap)
+	}
+	if !strings.Contains(snap, "\x1b[1A\x1b[13G") {
+		t.Fatalf("expected cursor 1 row above status-bar at col 13, got %q", snap)
+	}
+}
+
+func TestShadowScreenDeltaSnapshotAfterLongSpinnerFloodPreservesScrollback(t *testing.T) {
+	s := newShadowScreen(task.Size{Rows: 10, Cols: 80})
+	defer s.Close()
+
+	var totalSeq uint64
+	write := func(p []byte) {
+		totalSeq += uint64(len(p))
+		s.Write(p)
+	}
+	for i := 1; i <= 150; i++ {
+		write([]byte(fmt.Sprintf("HIST-%03d %s\r\n", i, strings.Repeat("x", 60))))
+	}
+	write([]byte("ACTIVE-TASK\r\n"))
+	write([]byte("● spinning 0"))
+	detachSeq := totalSeq
+	s.RecordDetach(detachSeq)
+
+	// Simulate agy blinking its spinner in place for ~1 MiB (>512 KiB burst limit)
+	// in paced batches (real agy is ~1.6 KiB/s, well under the 256 KiB pending ring).
+	for batch := 0; batch < 16; batch++ {
+		for i := 0; i < 1500; i++ {
+			glyph := "●"
+			if i%2 == 1 {
+				glyph = "○"
+			}
+			write([]byte(fmt.Sprintf("\x1b[?25l\r%s spinning %d-%d\x1b[K\x1b[?25h", glyph, batch, i)))
+		}
+		s.emuMu.Lock()
+		s.flushPendingLocked()
+		s.emuMu.Unlock()
+	}
+	if totalSeq-detachSeq < 700*1024 {
+		t.Fatalf("expected >700 KiB spinner traffic, got %d", totalSeq-detachSeq)
+	}
+
+	delta, ok := s.DeltaSnapshotLimit(detachSeq, 512*1024)
+	if !ok {
+		t.Fatal("expected DeltaSnapshotLimit to succeed after in-place spinner flood")
+	}
+	if len(delta) > 4*1024 {
+		t.Fatalf("expected compact viewport delta (<4 KiB), got %d bytes", len(delta))
+	}
+	text := string(delta)
+	if strings.Contains(text, "\x1b[3J") || strings.Contains(text, "\x1b[2J") {
+		t.Fatalf("incremental delta must not clear outer scrollback: %q", text)
+	}
+	if strings.Contains(text, "HIST-001") {
+		t.Fatalf("incremental delta unexpectedly replayed old scrollback: %q", text)
+	}
+	if !strings.Contains(text, "spinning 15-1499") || !strings.Contains(text, "ACTIVE-TASK") {
+		t.Fatalf("incremental delta missing latest viewport content: %q", text)
+	}
+
+	// Also verify ED 3 (\x1b[3J) invalidates incremental delta so caller falls back safely.
+	write([]byte("\x1b[3J"))
+	if _, ok := s.DeltaSnapshotLimit(detachSeq, 512*1024); ok {
+		t.Fatal("expected DeltaSnapshotLimit to fail after ED 3 cleared scrollback")
+	}
+}
+
+func TestShadowScreenDeltaSnapshotAppendsOnlyNewScrollbackLines(t *testing.T) {
+	s := newShadowScreen(task.Size{Rows: 6, Cols: 40})
+	defer s.Close()
+
+	var totalSeq uint64
+	write := func(p []byte) {
+		totalSeq += uint64(len(p))
+		s.Write(p)
+	}
+	for i := 1; i <= 30; i++ {
+		write([]byte(fmt.Sprintf("OLD-%02d\r\n", i)))
+	}
+	write([]byte("PROMPT-BEFORE"))
+	detachSeq := totalSeq
+	s.RecordDetach(detachSeq)
+
+	// Emit in-place redraws + 4 brand-new lines that scroll into scrollback.
+	for i := 0; i < 500; i++ {
+		write([]byte(fmt.Sprintf("\rspin-%03d\x1b[K", i)))
+	}
+	write([]byte("\r\nNEW-01\r\nNEW-02\r\nNEW-03\r\nNEW-04\r\nPROMPT-AFTER"))
+
+	delta, ok := s.DeltaSnapshotLimit(detachSeq, 512*1024)
+	if !ok {
+		t.Fatal("expected incremental delta with new scrollback lines to succeed")
+	}
+	text := string(delta)
+	if strings.Contains(text, "\x1b[3J") || strings.Contains(text, "\x1b[2J") {
+		t.Fatalf("incremental delta must not clear existing scrollback: %q", text)
+	}
+	if strings.Contains(text, "OLD-01") || strings.Contains(text, "OLD-20") {
+		t.Fatalf("incremental delta should not replay old scrollback: %q", text)
+	}
+	for _, want := range []string{"NEW-01", "NEW-02", "NEW-03", "NEW-04", "PROMPT-AFTER"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("incremental delta missing %q: %q", want, text)
+		}
+	}
+}
+
+func TestShadowScreenTwoPhaseSnapshotViewportFirstThenFullHistory(t *testing.T) {
+	s := newShadowScreen(task.Size{Rows: 8, Cols: 40})
+	defer s.Close()
+
+	// Small session without substantial scrollback stays single-phase.
+	s.Write([]byte("SMALL-1\r\nSMALL-2\r\n"))
+	vp, full := s.AttachTwoPhaseSnapshotLimit(512 * 1024)
+	if vp != nil || !bytes.Contains(full, []byte("SMALL-2")) {
+		t.Fatalf("small session should stay single-phase: vp=%d full=%q", len(vp), full)
+	}
+
+	// Large scrollback session splits into fast viewport (phase 1) + full history (phase 2).
+	for i := 1; i <= 150; i++ {
+		s.Write([]byte(fmt.Sprintf("HIST-%03d %s\r\n", i, strings.Repeat("a", 20))))
+	}
+	s.Write([]byte("LATEST-PROMPT> "))
+
+	vp, full = s.AttachTwoPhaseSnapshotLimit(512 * 1024)
+	if len(vp) == 0 || len(full) == 0 {
+		t.Fatalf("expected two-phase snapshot, got vp=%d full=%d", len(vp), len(full))
+	}
+	if len(vp) >= len(full)/3 {
+		t.Fatalf("expected phase 1 viewport much smaller than full history: vp=%d full=%d", len(vp), len(full))
+	}
+	if bytes.Contains(vp, []byte("HIST-001")) {
+		t.Fatalf("phase 1 viewport should not include old scrollback HIST-001: %q", vp)
+	}
+	if !bytes.Contains(vp, []byte("LATEST-PROMPT>")) || !bytes.HasSuffix(vp, []byte("\x1b[?2026l")) {
+		t.Fatalf("phase 1 viewport missing latest prompt or ?2026l: %q", vp)
+	}
+	if !bytes.Contains(full, []byte("HIST-001")) || !bytes.Contains(full, []byte("LATEST-PROMPT>")) || !bytes.HasSuffix(full, []byte("\x1b[?2026l")) {
+		t.Fatalf("phase 2 full snapshot missing history/prompt/?2026l")
+	}
+
+	// Alt screen stays single-phase.
+	s.Write([]byte("\x1b[?1049h\x1b[1;1HALT-ONLY"))
+	vpAlt, fullAlt := s.AttachTwoPhaseSnapshotLimit(512 * 1024)
+	if vpAlt != nil || !bytes.Contains(fullAlt, []byte("ALT-ONLY")) {
+		t.Fatalf("alt screen should stay single-phase: vp=%d full=%q", len(vpAlt), fullAlt)
+	}
+}
+
+func TestShadowPreviewSnapshotAndWatch(t *testing.T) {
+	s := newShadowScreen(task.Size{Rows: 6, Cols: 40})
+	defer s.Close()
+
+	watchCh, stopWatch := s.Watch()
+	defer stopWatch()
+
+	for i := 1; i <= 10; i++ {
+		s.Write([]byte(fmt.Sprintf("\x1b[32mLINE-%02d\x1b[0m\r\n", i)))
+	}
+	s.Write([]byte("PROMPT> "))
+
+	select {
+	case <-watchCh:
+	case <-time.After(time.Second):
+		t.Fatal("shadow watcher did not fire after PTY output")
+	}
+
+	// Requesting more rows than viewport height pulls recent scrollback lines too.
+	msg := s.PreviewSnapshot(8)
+	if msg.AltScreen || msg.Cols != 40 || msg.Rows != 6 {
+		t.Fatalf("unexpected preview metadata: %+v", msg)
+	}
+	if len(msg.Lines) != 8 {
+		t.Fatalf("expected 8 preview lines (scrollback + viewport), got %d: %q", len(msg.Lines), msg.Lines)
+	}
+	joined := strings.Join(msg.Lines, "\n")
+	if !strings.Contains(joined, "LINE-04") || !strings.Contains(joined, "LINE-10") || !strings.Contains(joined, "PROMPT>") {
+		t.Fatalf("preview missing expected recent lines: %q", joined)
+	}
+	if !strings.Contains(joined, "\x1b[32m") {
+		t.Fatalf("preview dropped ANSI color styling: %q", joined)
+	}
+
+	// Alt-screen renders the bottom maxLines (active prompt/status area) without leaking main scrollback.
+	s.Write([]byte("\x1b[?1049h\x1b[1;1HALT-TOP\x1b[6;1HALT-STATUS"))
+	alt := s.PreviewSnapshot(4)
+	if !alt.AltScreen || len(alt.Lines) != 4 {
+		t.Fatalf("unexpected alt preview: %+v", alt)
+	}
+	altJoined := strings.Join(alt.Lines, "\n")
+	if !strings.Contains(altJoined, "ALT-STATUS") || strings.Contains(altJoined, "LINE-10") {
+		t.Fatalf("unexpected alt preview content: %q", altJoined)
+	}
+	altFull := s.PreviewSnapshot(6)
+	if !strings.Contains(strings.Join(altFull.Lines, "\n"), "ALT-TOP") {
+		t.Fatalf("full-height alt preview missing top header: %+v", altFull.Lines)
+	}
+}

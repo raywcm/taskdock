@@ -93,14 +93,14 @@ def main():
 
             # Each primary shortcut returns to the same selection in the TUI.
             pid, fd = h.spawn_tty(); terminal = Terminal()
-            wait_view(fd, terminal, lambda text: 'hotkey-work' in text and 'Running' in text)
+            wait_view(fd, terminal, lambda text: 'hotkey-work' in text and 'Sessions' in text)
             for key in keys[:3]:
                 os.write(fd, b'\r')
                 # The main buffer retains the previous attachment's banner.
                 # Wait for fresh bytes, after the new client enabled raw mode.
                 terminal.feed(wait_output(fd, b'hotkey-work ['))
                 os.write(fd, key)
-                wait_view(fd, terminal, lambda text: 'Running' in text and 'hotkey-work' in text and 'Enter n' in text)
+                wait_view(fd, terminal, lambda text: 'Sessions' in text and 'hotkey-work' in text and 'Enter n' in text)
                 assert h.show(ref)['runtime'] == original
             os.write(fd, b'q'); assert h.join(pid) == 0
 

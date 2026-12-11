@@ -63,11 +63,13 @@ func (m model) updateSearch(msg tea.Msg) (tea.Model, tea.Cmd) {
 			r := rows[m.searchCursor]
 			m.mode = ""
 			m.input.Blur()
-			m.tab = tabRunning
+			if !m.isTaskTab(m.tab) {
+				m.tab = m.lastTaskTab
+			}
 			m.lastTaskTab = m.tab
 			for i, row := range m.rows(m.tab) {
 				if row.Spec.ID == r.Spec.ID {
-					m.cursors[m.tab] = i
+					m.cursors[tabRunning] = i
 					break
 				}
 			}
@@ -100,9 +102,6 @@ func (m model) searchView(width int) []string {
 		}
 		label := fmt.Sprintf("%s [%s] · %s", safe(r.Spec.Name), m.shortID(r.Spec.ID), state)
 		label = ansi.Truncate(label, max(1, width-4), "…")
-		if i == cursor && !p.terminal {
-			label = p.accent.Render(label)
-		}
 		lines = append(lines, p.listChoice(label, i == cursor))
 	}
 	if count == 0 {

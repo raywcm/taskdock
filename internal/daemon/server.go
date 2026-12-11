@@ -2,6 +2,7 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -150,6 +151,8 @@ func Run(ctx context.Context, state string, id task.ID, ready io.Writer) (result
 	defer s.shadow.Close()
 	s.hub.SetShadow(s.shadow.Write, s.shadow.AttachSnapshotLimit, s.shadow.ResyncSnapshotLimit)
 	s.hub.SetDeltaHooks(s.shadow.AltScreen, s.shadow.ModesSnapshot)
+	s.hub.SetDeltaShadowHooks(s.shadow.DeltaSnapshotLimit, s.shadow.RecordDetach)
+	s.hub.SetTwoPhaseSnapshot(s.shadow.AttachTwoPhaseSnapshotLimit)
 	if record.Spec.CaptureInitial {
 		s.hub.CaptureInitial()
 	}
@@ -374,8 +377,16 @@ func (s *server) serve(conn *net.UnixConn) {
 		reject("identity_mismatch", errors.New("task instance changed"))
 		return
 	}
-	if hello.Mode != "attach" && hello.Mode != "control" {
+	if hello.Mode != "attach" && hello.Mode != "control" && hello.Mode != "preview" {
 		reject("invalid_request", errors.New("unknown connection mode"))
+		return
+	}
+	if hello.Mode == "preview" {
+		rows := 40
+		if hello.Size != nil && hello.Size.Rows > 0 {
+			rows = int(hello.Size.Rows)
+		}
+		s.servePreview(conn, wire, current, rows)
 		return
 	}
 	mode := hello.AttachMode
@@ -426,11 +437,13 @@ func (s *server) serve(conn *net.UnixConn) {
 			_ = conn.SetWriteBuffer(64 * 1024)
 		}
 		sub, err = s.hub.AttachModeWithOptions(mode, modern, broker.AttachOptions{
-			Snapshot:        hello.Snapshot,
-			HasCursor:       hello.HasCursor,
-			SinceSeq:        hello.SinceSeq,
-			DeltaEpoch:      hello.DeltaEpoch,
-			BurstLimitBytes: hello.BurstLimitBytes,
+			Snapshot:         hello.Snapshot,
+			TwoPhase:         hello.TwoPhaseSnapshot,
+			HasCursor:        hello.HasCursor,
+			SinceSeq:         hello.SinceSeq,
+			DeltaEpoch:       hello.DeltaEpoch,
+			BurstLimitBytes:  hello.BurstLimitBytes,
+			ReplayLimitBytes: hello.ReplayLimitBytes,
 		})
 		if err != nil {
 			s.attachMu.Unlock()
@@ -457,7 +470,7 @@ func (s *server) serve(conn *net.UnixConn) {
 	size := s.size
 	welcome := protocol.WelcomeMessage{
 		TaskID: current.TaskID, InstanceID: current.InstanceID, Replay: replay, Size: &size,
-		Capabilities: []string{protocol.AttachModesCapability, protocol.OutputByteQueueCapability, protocol.GuardedInputCapability, protocol.IdleInputCapability, protocol.SnapshotCapability, protocol.AltScreenStateCapability, protocol.DeltaReplayCapability},
+		Capabilities: []string{protocol.AttachModesCapability, protocol.OutputByteQueueCapability, protocol.GuardedInputCapability, protocol.IdleInputCapability, protocol.SnapshotCapability, protocol.AltScreenStateCapability, protocol.DeltaReplayCapability, protocol.ExpandHistoryCapability, protocol.PreviewStreamCapability},
 	}
 	if sub != nil {
 		welcome.AttachMode = mode
@@ -467,6 +480,7 @@ func (s *server) serve(conn *net.UnixConn) {
 		welcome.Seq = sub.Seq
 		welcome.DeltaEpoch = sub.DeltaEpoch
 		welcome.SnapshotBytes = sub.SnapshotBytes
+		welcome.ViewportBytes = sub.ViewportBytes
 	}
 	err = wire.Send(ipc.JSON(protocol.Welcome, welcome))
 	s.attachMu.Unlock()
@@ -483,8 +497,8 @@ func (s *server) serve(conn *net.UnixConn) {
 				select {
 				case <-s.finished:
 					// Preserve queued final bytes before Exit.
-					for data := sub.TakeOutput(); len(data) > 0; data = sub.TakeOutput() {
-						if wire.Send(protocol.Frame{Kind: protocol.Output, Payload: data}) != nil {
+					for kind, data := sub.TakeFrame(); len(data) > 0; kind, data = sub.TakeFrame() {
+						if wire.Send(protocol.Frame{Kind: kind, Payload: data}) != nil {
 							return
 						}
 					}
@@ -513,8 +527,8 @@ func (s *server) serve(conn *net.UnixConn) {
 					finish()
 					return
 				case <-sub.OutputReady:
-					data := sub.TakeOutput()
-					if len(data) > 0 && wire.Send(protocol.Frame{Kind: protocol.Output, Payload: data}) != nil {
+					kind, data := sub.TakeFrame()
+					if len(data) > 0 && wire.Send(protocol.Frame{Kind: kind, Payload: data}) != nil {
 						return
 					}
 				case notice := <-sub.Notices:
@@ -641,6 +655,17 @@ func (s *server) serve(conn *net.UnixConn) {
 				reject("invalid_request", errors.New("detach must be empty"))
 			}
 			return
+		case protocol.Expand:
+			if sub == nil {
+				reject("invalid_request", errors.New("control connection cannot expand history"))
+				return
+			}
+			var req protocol.ExpandMessage
+			if len(frame.Payload) > 0 && ipc.Decode(frame.Payload, &req) != nil {
+				reject("invalid_request", errors.New("invalid expand request"))
+				return
+			}
+			s.hub.ExpandHistory(sub, req.LimitBytes)
 		case protocol.Ping, protocol.Stop:
 			if len(frame.Payload) != 0 {
 				reject("invalid_request", errors.New("control request must be empty"))
@@ -664,6 +689,127 @@ func (s *server) serve(conn *net.UnixConn) {
 		default:
 			reject("invalid_request", errors.New("unexpected client frame"))
 			return
+		}
+	}
+}
+
+// servePreview streams coalesced, read-only shadow screen snapshots whenever
+// the task produces new output, without affecting PTY size or writer leases.
+func (s *server) servePreview(conn *net.UnixConn, wire *ipc.Session, current task.Runtime, maxLines int) {
+	s.attachMu.Lock()
+	size := s.size
+	s.attachMu.Unlock()
+	welcome := protocol.WelcomeMessage{
+		TaskID:       current.TaskID,
+		InstanceID:   current.InstanceID,
+		Replay:       "none",
+		AttachMode:   protocol.AttachReadOnly,
+		AltScreen:    s.shadow.AltScreen(),
+		Size:         &size,
+		Capabilities: []string{protocol.PreviewStreamCapability},
+	}
+	if wire.Send(ipc.JSON(protocol.Welcome, welcome)) != nil {
+		return
+	}
+	_ = conn.SetReadDeadline(time.Time{})
+
+	watchCh, stopWatch := s.shadow.Watch()
+	defer stopWatch()
+
+	resizeCh := make(chan int, 1)
+	clientClosed := make(chan struct{})
+	defer func() { _ = conn.Close(); <-clientClosed }()
+	go func() {
+		defer close(clientClosed)
+		for {
+			frame, err := protocol.Read(conn)
+			if err != nil {
+				return
+			}
+			switch frame.Kind {
+			case protocol.Resize:
+				var req task.Size
+				if ipc.Decode(frame.Payload, &req) == nil && req.Rows > 0 {
+					select {
+					case resizeCh <- int(req.Rows):
+					default:
+						select {
+						case <-resizeCh:
+						default:
+						}
+						resizeCh <- int(req.Rows)
+					}
+				}
+			case protocol.Detach:
+				return
+			}
+		}
+	}()
+
+	var lastPayload []byte
+	sendSnapshot := func() bool {
+		frame := ipc.JSON(protocol.Preview, s.shadow.PreviewSnapshot(maxLines))
+		if bytes.Equal(frame.Payload, lastPayload) {
+			return true
+		}
+		if wire.Send(frame) != nil {
+			return false
+		}
+		lastPayload = frame.Payload
+		return true
+	}
+
+	if !sendSnapshot() {
+		return
+	}
+
+	const previewCoalesce = 33 * time.Millisecond
+	var timer *time.Timer
+	var timerC <-chan time.Time
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+
+	for {
+		select {
+		case <-clientClosed:
+			return
+		case <-s.finished:
+			_ = sendSnapshot()
+			r := s.snapshot()
+			code := 1
+			if r.ExitCode != nil {
+				code = *r.ExitCode
+			}
+			_ = wire.Send(ipc.JSON(protocol.Exit, protocol.ExitMessage{Code: code, Signal: r.Signal}))
+			return
+		case newRows := <-resizeCh:
+			if newRows != maxLines {
+				maxLines = newRows
+				if timer != nil {
+					timer.Stop()
+					timerC = nil
+				}
+				if !sendSnapshot() {
+					return
+				}
+			}
+		case <-watchCh:
+			if timerC == nil {
+				if timer == nil {
+					timer = time.NewTimer(previewCoalesce)
+				} else {
+					timer.Reset(previewCoalesce)
+				}
+				timerC = timer.C
+			}
+		case <-timerC:
+			timerC = nil
+			if !sendSnapshot() {
+				return
+			}
 		}
 	}
 }

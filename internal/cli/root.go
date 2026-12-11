@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
+	"time"
 
 	"github.com/raywcm/taskdock/internal/config"
 	"github.com/raywcm/taskdock/internal/daemon"
@@ -66,23 +68,34 @@ func NewRoot() *cobra.Command {
 			// rapid post-detach keystrokes are neither echoed nor translated by
 			// canonical mode (ICRNL would turn Enter '\r' into '\n' / Ctrl+J).
 			return terminal.WithRaw(input, func() error {
+				syncOutput, probeUnread := terminal.ProbeSyncOutput(cmd.Context(), 80*time.Millisecond)
+				pendingInput = probeUnread
+				releaseSync := func(held bool) {
+					if held {
+						_, _ = io.WriteString(output, "\x1b[?2026l")
+					}
+				}
+				includeUserPlugins := stateDir == "" && os.Getenv("TDOCK_STATE_DIR") == "" && os.Getenv("MTASK_STATE_DIR") == ""
 				for {
 					action, err := tui.Run(cmd.Context(), manager, input, output, notice, tui.Options{
-						AgentctlPath: agentctlPath(),
+						Plugins:      config.LoadPlugins(manager.Store.Root(), includeUserPlugins),
 						Version:      Version,
 						State:        viewState,
 						Conflict:     conflict,
 						NameConflict: nameConflict,
 						PendingInput: pendingInput,
+						SyncOutput:   syncOutput,
 					})
 					notice = nil
 					conflict = nil
 					nameConflict = nil
 					pendingInput = nil
 					if err != nil {
+						releaseSync(action.SyncHeld)
 						return err
 					}
 					if action.Kind == "" {
+						releaseSync(action.SyncHeld)
 						return nil
 					}
 					viewState = action.State
@@ -91,14 +104,16 @@ func NewRoot() *cobra.Command {
 					case "attach":
 						r, err := manager.Resolve(cmd.Context(), string(action.ID))
 						if err != nil {
+							releaseSync(action.SyncHeld)
 							notice = err
 							continue
 						}
 						if r.Runtime == nil {
+							releaseSync(action.SyncHeld)
 							notice = errors.New("task has not started")
 							continue
 						}
-						res, err := terminal.AttachWithOptions(cmd.Context(), manager.Store.Root(), r, input, output, terminal.AttachOptions{Mode: action.Mode, NoStatus: noStatus, FromTUI: true, Resume: lastMain})
+						res, err := terminal.AttachWithOptions(cmd.Context(), manager.Store.Root(), r, input, output, terminal.AttachOptions{Mode: action.Mode, NoStatus: noStatus, FromTUI: true, Resume: lastMain, SyncOutput: syncOutput, SyncHeld: action.SyncHeld, FullHistory: action.FullHistory})
 						if res.TouchedMain {
 							lastMain = res.MainCursor
 						}
@@ -116,6 +131,7 @@ func NewRoot() *cobra.Command {
 						name := action.Name
 						r, err := manager.Create(cmd.Context(), name, []string{shell}, workingDir(), terminal.CurrentSize(input), true)
 						if err != nil {
+							releaseSync(action.SyncHeld)
 							notice = err
 							var collision *service.NameConflictError
 							if errors.As(err, &collision) {
@@ -127,30 +143,13 @@ func NewRoot() *cobra.Command {
 						viewState.Selected = r.Spec.ID
 						viewState.Tasks = append(slices.Clone(viewState.Tasks), r)
 						var res terminal.AttachResult
-						res, notice = attachCreated(cmd.Context(), manager, r, input, output, noStatus, true)
+						res, notice = attachCreated(cmd.Context(), manager, r, input, output, noStatus, true, syncOutput, action.SyncHeld)
 						if res.TouchedMain {
 							lastMain = res.MainCursor
 						}
 						pendingInput = res.UnreadInput
-					case "agents":
-						executable := agentctlPath()
-						if executable == "" {
-							notice = errors.New("agentctl not found in PATH")
-							continue
-						}
-						r, err := manager.EnsureAgents(cmd.Context(), executable, terminal.CurrentSize(input))
-						if err != nil {
-							notice = err
-							continue
-						}
-						res, err := terminal.AttachWithOptions(cmd.Context(), manager.Store.Root(), r, input, output, terminal.AttachOptions{Mode: protocol.AttachShared, FromTUI: true, Resume: lastMain})
-						if res.TouchedMain {
-							lastMain = res.MainCursor
-						}
-						pendingInput = res.UnreadInput
-						if err != nil {
-							notice = fmt.Errorf("agents: %w", err)
-						}
+					default:
+						releaseSync(action.SyncHeld)
 					}
 					if cmd.Context().Err() != nil {
 						return cmd.Context().Err()
@@ -183,13 +182,6 @@ func NewRoot() *cobra.Command {
 			id = metrics.SessionForProcess(cmd.Context(), records, os.Getpid())
 		}
 		if id != "" {
-			if cmd.Name() != "tdock" {
-				if manager, e := openStore(); e == nil {
-					if record, e := manager.Resolve(cmd.Context(), string(id)); e == nil && service.ManagedAgentsUI(record.Spec.Command) {
-						return nil
-					}
-				}
-			}
 			return errors.New("already inside a TaskDock session; press Ctrl+Q or F12 to return to the list")
 		}
 		return nil
@@ -279,7 +271,7 @@ func NewRoot() *cobra.Command {
 		if r.Runtime == nil {
 			return errors.New("broker did not write runtime state")
 		}
-		result, err := attachCreated(cmd.Context(), m, r, input, output, noStatus, false)
+		result, err := attachCreated(cmd.Context(), m, r, input, output, noStatus, false, false, false)
 		if err == nil && result.ExitCode != 0 {
 			return &ExitError{result.ExitCode}
 		}
@@ -293,7 +285,7 @@ func NewRoot() *cobra.Command {
 	create.Flags().BoolVarP(&reuse, "attach", "A", false, "attach to the named session if it already exists")
 	create.Flags().SetInterspersed(false)
 	root.AddCommand(create)
-	var noEscape, takeover, readOnly, shared bool
+	var noEscape, takeover, readOnly, shared, fullHistory bool
 	var attachTarget string
 	attach := &cobra.Command{Use: "attach-session [SESSION]", Aliases: []string{"attach", "a"}, Short: "Enter a task; Ctrl+Q or F12 detaches", Args: targetArgs(&attachTarget, 0), RunE: func(cmd *cobra.Command, args []string) error {
 		m, err := open()
@@ -326,7 +318,7 @@ func NewRoot() *cobra.Command {
 		} else if shared {
 			mode = protocol.AttachShared
 		}
-		result, err := terminal.AttachWithOptions(cmd.Context(), m.Store.Root(), r, input, output, terminal.AttachOptions{NoEscape: noEscape, Mode: mode, NoStatus: noStatus})
+		result, err := terminal.AttachWithOptions(cmd.Context(), m.Store.Root(), r, input, output, terminal.AttachOptions{NoEscape: noEscape, Mode: mode, NoStatus: noStatus, FullHistory: fullHistory})
 		if err == nil && result.ExitCode != 0 {
 			return &ExitError{result.ExitCode}
 		}
@@ -336,6 +328,7 @@ func NewRoot() *cobra.Command {
 	attach.Flags().BoolVarP(&takeover, "takeover", "d", false, "disconnect existing controllers and take control")
 	attach.Flags().BoolVarP(&readOnly, "read-only", "r", false, "watch output without sending input or changing terminal size")
 	attach.Flags().BoolVar(&shared, "shared", false, "join the session with shared input control")
+	attach.Flags().BoolVar(&fullHistory, "full", false, "load full history limit immediately on attach")
 	attach.MarkFlagsMutuallyExclusive("takeover", "read-only", "shared")
 	attach.Flags().StringVarP(&attachTarget, "target", "t", "", "target session name or ID")
 	root.AddCommand(attach)
@@ -472,7 +465,7 @@ func NewRoot() *cobra.Command {
 			return json.NewEncoder(cmd.OutOrStdout()).Encode(settings)
 		}
 		l := i18n.New(settings.Language)
-		_, err = fmt.Fprintf(cmd.OutOrStdout(), "TaskDock · %s\n%s: %s (%s)\n%s: %s\n%s: %s\n%s: %ds\n%s: %t\n%s: %s\n%s: %s\n", l.Text("settings"), l.Text("language"), settings.Language, l.Language, l.Text("theme"), settings.Theme, l.Text("color_mode"), settings.ColorMode, l.Text("interval"), settings.RefreshSeconds, l.Text("resources"), settings.ShowResources, l.Text("burst_limit"), config.FormatBurstLimit(settings.BurstLimitKB), l.Text("default_tab"), settings.DefaultTab)
+		_, err = fmt.Fprintf(cmd.OutOrStdout(), "TaskDock · %s\n%s: %s (%s)\n%s: %s\n%s: %ds\n%s: %t\n%s: %t\n%s: %s\n%s: %s\n%s: %s\n", l.Text("settings"), l.Text("language"), settings.Language, l.Language, l.Text("color_mode"), settings.ColorMode, l.Text("interval"), settings.RefreshSeconds, l.Text("resources"), settings.ShowResources, l.Text("show_preview"), settings.ShowPreview, l.Text("switch_limit"), config.FormatBurstLimit(settings.SwitchLimitKB), l.Text("burst_limit"), config.FormatBurstLimit(settings.BurstLimitKB), l.Text("default_tab"), settings.DefaultTab)
 		return err
 	}}
 	preferences.Flags().Bool("json", false, "print JSON")
@@ -513,8 +506,11 @@ func workingDir() string {
 	return dir
 }
 
-func attachCreated(ctx context.Context, m *service.Manager, r task.Record, input, output *os.File, noStatus, fromTUI bool) (terminal.AttachResult, error) {
+func attachCreated(ctx context.Context, m *service.Manager, r task.Record, input, output *os.File, noStatus, fromTUI, syncOutput, syncHeld bool) (terminal.AttachResult, error) {
 	showFinished := func(r task.Record) (terminal.AttachResult, error) {
+		if syncHeld {
+			_, _ = io.WriteString(output, "\x1b[?2026l")
+		}
 		data, err := m.Logs(ctx, string(r.Spec.ID), true, 0)
 		if err != nil {
 			return terminal.AttachResult{}, err
@@ -534,7 +530,7 @@ func attachCreated(ctx context.Context, m *service.Manager, r task.Record, input
 	if r.Runtime != nil && (r.Runtime.State == task.Exited || r.Runtime.State == task.Failed) {
 		return showFinished(r)
 	}
-	result, err := terminal.AttachWithOptions(ctx, m.Store.Root(), r, input, output, terminal.AttachOptions{NoStatus: noStatus, FromTUI: fromTUI})
+	result, err := terminal.AttachWithOptions(ctx, m.Store.Root(), r, input, output, terminal.AttachOptions{NoStatus: noStatus, FromTUI: fromTUI, SyncOutput: syncOutput, SyncHeld: syncHeld})
 	if errors.Is(err, terminal.ErrConnect) {
 		latest, loadErr := m.Store.Load(ctx, r.Spec.ID)
 		if loadErr == nil && latest.Runtime != nil && (latest.Runtime.State == task.Exited || latest.Runtime.State == task.Failed) {

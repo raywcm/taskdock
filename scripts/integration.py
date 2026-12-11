@@ -144,12 +144,12 @@ class Harness:
         kind, payload = receive(conn)
         return conn, kind, payload
 
-    def spawn_tty(self, *args):
+    def spawn_tty(self, *args, size=(24, 80)):
         pid, fd = pty.fork()
         if pid == 0:
             os.execve(str(self.binary), self.base+list(args), ENV)
         self.children[pid] = fd
-        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 80, 0, 0))
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', size[0], size[1], 0, 0))
         return pid, fd
 
     def join(self, pid, timeout=5, on_output=None):
@@ -197,7 +197,7 @@ class Harness:
 def test_settings_and_session_controls(h):
     h.cli('settings', 'reset')
     changes = [('language','fr'), ('theme','terminal'), ('color-mode','light'), ('refresh','5'),
-               ('resources','off'), ('default-tab','running'), ('burst-limit','2m')]
+               ('resources','off'), ('default-tab','running'), ('switch-limit','128k'), ('burst-limit','2m')]
     with (h.state/'catalog.lock').open('r+') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         writers = [subprocess.Popen(h.base + ['settings','set',key,value], env=ENV)
@@ -205,7 +205,7 @@ def test_settings_and_session_controls(h):
     assert all(p.wait(timeout=5) == 0 for p in writers)
     saved = json.loads(h.cli('settings','--json').stdout)
     assert saved == dict(schema_version=1, language='fr', theme='terminal', color_mode='light', refresh_seconds=5,
-                         show_resources=False, default_tab='running', burst_limit_kb=2048), saved
+                         show_resources=False, show_preview=True, default_tab='running', switch_limit_kb=128, burst_limit_kb=2048), saved
     task = h.create('settings-recovery', '/bin/sh', '-c', 'echo retained; read hold')
     settings = h.state/'settings.json'
     try:
@@ -220,7 +220,7 @@ def test_settings_and_session_controls(h):
     finally:
         h.cli('settings','reset')
     defaults = json.loads(h.cli('settings','--json').stdout)
-    assert (defaults['theme'], defaults['color_mode'], defaults['burst_limit_kb']) == ('terminal', 'auto', 512)
+    assert (defaults['theme'], defaults['color_mode'], defaults['switch_limit_kb'], defaults['burst_limit_kb']) == ('terminal', 'auto', 64, 512)
     h.cli('delete', task)
     print('PASS concurrent settings updates, session control with unreadable preferences, explicit reset', flush=True)
 

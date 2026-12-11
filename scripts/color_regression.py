@@ -42,18 +42,17 @@ def main():
      original=h.show(ref)['runtime']
      reference=Terminal();reference.feed(b'\x1b[0m'+style+marker.encode())
      expected=marker_style(reference,marker)
-     # Deliberately use opposite manager colors. App colors must stay its own.
-     for theme, color_mode in [('classic','light'), ('classic','dark'), ('terminal','light'), ('terminal','dark')]:
-      h.cli('settings','set','theme',theme)
+     # Deliberately use opposite manager color modes. App colors must stay its own.
+     for color_mode in ['light', 'dark']:
       h.cli('settings','set','color-mode',color_mode)
       pid,fd=h.spawn_tty();t=Terminal()
       wait_view(fd,t,lambda s:task in s and 'Memory' in s)
       os.write(fd,b'\r');wait_view(fd,t,lambda s:marker in s)
-      assert marker_style(t,marker)==expected,('native reconnect',task,theme,color_mode,marker_style(t,marker),expected)
+      assert marker_style(t,marker)==expected,('native reconnect',task,color_mode,marker_style(t,marker),expected)
       os.write(fd,b'\x1b[24~');wait_view(fd,t,lambda s:'Memory' in s)
       os.write(fd,b'q');assert h.join(pid)==0
      assert h.show(ref)['runtime']==original,'color restoration restarted task'
      h.cli('stop',ref)
-   print('PASS RGB/indexed/default inverse/faint colors across preview and native reconnects, inline/alternate apps, both themes in Light/Dark modes; task processes preserved')
+   print('PASS RGB/indexed/default inverse/faint colors across preview and native reconnects, inline/alternate apps, Light/Dark modes; task processes preserved')
   finally:h.cleanup();ENV.clear();ENV.update(saved)
 if __name__=='__main__':main()

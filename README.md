@@ -40,7 +40,7 @@ editors, and TUIs run natively without plugins, wrappers, or tmux configuration.
 - **Instant reconnect & burst self-healing**: Each task daemon runs a passive shadow screen off the hot path to restore screen contents and terminal modes immediately on reconnect—and automatically resyncs slow SSH connections during multi-megabyte output bursts instead of disconnecting.
 - **Non-intrusive session indicators**:
   - Localized attach/detach banners (`Ctrl+Q` / `F12` to detach).
-  - Automatic `(<name>)` shell prompt prefix for interactive `bash` and `zsh` (updates live on `tdock rename`; set `TDOCK_NO_PROMPT=1` to disable).
+  - Automatic `[<name>]` shell prompt prefix for interactive `bash` and `zsh` (updates live on `tdock rename`; set `TDOCK_NO_PROMPT=1` to disable).
   - Dynamic `OSC 2` window/tab title (`TaskDock · <name> [id]`), updating when multiple controllers share a session and restoring on detach.
 - **Cooperative multi-terminal control**: Shared control by default, with PTY dimensions automatically adapting to the **smallest** active controller (`min(rows), min(cols)`) and restoring larger dimensions when smaller controllers detach. Read-only viewers never resize or send input.
 
@@ -86,7 +86,7 @@ running in the background.
 
 ```sh
 tdock new -s work -- bash
-# Prompt shows (work) ...; press Ctrl+Q or F12 to detach.
+# Prompt shows [work] ...; press Ctrl+Q or F12 to detach.
 tdock
 # Select work and press Enter to reconnect with your screen restored.
 ```
@@ -96,8 +96,8 @@ account after a dropped connection. Tasks do not survive a host reboot.
 
 | In the task list | Action |
 | --- | --- |
-| `↑/↓`, `Enter` | Select and attach natively to a running session |
-| `Tab` / `Shift+Tab`, `←/→` | Switch between **Running** and **Settings** tabs |
+| `↑/↓`, `Enter` | Select and attach natively to a running session (or `H` for full history) |
+| `Tab` / `Shift+Tab`, `←/→` | Switch between **Sessions**, enabled plugin tabs, and **Settings** |
 | `n`, `F2`/`e`, `s`, `Delete`/`x` | Create, rename, stop, or delete (stop/delete require confirmation) |
 | `Shift+↑/↓` | Reorder sessions (saved across terminals) |
 | `Ctrl+F` | Search running sessions by name, ID, directory, or command |
@@ -105,18 +105,22 @@ account after a dropped connection. Tasks do not survive a host reboot.
 | `F5`/`r`, `,`, `F1`/`?` | Refresh, open settings, or show keyboard help |
 | `q` / `Ctrl+C` | Exit the manager without stopping tasks |
 
-Press `,` to change **Language**, **Theme** (`Terminal` or `Classic`), **Color
-mode** (`Automatic`, `Dark`, or `Light`), **Refresh interval**, and **CPU /
-memory** display. The default **Terminal** theme inherits your terminal's own
-background and marks selection with a colored `›`. Press `Enter` to save or
+Press `,` to change **Language**, **Color mode** (`Automatic`, `Dark`, or
+`Light`), **Refresh interval**, **CPU / memory** display, **Quick replay**
+(default `64 KB` for fast switching), and **Full history** (default `512 KB`).
+TaskDock uses a lightweight terminal appearance that inherits your terminal's
+own background and marks selection with a colored `›`. Press `Enter` to save or
 `Esc` to cancel.
 
-Inside a session, **Ctrl+Q** or **F12** detaches (on macOS, use `Control+Q`;
-`F12` may require `Fn`). Standalone **Ctrl+D** and **Ctrl+C** go directly to the
-application. Use `tdock attach --no-escape TASK` to forward every key, including
-`Ctrl+Q` and `F12`, to the application. Starting a nested session inside TaskDock
-is blocked, while management commands (`ls`, `logs`, `rename`, `stop`, etc.)
-remain available.
+Inside a session, **Ctrl+Q**, **F12**, or **Ctrl+B d** detaches (on macOS, use
+`Control+Q`; `F12` may require `Fn`), and **Ctrl+B e** or **F11** expands the
+scrollback to the full history limit on demand (press **Ctrl+B** twice to send a
+literal `Ctrl+B` to the application). Standalone **Ctrl+D**, **Ctrl+E**, and
+**Ctrl+C** go directly to the application. Use `tdock attach --full TASK` to
+load full history immediately, or `tdock attach --no-escape TASK` to forward
+every key, including `Ctrl+Q` and `F12`, to the application. Starting a nested
+session inside TaskDock is blocked, while management commands (`ls`, `logs`,
+`rename`, `stop`, etc.) remain available.
 
 ## CLI
 
@@ -127,8 +131,9 @@ tdock logs --follow build
 tdock rename build release-build
 tdock stop build
 tdock delete build
-tdock attach -t work -r          # Read-only; or --shared / --takeover
-tdock settings set theme classic
+tdock attach -t work -r          # Read-only; or --shared / --takeover / --full
+tdock settings set switch-limit 64k
+tdock settings set burst-limit 512k
 ```
 
 Common tmux-style session commands and flags are supported:
@@ -139,6 +144,27 @@ the complete CLI reference.
 
 Each task retains bounded output logs (two rotating files of ~8 MiB) on disk, and
 all IPC sockets authenticate the same Unix user account.
+
+## Tab Plugins
+
+External terminal tools can contribute live preview tabs by placing a JSON
+manifest in `~/.config/taskdock/plugins/` (or `<state-dir>/plugins/`):
+
+```json
+{
+  "id": "metra",
+  "title": "Monitor",
+  "titles": { "zh-CN": "性能", "en": "Monitor" },
+  "command": ["metra"],
+  "order": 10
+}
+```
+
+Plugins whose executable is not found in `PATH` are skipped automatically, and
+each discovered plugin can be enabled or disabled in **Settings**. When selected,
+the plugin runs inside the tab viewport and stops as soon as you leave the tab;
+press `Enter` to forward keys directly into the plugin in-place, and `Esc` to
+return focus to the tab bar.
 
 ## Documentation
 

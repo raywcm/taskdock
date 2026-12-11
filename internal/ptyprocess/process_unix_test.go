@@ -23,7 +23,7 @@ func TestSessionEnvironmentUsesTrueColorWithSSHXterm(t *testing.T) {
 		env  []string
 		want []string
 	}{
-		{"SSH xterm", []string{"TERM=xterm-256color", "TDOCK_SESSION=old", "TDOCK_NAME=old"}, []string{"TERM=xterm-256color", "COLORTERM=truecolor"}},
+		{"SSH xterm", []string{"TERM=xterm-256color", "TDOCK_SESSION=old", "TDOCK_NAME=old", "COLUMNS=80", "LINES=24"}, []string{"TERM=xterm-256color", "COLORTERM=truecolor"}},
 		{"explicit color", []string{"TERM=xterm-256color", "COLORTERM=24bit"}, []string{"TERM=xterm-256color", "COLORTERM=24bit"}},
 		{"no color", []string{"TERM=xterm-256color", "NO_COLOR=1"}, []string{"TERM=xterm-256color", "NO_COLOR=1"}},
 		{"forced profile", []string{"TERM=xterm-256color", "FORCE_COLOR=0"}, []string{"TERM=xterm-256color", "FORCE_COLOR=0"}},

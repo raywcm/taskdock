@@ -11,9 +11,34 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/raywcm/taskdock/internal/config"
+	"github.com/raywcm/taskdock/internal/protocol"
 	"github.com/raywcm/taskdock/internal/service"
 	"github.com/raywcm/taskdock/internal/task"
 )
+
+type fakePluginSession struct {
+	ch      chan protocol.PreviewMessage
+	written [][]byte
+	resizes [][2]int
+	closed  bool
+}
+
+func (s *fakePluginSession) Frames() <-chan protocol.PreviewMessage { return s.ch }
+func (s *fakePluginSession) Write(data []byte) error {
+	s.written = append(s.written, append([]byte(nil), data...))
+	return nil
+}
+func (s *fakePluginSession) Resize(cols, rows int) error {
+	s.resizes = append(s.resizes, [2]int{cols, rows})
+	return nil
+}
+func (s *fakePluginSession) Close() error {
+	if !s.closed {
+		s.closed = true
+		close(s.ch)
+	}
+	return nil
+}
 
 type fakeBackend struct {
 	settings         config.Settings
@@ -28,6 +53,59 @@ type fakeBackend struct {
 	saveOrderCalls   int
 	saveOrderErr     error
 	savedOrder       []task.ID
+	previewStreams   map[task.ID]chan protocol.PreviewMessage
+	previewSubCalls  int
+	previewLastRows  int
+	previewCancelled int
+	pluginSessions   map[string]*fakePluginSession
+	pluginOpenCalls  int
+}
+
+func (f *fakeBackend) OpenPluginSession(ctx context.Context, plugin config.Plugin, cols, rows int, _ string, _ color.Color) (service.PluginSession, error) {
+	f.pluginOpenCalls++
+	if f.pluginSessions != nil {
+		if sess, ok := f.pluginSessions[plugin.ID]; ok {
+			return sess, nil
+		}
+	}
+	sess := &fakePluginSession{ch: make(chan protocol.PreviewMessage, 4)}
+	go func() {
+		<-ctx.Done()
+		_ = sess.Close()
+	}()
+	return sess, nil
+}
+
+func (f *fakeBackend) SubscribePreview(ctx context.Context, r task.Record, rows int) (<-chan protocol.PreviewMessage, error) {
+	f.previewSubCalls++
+	f.previewLastRows = rows
+	ch := make(chan protocol.PreviewMessage, 4)
+	if f.previewStreams != nil {
+		if src, ok := f.previewStreams[r.Spec.ID]; ok {
+			go func() {
+				defer close(ch)
+				for {
+					select {
+					case <-ctx.Done():
+						f.previewCancelled++
+						return
+					case msg, ok := <-src:
+						if !ok {
+							return
+						}
+						ch <- msg
+					}
+				}
+			}()
+			return ch, nil
+		}
+	}
+	go func() {
+		defer close(ch)
+		<-ctx.Done()
+		f.previewCancelled++
+	}()
+	return ch, nil
 }
 
 func (f *fakeBackend) SaveOrder(_ context.Context, ids []task.ID) error {
@@ -166,12 +244,12 @@ func TestTabsKeepIndependentSelectionAndActionsUseFullIDs(t *testing.T) {
 	m, _ = press(m, tea.KeyDown)
 	selected := m.tasks[1].Spec.ID
 	m, _ = press(m, tea.KeyRight)
-	if m.tab != tabSettings {
+	if m.tab != m.settingsTab() {
 		t.Fatal("right arrow did not select settings tab")
 	}
 	m, _ = press(m, tea.KeyLeft)
 	r, _ := m.current()
-	if r.Spec.ID != selected {
+	if m.tab != tabRunning || r.Spec.ID != selected {
 		t.Fatal("lost selection across tab switch")
 	}
 	m, cmd := press(m, tea.KeyEnter)
@@ -181,7 +259,7 @@ func TestTabsKeepIndependentSelectionAndActionsUseFullIDs(t *testing.T) {
 }
 func TestSelectedSingleLineAndColumnsFitCJKViewport(t *testing.T) {
 	m := readyModel(t)
-	for _, size := range [][2]int{{100, 30}, {80, 24}, {44, 14}, {32, 12}, {20, 7}} {
+	for _, size := range [][2]int{{220, 40}, {100, 30}, {80, 24}, {44, 14}, {32, 12}, {20, 7}} {
 		m.width, m.height = size[0], size[1]
 		view := m.View().Content
 		lines := strings.Split(view, "\n")
@@ -193,21 +271,23 @@ func TestSelectedSingleLineAndColumnsFitCJKViewport(t *testing.T) {
 				t.Fatalf("width overflow %v: %q", size, line)
 			}
 		}
+		if size[0] == 220 {
+			rule := strings.TrimSpace(ansi.Strip(lines[3]))
+			if ansi.StringWidth(rule) != size[0] {
+				t.Fatalf("ultrawide view did not span full width: got %d, want %d", ansi.StringWidth(rule), size[0])
+			}
+		}
 		if strings.Contains(ansi.Strip(view), string(m.tasks[0].Spec.ID)) {
 			t.Fatal("displayed full 32-character ID")
 		}
 	}
 	m.width, m.height = 100, 30
-	m.settings.Theme = "classic" // Classic uses a one-line inverse frame.
 	card := m.palette().card(m.rowText(m.tasks[0], m.columns(92)), 96, true)
 	if len(strings.Split(card, "\n")) != 1 {
 		t.Fatalf("selected row wrapped: %q", ansi.Strip(card))
 	}
-	if strings.Count(ansi.Strip(card), "│") != 2 || ansi.StringWidth(card) != 96 {
-		t.Fatal("single-line frame lost side edges or previous horizontal width")
-	}
-	if !strings.Contains(card, "\x1b[1;7m") && !strings.Contains(card, "\x1b[7m") {
-		t.Fatalf("selection not inverted: %q", card)
+	if !strings.HasPrefix(ansi.Strip(card), "› ") || ansi.StringWidth(card) != 96 {
+		t.Fatalf("terminal selection lost arrow or horizontal width: %q", ansi.Strip(card))
 	}
 	if view := ansi.Strip(m.View().Content); !strings.Contains(view, "TaskDock") || strings.Contains(view, "v0.2.0-test") {
 		t.Fatal("main header should show the brand and shortcuts without the version")
@@ -237,7 +317,7 @@ func TestSettingsPreviewSaveAndCancel(t *testing.T) {
 	next, _ := m.Update(msg)
 	m = next.(model)
 	f := m.catalog.(*fakeBackend)
-	if !f.saved || f.settings.Language != "zh-CN" || m.mode != "settings" || m.tab != tabSettings || m.settingsEditing {
+	if !f.saved || f.settings.Language != "zh-CN" || m.mode != "settings" || m.tab != m.settingsTab() || m.settingsEditing {
 		t.Fatal("settings were not saved/applied")
 	}
 }
@@ -246,15 +326,15 @@ func TestSettingsSaveReflectsAnotherFrontend(t *testing.T) {
 	m := readyModel(t)
 	m, _ = press(m, ',')
 	m, _ = press(m, tea.KeyDown)
-	m, _ = press(m, tea.KeyLeft) // terminal -> classic
+	m, _ = press(m, tea.KeyLeft) // Color mode: auto -> light
 	backend := m.catalog.(*fakeBackend)
 	backend.settings.Language = "fr"
-	backend.settings.ColorMode = "light"
+	backend.settings.RefreshSeconds = 5
 	m, cmd := press(m, tea.KeyEnter)
 	next, _ := m.Update(cmd())
 	m = next.(model)
-	if m.settings.Theme != "classic" || m.settings.ColorMode != "light" || m.settings.Language != "fr" ||
-		m.draft != m.settings || backend.settings != m.settings {
+	if m.settings.ColorMode != "light" || m.settings.RefreshSeconds != 5 || m.settings.Language != "fr" ||
+		!m.draft.Equal(m.settings) || !backend.settings.Equal(m.settings) {
 		t.Fatalf("stale draft overwrote another frontend: %+v", m.settings)
 	}
 }
@@ -317,7 +397,7 @@ func TestStopRequiresExplicitConfirmation(t *testing.T) {
 		}
 	}
 	m := readyModel(t)
-	m, _ = press(m, tea.KeyRight)
+	m, _ = press(m, tea.KeyLeft)
 	m, cmd := press(m, 's')
 	if cmd != nil || m.mode == "stop" {
 		t.Fatal("offered stop outside running tab")
@@ -372,11 +452,11 @@ func TestStopAllowsConcurrentOperationsOnOtherTasks(t *testing.T) {
 		t.Fatalf("refresh unexpectedly resurrected stopping task: %+v", rows)
 	}
 	// Other tasks remain immediately operable (attach or stop concurrently).
-	m, _ = press(m, tea.KeyRight)
-	if m.tab != tabSettings {
+	m, _ = press(m, tea.KeyLeft)
+	if m.tab != m.settingsTab() {
 		t.Fatal("could not switch tabs while stops are pending")
 	}
-	m, _ = press(m, tea.KeyLeft)
+	m, _ = press(m, tea.KeyRight)
 	m, attachCmd := press(m, tea.KeyEnter)
 	if attachCmd == nil || m.selected.Kind != "attach" || m.selected.ID != second.Spec.ID {
 		t.Fatalf("could not attach to remaining task while stop was in flight: %+v", m.selected)
@@ -470,12 +550,12 @@ func TestKeyboardHelpAndTabNavigation(t *testing.T) {
 			t.Fatal("missing help page")
 		}
 		view := ansi.Strip(m.View().Content)
-		for _, text := range []string{"Ctrl+Q", "F12", "F2", "F5", "Delete", "Keyboard shortcuts"} {
+		for _, text := range []string{"Ctrl+Q", "F12", "Ctrl+B d", "Ctrl+B e", "F11", "F2", "F5", "Keyboard shortcuts"} {
 			if !strings.Contains(view, text) {
 				t.Fatalf("help missing %q", text)
 			}
 		}
-		if strings.Contains(view, "Ctrl+B") || strings.Contains(view, "Ctrl+D") || strings.Contains(view, "Ctrl+]") {
+		if strings.Contains(view, "Ctrl+D") || strings.Contains(view, "Ctrl+]") {
 			t.Fatal("removed shortcuts must not appear in help")
 		}
 		m, _ = press(m, tea.KeyEscape)
@@ -504,14 +584,14 @@ func TestSettingsTabAndNavigationPreservesSelections(t *testing.T) {
 	m, _ = press(m, tea.KeyDown)
 	selected := m.tasks[1].Spec.ID
 	m, _ = press(m, tea.KeyRight)
-	if m.tab != tabSettings || m.mode != "settings" || m.settingsEditing {
+	if m.tab != m.settingsTab() || m.mode != "settings" || m.settingsEditing {
 		t.Fatal("settings is not the second navigation tab")
 	}
-	if _, ok := m.current(); ok || len(m.rows(tabSettings)) != 0 || m.state().Selected != "" {
+	if _, ok := m.current(); ok || len(m.rows(m.settingsTab())) != 0 || m.state().Selected != "" {
 		t.Fatal("settings tab exposed a task action target")
 	}
 	view := ansi.Strip(m.View().Content)
-	if !strings.Contains(view, "Running 2") || !strings.Contains(view, "Settings") {
+	if !strings.Contains(view, "Sessions 2") || !strings.Contains(view, "Settings") {
 		t.Fatal("settings lost the common tab strip", view)
 	}
 	m, _ = press(m, tea.KeyRight)
@@ -520,12 +600,12 @@ func TestSettingsTabAndNavigationPreservesSelections(t *testing.T) {
 		t.Fatal("tab cycle lost running selection")
 	}
 	m, _ = press(m, tea.KeyLeft)
-	if m.tab != tabSettings {
+	if m.tab != m.settingsTab() {
 		t.Fatal("left did not wrap to settings")
 	}
 	m, _ = press(m, tea.KeyLeft)
 	if m.tab != tabRunning {
-		t.Fatal("settings navigation arrow edited instead of switching tab")
+		t.Fatal("settings left arrow did not return to sessions")
 	}
 }
 
@@ -544,7 +624,7 @@ func TestLeavingSettingsDiscardsPreviewAndHelpReturnsToSettings(t *testing.T) {
 	m, _ = press(m, tea.KeyLeft)
 	m, _ = press(m, tea.KeyF1)
 	m, _ = press(m, tea.KeyEscape)
-	if m.tab != tabSettings || m.mode != "settings" || m.settingsEditing {
+	if m.tab != m.settingsTab() || m.mode != "settings" || m.settingsEditing {
 		t.Fatal("help did not return to settings navigation")
 	}
 	m, _ = press(m, tea.KeyEscape)
@@ -559,7 +639,7 @@ func TestRefreshOnSettingsDoesNotIndexTaskCursor(t *testing.T) {
 	m, _ = press(m, tea.KeyLeft)
 	next, _ := m.Update(loaded{tasks: m.tasks, generation: m.generation})
 	m = next.(model)
-	if m.tab != tabSettings || m.state().Tab != "settings" {
+	if m.tab != m.settingsTab() || m.state().Tab != "settings" {
 		t.Fatal("refresh left settings")
 	}
 	for _, size := range [][2]int{{80, 24}, {44, 14}, {32, 12}} {
@@ -696,7 +776,7 @@ func TestBusyConnectionOpensSafeLocalizedMenu(t *testing.T) {
 		t.Fatal("Esc did not cancel connection choices")
 	}
 	m = readyModel(t)
-	m, _ = press(m, tea.KeyRight)
+	m, _ = press(m, tea.KeyLeft)
 	m, cmd := press(m, 'c')
 	if cmd != nil || m.mode == "connect" {
 		t.Fatal("offered connections outside running tab")
@@ -806,7 +886,7 @@ func TestContextHintsStayInTitleRow(t *testing.T) {
 				case "":
 					key = "Enter"
 				case "settings":
-					m.tab = tabSettings
+					m.tab = m.settingsTab()
 					m.draft = m.settings
 				}
 				first := strings.Split(ansi.Strip(m.View().Content), "\n")[0]
@@ -969,9 +1049,18 @@ func TestCachedStateAllowsImmediateNavigationBeforeLoad(t *testing.T) {
 	if !m.ready || m.cursors[tabRunning] != 0 || m.width != 120 || m.height != 40 || m.background != color.Black {
 		t.Fatalf("model did not restore cached state immediately: ready=%v cursor=%d size=%dx%d bg=%v", m.ready, m.cursors[tabRunning], m.width, m.height, m.background)
 	}
-	// Cached background avoids re-querying OSC 11 and flashing ClearScreen.
-	if batch, ok := m.Init()().(tea.BatchMsg); ok && len(batch) != 1 {
-		t.Fatalf("expected only tick cmd when background is cached, got %d cmds", len(batch))
+	// Cached background avoids re-querying OSC 11 (Init only returns tick + previewInit).
+	if batch, ok := m.Init()().(tea.BatchMsg); ok {
+		if len(batch) > 2 {
+			t.Fatalf("unexpected Init cmds with cached background: %d", len(batch))
+		}
+		for _, c := range batch {
+			if _, isTick := c().(tick); !isTick {
+				if _, isPreview := c().(previewInit); !isPreview {
+					t.Fatalf("unexpected non-tick/non-preview Init msg: %T", c())
+				}
+			}
+		}
 	}
 
 	// Move down immediately before the async refresh finishes.
@@ -1027,5 +1116,169 @@ func TestPendingInputDownMovesCursorBeforeLiveInput(t *testing.T) {
 	cur, ok := m.current()
 	if !ok || cur.Spec.ID != secondID {
 		t.Fatalf("cursor did not move to second session: got %v (ok=%v)", cur.Spec.ID, ok)
+	}
+}
+
+func TestSessionsDefaultGoldenRatioPreviewAndAutoHide(t *testing.T) {
+	m := readyModel(t)
+	f := m.catalog.(*fakeBackend)
+	firstID := m.tasks[0].Spec.ID
+	stream := make(chan protocol.PreviewMessage, 2)
+	f.previewStreams = map[task.ID]chan protocol.PreviewMessage{firstID: stream}
+
+	// Verify golden-ratio split, zero outer padding, and auto-hide on small windows.
+	for _, size := range [][2]int{{120, 40}, {100, 30}, {80, 24}, {70, 24}, {44, 14}, {26, 9}} {
+		m.width, m.height = size[0], size[1]
+		listH, previewH := m.browseHeights()
+		if size[1] >= 24 {
+			avail := size[1] - 6
+			ratio := float64(previewH+1) / float64(avail)
+			if ratio < 0.58 || ratio > 0.66 || listH < 3 || !m.previewVisible() {
+				t.Fatalf("size %v ratio %.3f (list=%d preview=%d)", size, ratio, listH, previewH)
+			}
+		} else if m.previewVisible() {
+			t.Fatalf("short window %v should auto-hide preview", size)
+		}
+		if size[0] < 78 || size[1] < 18 {
+			if m.showResourcesNow() {
+				t.Fatalf("small window %v should auto-hide CPU/memory", size)
+			}
+		} else if !m.showResourcesNow() {
+			t.Fatalf("window %v should show CPU/memory", size)
+		}
+		m.previewLines[firstID] = []string{"\x1b[32m中文预览内容很长很长很长很长很长很长很长\x1b[0m", "second-line"}
+		view := m.View().Content
+		lines := strings.Split(view, "\n")
+		if len(lines) > m.height {
+			t.Fatalf("height overflow at %v: %d", size, len(lines))
+		}
+		for _, line := range lines {
+			if ansi.StringWidth(line) > m.width {
+				t.Fatalf("width overflow at %v: %q", size, line)
+			}
+		}
+	}
+
+	// Sessions tab starts live preview immediately, divider shows ONLY session name, full-width lines don't clip.
+	m = readyModel(t)
+	f = m.catalog.(*fakeBackend)
+	firstID = m.tasks[0].Spec.ID
+	stream = make(chan protocol.PreviewMessage, 2)
+	f.previewStreams = map[task.ID]chan protocol.PreviewMessage{firstID: stream}
+	m.width, m.height = 100, 40
+
+	next, startCmd := m.Update(previewInit{})
+	m = next.(model)
+	if startCmd == nil {
+		t.Fatal("expected immediate preview subscription on Sessions tab")
+	}
+	started := runCmd(startCmd)
+	next, waitCmd := m.Update(started)
+	m = next.(model)
+	if waitCmd == nil {
+		t.Fatal("expected wait cmd after preview stream started")
+	}
+
+	fullWidthBorder := "┌" + strings.Repeat("─", 98) + "┐"
+	stream <- protocol.PreviewMessage{Lines: []string{"LIVE-LINE-1", "LIVE-LINE-2", fullWidthBorder}, Cols: 100, Rows: 40}
+	next, waitCmd2 := m.Update(runCmd(waitCmd))
+	m = next.(model)
+	if waitCmd2 == nil {
+		t.Fatal("expected continued subscription after receiving preview frame")
+	}
+	view := ansi.Strip(m.View().Content)
+	if !strings.Contains(view, "LIVE-LINE-1") || !strings.Contains(view, fullWidthBorder) {
+		t.Fatalf("sessions preview missing full-width live content:\n%s", view)
+	}
+	if !strings.Contains(view, "━━ 中文会话 ━") || strings.Contains(view, "read-only") || strings.Contains(view, "100×40") {
+		t.Fatalf("preview divider should show only session name:\n%s", view)
+	}
+
+	// Disabling ShowPreview hides preview and stops stream.
+	m.settings.ShowPreview = false
+	next, _ = m.Update(tick(time.Now()))
+	m = next.(model)
+	if m.previewVisible() || m.previewCancel != nil {
+		t.Fatal("disabling ShowPreview did not hide/stop preview")
+	}
+}
+
+func TestPluginTabInPlaceControlAndSettingsToggle(t *testing.T) {
+	f := &fakeBackend{settings: config.Defaults()}
+	f.settings.Language = "zh-CN"
+	sess := &fakePluginSession{ch: make(chan protocol.PreviewMessage, 4)}
+	f.pluginSessions = map[string]*fakePluginSession{"metra": sess}
+	plugins := []config.Plugin{{
+		ID:      "metra",
+		Title:   "Monitor",
+		Titles:  map[string]string{"zh-CN": "性能", "en": "Monitor"},
+		Command: []string{"metra"},
+		Order:   10,
+	}}
+	m := newModel(context.Background(), f, nil, Options{Version: "0.2.0-test", Plugins: plugins})
+	m.width, m.height = 100, 30
+	if m.tabTotal() != 3 || m.settingsTab() != 2 {
+		t.Fatalf("unexpected tab count with 1 plugin: total=%d settings=%d", m.tabTotal(), m.settingsTab())
+	}
+	if !strings.Contains(ansi.Strip(m.tabs(100)), "性能") {
+		t.Fatalf("localized plugin title missing from tab bar: %q", ansi.Strip(m.tabs(100)))
+	}
+
+	// Sessions -> Plugin (metra)
+	m, cmd := press(m, tea.KeyRight)
+	if _, ok := m.currentPlugin(); !ok || cmd == nil {
+		t.Fatalf("did not enter plugin tab and open session: tab=%d cmd=%v", m.tab, cmd != nil)
+	}
+	next, waitCmd := m.Update(runCmd(cmd))
+	m = next.(model)
+	if waitCmd == nil || m.pluginSession == nil {
+		t.Fatal("expected active plugin session and wait cmd")
+	}
+	fullBorder := "┌" + strings.Repeat("─", 98) + "┐"
+	sess.ch <- protocol.PreviewMessage{Lines: []string{fullBorder, "CPU 42%  MEM 8.1 GiB"}, Cols: 100, Rows: 25}
+	next, _ = m.Update(runCmd(waitCmd))
+	m = next.(model)
+	view := ansi.Strip(m.View().Content)
+	if !strings.Contains(view, fullBorder) || !strings.Contains(view, "CPU 42%") {
+		t.Fatalf("plugin tab did not render full-width live frame:\n%s", view)
+	}
+
+	// Enter focuses in-place control without quitting TUI.
+	m, enterCmd := press(m, tea.KeyEnter)
+	if enterCmd != nil || !m.pluginFocused || m.quitting {
+		t.Fatalf("Enter should focus plugin in-place: focused=%v quitting=%v", m.pluginFocused, m.quitting)
+	}
+	// Keys are forwarded directly into the plugin session.
+	m, k1 := press(m, tea.KeyDown)
+	runCmd(k1)
+	m, k2 := press(m, 'r')
+	runCmd(k2)
+	if len(sess.written) != 2 || string(sess.written[0]) != "\x1b[B" || string(sess.written[1]) != "r" {
+		t.Fatalf("plugin did not receive forwarded keys: %q", sess.written)
+	}
+	// Resizing while on plugin tab resizes in-place without reopening.
+	next, resizeCmd := m.Update(tea.WindowSizeMsg{Width: 120, Height: 35})
+	m = next.(model)
+	runCmd(resizeCmd)
+	if f.pluginOpenCalls != 1 || len(sess.resizes) != 1 || sess.resizes[0] != [2]int{120, 30} {
+		t.Fatalf("expected in-place resize without reopening: opens=%d resizes=%v", f.pluginOpenCalls, sess.resizes)
+	}
+	// Esc exits plugin control mode cleanly.
+	m, _ = press(m, tea.KeyEscape)
+	if m.pluginFocused {
+		t.Fatal("Esc did not exit plugin control mode")
+	}
+
+	// Open Settings and disable the plugin: tab immediately disappears from the tab bar.
+	m, _ = press(m, ',')
+	if !sess.closed {
+		t.Fatal("leaving plugin tab did not close plugin session")
+	}
+	for range baseSettingsCount {
+		m, _ = press(m, tea.KeyDown)
+	}
+	m, _ = press(m, tea.KeyRight) // toggle metra off
+	if m.draft.PluginEnabled("metra") || strings.Contains(ansi.Strip(m.tabs(120)), "性能") || m.tab != m.settingsTab() {
+		t.Fatalf("disabling plugin did not hide its tab: enabled=%v tab=%d settings=%d tabs=%q", m.draft.PluginEnabled("metra"), m.tab, m.settingsTab(), ansi.Strip(m.tabs(120)))
 	}
 }

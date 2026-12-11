@@ -320,6 +320,45 @@ func TestCtrlBDDetachesAndForwardsOthers(t *testing.T) {
 	}
 }
 
+func TestCtrlBEAndF11TriggerExpandWithoutStealingCtrlE(t *testing.T) {
+	for _, seq := range []string{
+		"\x1b[23~", "\x1b[23;1~", "\x1b[23;1:1~", "\x1b[23;65~",
+		"\x02e", "\x02E", "\x02\x05",
+		"\x1b[98;5ue", "\x1b[98;5u\x1b[101u", "\x1b[98;5u\x1b[69;2u", "\x1b[98;5u\x1b[101;5u", "\x1b[98;5u\x1b[27;5;101~",
+	} {
+		for split := 0; split <= len(seq); split++ {
+			expanded := 0
+			d := EscapeDecoder{OnExpand: func() { expanded++ }}
+			out1, done1 := d.Feed([]byte(seq[:split]))
+			out2, done2 := d.Feed([]byte(seq[split:]))
+			if len(out1) != 0 || len(out2) != 0 || done1 || done2 || expanded != 1 {
+				t.Fatalf("seq %q split %d: out=(%q,%q) done=(%v,%v) expanded=%d", seq, split, out1, out2, done1, done2, expanded)
+			}
+		}
+	}
+	// Bare Ctrl+E, modified F11, pasted F11/Ctrl+B e, and ForwardDetach must pass through untouched.
+	for _, literal := range []string{
+		"\x05", "\x1b[101;5u", "\x1b[27;5;101~",
+		"\x1b[23;2~", "\x1b[23;5~", "\x1b[23;1:3~",
+		"\x02h",
+		"\x1b[200~\x1b[23~\x02e\x1b[201~",
+	} {
+		expanded := 0
+		d := EscapeDecoder{OnExpand: func() { expanded++ }}
+		out, done := d.Feed([]byte(literal))
+		out = append(out, d.Flush()...)
+		if done || expanded != 0 || string(out) != literal {
+			t.Fatalf("literal %q altered: out=%q done=%v expanded=%d", literal, out, done, expanded)
+		}
+	}
+	expanded := 0
+	fd := EscapeDecoder{ForwardDetach: true, OnExpand: func() { expanded++ }}
+	out, done := fd.Feed([]byte("\x1b[23~\x02e"))
+	if done || expanded != 0 || string(out) != "\x1b[23~\x02e" {
+		t.Fatalf("ForwardDetach altered expand shortcuts: out=%q done=%v expanded=%d", out, done, expanded)
+	}
+}
+
 func TestHasIncompleteEscape(t *testing.T) {
 	complete := []string{
 		"",

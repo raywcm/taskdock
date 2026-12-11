@@ -65,6 +65,34 @@ func (Factory) Start(opts broker.SpawnOptions) (broker.Process, error) {
 	return &Process{cmd: cmd, master: pollMaster}, nil
 }
 
+// StartCommand launches an arbitrary command in a fresh pollable PTY sized to
+// size without injecting TaskDock session prompt shims. Used by ephemeral
+// tab plugins for embedded previews and interactive handoff.
+func StartCommand(argv []string, dir string, env []string, size task.Size) (*Process, error) {
+	if len(argv) == 0 || argv[0] == "" {
+		return nil, errors.New("command is required")
+	}
+	if err := size.Validate(); err != nil {
+		return nil, err
+	}
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.Dir = dir
+	cmd.Env = env
+	master, err := pty.StartWithSize(cmd, &pty.Winsize{Rows: size.Rows, Cols: size.Cols})
+	if err != nil {
+		return nil, err
+	}
+	pollMaster, err := pollableMaster(master)
+	if err != nil {
+		_ = SignalSession(cmd.Process.Pid, syscall.SIGKILL)
+		_ = master.Close()
+		_ = cmd.Wait()
+		return nil, err
+	}
+	_ = master.Close()
+	return &Process{cmd: cmd, master: pollMaster}, nil
+}
+
 func sessionEnvironment(env []string, spec task.Spec, nameFile string) []string {
 	result := make([]string, 0, len(env)+4)
 	var terminal string
@@ -72,7 +100,7 @@ func sessionEnvironment(env []string, spec task.Spec, nameFile string) []string 
 	for _, entry := range env {
 		key, _, _ := strings.Cut(entry, "=")
 		switch key {
-		case "TDOCK_SESSION", "TDOCK_NAME", "TDOCK_NAME_FILE":
+		case "TDOCK_SESSION", "TDOCK_NAME", "TDOCK_NAME_FILE", "COLUMNS", "LINES":
 			continue
 		case "TERM":
 			_, value, _ := strings.Cut(entry, "=")
@@ -115,7 +143,7 @@ func setEnv(env []string, key, value string) []string {
 	return append(out, prefix+value)
 }
 
-// prepareShellPrompt injects a non-intrusive "(<name>) " prompt prefix for
+// prepareShellPrompt injects a non-intrusive "[<name>] " prompt prefix for
 // plain interactive bash and zsh sessions while preserving the user's normal
 // shell startup files. Set TDOCK_NO_PROMPT=1 to disable.
 func prepareShellPrompt(opts broker.SpawnOptions, env []string) ([]string, []string) {
@@ -144,7 +172,7 @@ __tdock_prompt() {
   if [ -n "${__TDOCK_PREFIX:-}" ]; then
     PS1="${PS1#"$__TDOCK_PREFIX"}"
   fi
-  __TDOCK_PREFIX="($n) "
+  __TDOCK_PREFIX="[$n] "
   PS1="${__TDOCK_PREFIX}${PS1}"
 }
 if [ -z "${TDOCK_NO_PROMPT:-}" ]; then
@@ -188,7 +216,7 @@ __tdock_precmd() {
   if [ -n "${__TDOCK_PREFIX:-}" ]; then
     PROMPT="${PROMPT#"$__TDOCK_PREFIX"}"
   fi
-  __TDOCK_PREFIX="($n) "
+  __TDOCK_PREFIX="[$n] "
   PROMPT="${__TDOCK_PREFIX}${PROMPT}"
 }
 if [ -z "${TDOCK_NO_PROMPT:-}" ]; then

@@ -1,18 +1,22 @@
 package tui
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"image/color"
 	"io"
+	"os"
 	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/colorprofile"
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/raywcm/taskdock/internal/config"
 	"github.com/raywcm/taskdock/internal/i18n"
@@ -23,15 +27,10 @@ import (
 
 const (
 	tabRunning = iota
-	tabSettings
-	tabCount
+	tabPluginStart
 )
 
-const tabAgents = tabCount
-
-const settingsCount = 6
-
-var tabNames = [...]string{"running", "settings", "Agents"}
+const baseSettingsCount = 7
 
 type Backend interface {
 	service.TaskList
@@ -45,6 +44,8 @@ type Backend interface {
 	Logs(context.Context, string, bool, int) ([]byte, error)
 	Move(context.Context, task.ID, int) error
 	SaveOrder(context.Context, []task.ID) error
+	SubscribePreview(context.Context, task.Record, int) (<-chan protocol.PreviewMessage, error)
+	OpenPluginSession(context.Context, config.Plugin, int, int, string, color.Color) (service.PluginSession, error)
 }
 type State struct {
 	Tab        string
@@ -55,19 +56,22 @@ type State struct {
 	Height     int
 }
 type Options struct {
-	AgentctlPath string
+	Plugins      []config.Plugin
 	Version      string
 	State        State
 	Conflict     *task.Spec
 	NameConflict *service.NameConflictError
 	PendingInput []byte
+	SyncOutput   bool
 }
 type Selection struct {
-	Kind  string
-	ID    task.ID
-	Name  string
-	State State
-	Mode  string
+	Kind        string
+	ID          task.ID
+	Name        string
+	State       State
+	Mode        string
+	SyncHeld    bool
+	FullHistory bool
 }
 type loaded struct {
 	tasks      []task.Record
@@ -89,7 +93,7 @@ type tick time.Time
 type exitRequested struct{}
 
 type model struct {
-	agentctlPath                         string
+	allPlugins                           []config.Plugin
 	shortIDs                             map[task.ID]string
 	ctx                                  context.Context
 	catalog                              Backend
@@ -129,6 +133,31 @@ type model struct {
 	message                              string
 	background                           color.Color
 	initCmds                             []tea.Cmd
+	syncOutput                           bool
+	armSyncExit                          *atomic.Bool
+	previewGen                           uint64
+	previewID                            task.ID
+	previewRows                          int
+	previewCancel                        context.CancelFunc
+	previewCh                            <-chan protocol.PreviewMessage
+	previewLines                         map[task.ID][]string
+	previewMeta                          map[task.ID]protocol.PreviewMessage
+	previewStartedOnce                   bool
+	previewPending                       bool
+	previewLoading                       bool
+	previewErr                           error
+	pluginGen                            uint64
+	pluginID                             string
+	pluginCols                           int
+	pluginRows                           int
+	pluginMode                           string
+	pluginCancel                         context.CancelFunc
+	pluginSession                        service.PluginSession
+	pluginCh                             <-chan protocol.PreviewMessage
+	pluginLines                          map[string][]string
+	pluginFocused                        bool
+	pluginLoading                        bool
+	pluginErr                            error
 }
 
 func newModel(ctx context.Context, catalog Backend, notice error, options Options) model {
@@ -152,7 +181,7 @@ func newModel(ctx context.Context, catalog Backend, notice error, options Option
 	}
 	edit.SetWidth(max(4, min(68, width-6)-9))
 	m := model{
-		agentctlPath: options.AgentctlPath,
+		allPlugins:   slices.Clone(options.Plugins),
 		ctx:          ctx,
 		catalog:      catalog,
 		input:        edit,
@@ -164,6 +193,10 @@ func newModel(ctx context.Context, catalog Backend, notice error, options Option
 		initial:      options.State.Selected,
 		now:          time.Now(),
 		background:   options.State.Background,
+		syncOutput:   options.SyncOutput,
+		previewLines: make(map[task.ID][]string),
+		previewMeta:  make(map[task.ID]protocol.PreviewMessage),
+		pluginLines:  make(map[string][]string),
 	}
 	if len(options.State.Tasks) > 0 {
 		m.tasks = slices.Clone(options.State.Tasks)
@@ -189,9 +222,16 @@ func newModel(ctx context.Context, catalog Backend, notice error, options Option
 	}
 	m.lastTaskTab = tabRunning
 	if tab == "settings" {
-		m.tab = tabSettings
+		m.tab = m.settingsTab()
 		m.mode = "settings"
 		m.draft = m.settings
+	} else if id, ok := strings.CutPrefix(tab, "plugin:"); ok {
+		for i, p := range m.activePlugins() {
+			if p.ID == id {
+				m.tab = tabPluginStart + i
+				break
+			}
+		}
 	}
 	if options.Conflict != nil {
 		m.mode = "connect"
@@ -215,7 +255,11 @@ func newModel(ctx context.Context, catalog Backend, notice error, options Option
 var connectionModes = [...]string{protocol.AttachTakeover, protocol.AttachReadOnly, protocol.AttachShared}
 
 func (m model) connectionSelection() Selection {
-	return Selection{Kind: "attach", ID: m.target, State: m.stateFor("running", m.target), Mode: connectionModes[m.connectChoice]}
+	tab := m.tabStateName(m.lastTaskTab)
+	if m.isTaskTab(m.tab) {
+		tab = m.tabStateName(m.tab)
+	}
+	return Selection{Kind: "attach", ID: m.target, State: m.stateFor(tab, m.target), Mode: connectionModes[m.connectChoice]}
 }
 func (m model) locale() i18n.Locale {
 	if m.mode == "settings" {
@@ -236,8 +280,10 @@ func (m model) visibleRunning(r task.Record) bool {
 }
 func (m model) tooSmall() bool { return m.width < 26 || m.height < 9 }
 
+func (m model) isTaskTab(tab int) bool { return tab == tabRunning }
+
 func (m model) rows(tab int) []task.Record {
-	if tab != tabRunning {
+	if !m.isTaskTab(tab) {
 		return nil
 	}
 	rows := make([]task.Record, 0, len(m.tasks))
@@ -278,11 +324,11 @@ func refreshedCursor(rows []task.Record, id task.ID, cursor int) int {
 }
 
 func (m model) current() (task.Record, bool) {
-	if m.tab != tabRunning {
+	if !m.isTaskTab(m.tab) {
 		return task.Record{}, false
 	}
 	rows := m.rows(m.tab)
-	i := m.cursors[m.tab]
+	i := m.cursors[tabRunning]
 	if i < 0 || i >= len(rows) {
 		return task.Record{}, false
 	}
@@ -316,7 +362,7 @@ func (m model) state() State {
 	if r, ok := m.current(); ok {
 		selected = r.Spec.ID
 	}
-	return m.stateFor(tabNames[m.tab], selected)
+	return m.stateFor(m.tabStateName(m.tab), selected)
 }
 
 // selectTab cancels unsaved previews and keeps task-list cursors independent.
@@ -324,7 +370,7 @@ func (m *model) selectTab(tab int) {
 	if m.busy {
 		return
 	}
-	if m.tab < tabSettings {
+	if m.isTaskTab(m.tab) {
 		m.lastTaskTab = m.tab
 	}
 	m.tab = (tab + m.tabTotal()) % m.tabTotal()
@@ -333,7 +379,7 @@ func (m *model) selectTab(tab int) {
 	m.draft = m.settings
 	m.err = nil
 	m.message = ""
-	if m.tab == tabSettings {
+	if m.tab == m.settingsTab() {
 		m.mode = "settings"
 	}
 }
@@ -349,7 +395,7 @@ func (m *model) startLoad() tea.Cmd {
 	orderGen := m.orderGen
 	m.loading = true
 	m.lastLoad = m.now
-	showResources := m.settings.ShowResources
+	showResources := m.showResourcesNow()
 	return func() tea.Msg {
 		rows, err := m.catalog.List(ctx)
 		if err == nil && showResources {
@@ -373,7 +419,7 @@ func (m model) taskIDs() []task.ID {
 }
 
 func (m *model) swapSelected(direction int) bool {
-	if m.tab != tabRunning || (direction != -1 && direction != 1) {
+	if !m.isTaskTab(m.tab) || (direction != -1 && direction != 1) {
 		return false
 	}
 	r, ok := m.current()
@@ -444,10 +490,15 @@ func preserveLocalOrder(incoming, local []task.Record) []task.Record {
 }
 func tickCmd() tea.Cmd { return tea.Tick(time.Second, func(t time.Time) tea.Msg { return tick(t) }) }
 func (m model) Init() tea.Cmd {
-	cmds := make([]tea.Cmd, 0, len(m.initCmds)+2)
+	cmds := make([]tea.Cmd, 0, len(m.initCmds)+3)
 	cmds = append(cmds, func() tea.Msg { return tick(time.Now()) })
 	if m.background == nil {
 		cmds = append(cmds, tea.RequestBackgroundColor)
+	}
+	if m.tab == tabRunning && m.previewVisible() {
+		cmds = append(cmds, func() tea.Msg { return previewInit{} })
+	} else if _, ok := m.currentPlugin(); ok {
+		cmds = append(cmds, func() tea.Msg { return pluginInit{} })
 	}
 	cmds = append(cmds, m.initCmds...)
 	return tea.Batch(cmds...)
@@ -455,6 +506,12 @@ func (m model) Init() tea.Cmd {
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	next, cmd := m.update(msg)
 	updated := next.(model)
+	if previewCmd := updated.reconcilePreview(m); previewCmd != nil {
+		cmd = tea.Batch(cmd, previewCmd)
+	}
+	if pluginCmd := updated.reconcilePluginSession(); pluginCmd != nil {
+		cmd = tea.Batch(cmd, pluginCmd)
+	}
 	repaint := m.repaintPending && !updated.busy
 	if updated.selected.Kind == "" && m.mode != updated.mode && (m.hasDialog() || updated.hasDialog()) {
 		if updated.busy {
@@ -471,6 +528,90 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case previewInit:
+		m.previewStartedOnce = true
+		return m, nil
+	case pluginInit:
+		return m, nil
+	case pluginOpened:
+		if msg.gen != m.pluginGen {
+			if msg.session != nil {
+				_ = msg.session.Close()
+			}
+			return m, nil
+		}
+		if msg.err != nil {
+			m.pluginLoading = false
+			m.pluginErr = msg.err
+			return m, nil
+		}
+		m.pluginSession = msg.session
+		m.pluginCh = msg.session.Frames()
+		return m, waitPluginFrame(msg.gen, msg.id, m.pluginCh)
+	case pluginFrame:
+		if msg.gen != m.pluginGen {
+			return m, nil
+		}
+		if !msg.ok {
+			if m.pluginSession != nil {
+				_ = m.pluginSession.Close()
+				m.pluginSession = nil
+			}
+			m.pluginCh = nil
+			m.pluginCancel = nil
+			m.pluginID = ""
+			m.pluginFocused = false
+			m.pluginLoading = false
+			return m, nil
+		}
+		if m.pluginLines == nil {
+			m.pluginLines = make(map[string][]string)
+		}
+		m.pluginLines[msg.id] = msg.frame.Lines
+		m.pluginLoading = false
+		m.pluginErr = nil
+		return m, waitPluginFrame(msg.gen, msg.id, m.pluginCh)
+	case previewDebounce:
+		if msg.gen != m.previewGen || m.tab != tabRunning || m.quitting {
+			return m, nil
+		}
+		m.previewPending = false
+		r, ok := m.current()
+		if !ok || r.Spec.ID != msg.id || !active(r) || r.Runtime == nil {
+			return m, nil
+		}
+		return m, m.beginPreviewStream(r, msg.rows)
+	case previewStarted:
+		if msg.gen != m.previewGen {
+			return m, nil
+		}
+		if msg.err != nil {
+			m.previewLoading = false
+			m.previewErr = msg.err
+			return m, nil
+		}
+		m.previewCh = msg.ch
+		return m, waitPreview(msg.gen, msg.id, msg.ch)
+	case previewFrame:
+		if msg.gen != m.previewGen {
+			return m, nil
+		}
+		if !msg.ok {
+			m.previewCh = nil
+			m.previewLoading = false
+			return m, nil
+		}
+		if m.previewLines == nil {
+			m.previewLines = make(map[task.ID][]string)
+		}
+		if m.previewMeta == nil {
+			m.previewMeta = make(map[task.ID]protocol.PreviewMessage)
+		}
+		m.previewLines[msg.id] = msg.frame.Lines
+		m.previewMeta[msg.id] = msg.frame
+		m.previewLoading = false
+		m.previewErr = nil
+		return m, waitPreview(msg.gen, msg.id, m.previewCh)
 	case tea.BackgroundColorMsg:
 		if msg.Color != nil {
 			m.background = msg.Color
@@ -531,7 +672,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.shortIDs = task.ShortIDs(m.tasks)
 		m.now = time.Now()
-		if m.initial != "" && m.tab == tabRunning {
+		if m.initial != "" && m.isTaskTab(m.tab) {
 			selectedID = m.initial
 			m.initial = ""
 		}
@@ -583,10 +724,12 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.settings = msg.settings
 		m.draft = msg.settings
+		m.tab = m.settingsTab()
 		m.settingsEditing = false
 		m.message = m.locale().Text("saved")
 		return m, m.startLoad()
 	case tick:
+		m.previewStartedOnce = true
 		m.now = time.Time(msg)
 		var cmd tea.Cmd
 		if !m.busy && !m.loading && (m.lastLoad.IsZero() || m.now.Sub(m.lastLoad) >= time.Duration(m.settings.RefreshSeconds)*time.Second) {
@@ -605,26 +748,57 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.ClearScreen
 		}
 		return m, nil
+	case tea.PasteMsg:
+		if _, ok := m.currentPlugin(); ok && m.pluginFocused && m.pluginSession != nil && len(msg.Content) > 0 {
+			sess := m.pluginSession
+			data := []byte(msg.Content)
+			return m, func() tea.Msg {
+				_ = sess.Write(data)
+				return nil
+			}
+		}
 	case tea.KeyPressMsg:
-		if m.tab == tabAgents {
-			switch msg.String() {
-			case "enter":
-				m.selected = Selection{Kind: "agents", State: m.state()}
-				return m.quit()
-			case "left", "shift+tab":
-				m.selectTab(m.tab - 1)
-			case "right", "tab":
-				m.selectTab(m.tab + 1)
-			case "esc":
-				m.selectTab(tabRunning)
-			case "q", "ctrl+c":
+		k := msg.String()
+		if m.tooSmall() {
+			if k == "q" || k == "ctrl+c" {
 				return m.quit()
 			}
 			return m, nil
 		}
-		k := msg.String()
-		if m.tooSmall() {
-			if k == "q" || k == "ctrl+c" {
+		if _, ok := m.currentPlugin(); ok && m.mode == "" {
+			if m.pluginFocused {
+				switch k {
+				case "esc", "ctrl+q", "f12":
+					m.pluginFocused = false
+					return m, nil
+				}
+				if m.pluginSession != nil {
+					if data := encodeKeyPress(msg); len(data) > 0 {
+						sess := m.pluginSession
+						return m, func() tea.Msg {
+							_ = sess.Write(data)
+							return nil
+						}
+					}
+				}
+				return m, nil
+			}
+			switch k {
+			case "enter":
+				m.pluginFocused = true
+			case "left", "h", "shift+tab":
+				m.selectTab(m.tab - 1)
+			case "right", "l", "tab":
+				m.selectTab(m.tab + 1)
+			case ",":
+				m.selectTab(m.settingsTab())
+				m.settingsEditing = true
+				m.settingRow = 0
+			case "f1", "?":
+				m.mode = "help"
+			case "esc":
+				m.selectTab(m.lastTaskTab)
+			case "q", "ctrl+c":
 				return m.quit()
 			}
 			return m, nil
@@ -648,7 +822,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			switch k {
 			case "esc", "q", "f1", "?":
 				m.mode = ""
-				if m.tab == tabSettings {
+				if m.tab == m.settingsTab() {
 					m.mode = "settings"
 				}
 			}
@@ -787,7 +961,12 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.selectTab(m.tab + 1)
 			case "up", "k", "down", "j", "pgup", "pgdown", "home", "end":
 				m.initial = ""
-				m.cursors[m.tab] = scrollRow(k, m.cursors[m.tab], max(1, m.height-8), len(m.rows(m.tab))-1)
+				pageSize := max(1, m.height-8)
+				if m.previewVisible() {
+					listHeight, _ := m.browseHeights()
+					pageSize = max(1, listHeight)
+				}
+				m.cursors[tabRunning] = scrollRow(k, m.cursors[tabRunning], pageSize, len(m.rows(m.tab))-1)
 				return m, nil
 			case "r", "f5":
 				m.err = nil
@@ -800,7 +979,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			case ",":
 				if !m.busy {
-					m.selectTab(tabSettings)
+					m.selectTab(m.settingsTab())
 					m.settingsEditing = true
 					m.settingRow = 0
 				}
@@ -810,7 +989,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.input.SetValue("")
 					return m, m.input.Focus()
 				}
-			case "enter":
+			case "enter", "H":
 				if m.busy {
 					return m, nil
 				}
@@ -818,7 +997,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					if !active(r) {
 						return m, nil
 					}
-					m.selected = Selection{Kind: "attach", ID: r.Spec.ID, State: m.state()}
+					m.selected = Selection{Kind: "attach", ID: r.Spec.ID, State: m.state(), FullHistory: msg.String() == "H"}
 					return m.quit()
 				}
 			case "e", "f2", "x", "delete", "backspace", "s", "c":
@@ -907,7 +1086,7 @@ func (m model) updateSettings(k string) (tea.Model, tea.Cmd) {
 			m.settingRow = 0
 		case "up", "k":
 			m.settingsEditing = true
-			m.settingRow = settingsCount - 1
+			m.settingRow = m.settingsCount() - 1
 		case "esc":
 			m.selectTab(m.lastTaskTab)
 		case "q":
@@ -924,12 +1103,15 @@ func (m model) updateSettings(k string) (tea.Model, tea.Cmd) {
 	switch k {
 	case "esc", "q":
 		m.draft = m.settings
+		m.tab = m.settingsTab()
 		m.settingsEditing = false
 		m.err = nil
 	case "up", "k":
-		m.settingRow = (m.settingRow + settingsCount - 1) % settingsCount
+		count := m.settingsCount()
+		m.settingRow = (m.settingRow + count - 1) % count
 	case "down", "j":
-		m.settingRow = (m.settingRow + 1) % settingsCount
+		count := m.settingsCount()
+		m.settingRow = (m.settingRow + 1) % count
 	case "left", "h":
 		m.adjustSetting(-1)
 	case "right", "l", " ":
@@ -953,23 +1135,75 @@ func (m *model) adjustSetting(step int) {
 	case 0:
 		m.draft.Language = cycle(m.draft.Language, config.LanguageCodes(), step)
 	case 1:
-		m.draft.Theme = cycle(m.draft.Theme, config.Themes(), step)
-	case 2:
 		m.draft.ColorMode = cycle(m.draft.ColorMode, config.ColorModes(), step)
-	case 3:
+	case 2:
 		m.draft.RefreshSeconds = cycle(m.draft.RefreshSeconds, []int{1, 2, 5}, step)
-	case 4:
+	case 3:
 		m.draft.ShowResources = !m.draft.ShowResources
+	case 4:
+		m.draft.ShowPreview = !m.draft.ShowPreview
 	case 5:
+		m.draft.SwitchLimitKB = cycle(m.draft.SwitchLimitKB, config.SwitchLimitOptions(), step)
+	case 6:
 		m.draft.BurstLimitKB = cycle(m.draft.BurstLimitKB, config.BurstLimitOptions(), step)
+	default:
+		idx := m.settingRow - baseSettingsCount
+		if idx >= 0 && idx < len(m.allPlugins) {
+			id := m.allPlugins[idx].ID
+			m.draft.SetPluginEnabled(id, !m.draft.PluginEnabled(id))
+			m.tab = m.settingsTab()
+		}
 	}
 }
 
 // quit renders an empty alternate screen before Bubble Tea restores the shell.
 // Keep AltScreen enabled in the final view so no frame is painted on the shell.
 func (m model) quit() (tea.Model, tea.Cmd) {
+	m.stopPreview()
+	m.stopPluginSession()
 	m.quitting = true
+	if m.syncOutput && m.selected.Kind != "" && m.armSyncExit != nil {
+		m.armSyncExit.Store(true)
+	}
 	return m, tea.Quit
+}
+
+type syncExitWriter struct {
+	w    io.Writer
+	arm  *atomic.Bool
+	held atomic.Bool
+}
+
+func (s *syncExitWriter) Write(p []byte) (int, error) {
+	if s.arm != nil && s.arm.Load() && !s.held.Load() {
+		if idx := bytes.Index(p, []byte("\x1b[?1049l")); idx >= 0 {
+			s.held.Store(true)
+			buf := make([]byte, 0, len(p)+len("\x1b[?2026h"))
+			buf = append(buf, p[:idx]...)
+			buf = append(buf, "\x1b[?2026h"...)
+			buf = append(buf, p[idx:]...)
+			_, err := s.w.Write(buf)
+			if err != nil {
+				return 0, err
+			}
+			return len(p), nil
+		}
+	}
+	return s.w.Write(p)
+}
+
+type ttyFile interface {
+	io.ReadWriteCloser
+	Fd() uintptr
+}
+
+type syncExitFile struct {
+	ttyFile
+	sync *syncExitWriter
+}
+
+func (f *syncExitFile) Write(p []byte) (int, error) {
+	return f.sync.Write(p)
 }
 
 func decodePendingKeys(raw []byte) []tea.KeyPressMsg {
@@ -1027,7 +1261,31 @@ func Run(ctx context.Context, catalog Backend, input io.Reader, output io.Writer
 	// main owns process signals. Bridge cancellation into a graceful model quit
 	// instead of killing Bubble Tea's context: the killed path closes its input
 	// reader without joining it, and skips the final empty alternate-screen frame.
-	program := tea.NewProgram(m, tea.WithContext(context.WithoutCancel(ctx)), tea.WithoutSignalHandler(), tea.WithInput(input), tea.WithOutput(output))
+	var armSync atomic.Bool
+	var syncWrap *syncExitWriter
+	progOut := output
+	if options.SyncOutput {
+		m.armSyncExit = &armSync
+		syncWrap = &syncExitWriter{w: output, arm: &armSync}
+		if fdFile, ok := output.(ttyFile); ok {
+			progOut = &syncExitFile{ttyFile: fdFile, sync: syncWrap}
+		} else {
+			progOut = syncWrap
+		}
+	}
+	progOpts := []tea.ProgramOption{
+		tea.WithContext(context.WithoutCancel(ctx)),
+		tea.WithoutSignalHandler(),
+		tea.WithInput(input),
+		tea.WithOutput(progOut),
+	}
+	// Match ptyprocess's TrueColor advertisement for xterm-256color terminals so
+	// embedded session and plugin previews do not downsample 24-bit RGB colors
+	// into 256-color approximations while native attach passes RGB straight through.
+	if cp := colorprofile.Detect(progOut, os.Environ()); cp == colorprofile.ANSI256 && os.Getenv("NO_COLOR") == "" {
+		progOpts = append(progOpts, tea.WithColorProfile(colorprofile.TrueColor))
+	}
+	program := tea.NewProgram(m, progOpts...)
 	done := make(chan struct{})
 	defer close(done)
 	go func() {
@@ -1042,6 +1300,15 @@ func Run(ctx context.Context, catalog Backend, input io.Reader, output io.Writer
 	if ok && final.cancelLoad != nil {
 		final.cancelLoad()
 	}
+	if ok && final.previewCancel != nil {
+		final.previewCancel()
+	}
+	if ok && final.pluginSession != nil {
+		_ = final.pluginSession.Close()
+	}
+	if ok && final.pluginCancel != nil {
+		final.pluginCancel()
+	}
 	if ok && final.saveDone != nil {
 		select {
 		case <-final.saveDone:
@@ -1053,19 +1320,15 @@ func Run(ctx context.Context, catalog Backend, input io.Reader, output io.Writer
 		_ = catalog.SaveOrder(saveCtx, final.taskIDs())
 		saveCancel()
 	}
+	held := syncWrap != nil && syncWrap.held.Load()
 	if errors.Is(err, tea.ErrInterrupted) ||
 		(errors.Is(err, tea.ErrProgramKilled) && errors.Is(err, context.Canceled)) {
-		return Selection{}, nil
+		return Selection{SyncHeld: held}, nil
 	}
 	if err != nil {
-		return Selection{}, err
+		return Selection{SyncHeld: held}, err
 	}
-	return final.selected, nil
-}
-
-func (m model) tabTotal() int {
-	if m.agentctlPath != "" {
-		return tabCount + 1
-	}
-	return tabCount
+	sel := final.selected
+	sel.SyncHeld = held
+	return sel, nil
 }

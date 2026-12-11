@@ -12,20 +12,27 @@ import (
 )
 
 const (
+	DefaultSwitchLimitKB = 64
+	MinSwitchLimitKB     = 16
+	MaxSwitchLimitKB     = 8192
+
 	DefaultBurstLimitKB = 512
 	MinBurstLimitKB     = 64
 	MaxBurstLimitKB     = 8192
 )
 
 type Settings struct {
-	SchemaVersion  int    `json:"schema_version"`
-	Language       string `json:"language"`
-	Theme          string `json:"theme"`
-	ColorMode      string `json:"color_mode"`
-	RefreshSeconds int    `json:"refresh_seconds"`
-	ShowResources  bool   `json:"show_resources"`
-	DefaultTab     string `json:"default_tab"`
-	BurstLimitKB   int    `json:"burst_limit_kb,omitempty"`
+	SchemaVersion   int      `json:"schema_version"`
+	Language        string   `json:"language"`
+	Theme           string   `json:"theme"`
+	ColorMode       string   `json:"color_mode"`
+	RefreshSeconds  int      `json:"refresh_seconds"`
+	ShowResources   bool     `json:"show_resources"`
+	ShowPreview     bool     `json:"show_preview"`
+	DefaultTab      string   `json:"default_tab"`
+	SwitchLimitKB   int      `json:"switch_limit_kb,omitempty"`
+	BurstLimitKB    int      `json:"burst_limit_kb,omitempty"`
+	DisabledPlugins []string `json:"disabled_plugins,omitempty"`
 }
 
 // Older files stored the color mode in theme. An explicit color_mode wins.
@@ -33,24 +40,89 @@ func (s *Settings) UnmarshalJSON(data []byte) error {
 	type fields Settings
 	doc := struct {
 		*fields
-		ColorMode *string `json:"color_mode"`
+		ColorMode   *string `json:"color_mode"`
+		ShowPreview *bool   `json:"show_preview"`
 	}{fields: (*fields)(s)}
 	if err := json.Unmarshal(data, &doc); err != nil {
 		return err
 	}
 	if slices.Contains(ColorModes(), s.Theme) {
 		s.ColorMode, s.Theme = s.Theme, Defaults().Theme
+	} else if s.Theme == "classic" || s.Theme == "" {
+		s.Theme = Defaults().Theme
 	}
 	if doc.ColorMode != nil {
 		s.ColorMode = *doc.ColorMode
 	}
-	if s.DefaultTab == "stop" || s.DefaultTab == "tmux" {
+	if doc.ShowPreview == nil {
+		s.ShowPreview = true
+	}
+	if s.DefaultTab == "stop" || s.DefaultTab == "tmux" || s.DefaultTab == "browse" {
 		s.DefaultTab = "running"
+	}
+	if s.SwitchLimitKB == 0 {
+		s.SwitchLimitKB = DefaultSwitchLimitKB
 	}
 	if s.BurstLimitKB == 0 {
 		s.BurstLimitKB = DefaultBurstLimitKB
 	}
+	s.DisabledPlugins = normalizeDisabledPlugins(s.DisabledPlugins)
 	return nil
+}
+
+func normalizeDisabledPlugins(ids []string) []string {
+	if len(ids) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(ids))
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if validPluginID(id) && !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	slices.Sort(out)
+	return out
+}
+
+func (s Settings) PluginEnabled(id string) bool {
+	return !slices.Contains(s.DisabledPlugins, id)
+}
+
+func (s Settings) Equal(other Settings) bool {
+	return s.SchemaVersion == other.SchemaVersion &&
+		s.Language == other.Language &&
+		s.Theme == other.Theme &&
+		s.ColorMode == other.ColorMode &&
+		s.RefreshSeconds == other.RefreshSeconds &&
+		s.ShowResources == other.ShowResources &&
+		s.ShowPreview == other.ShowPreview &&
+		s.DefaultTab == other.DefaultTab &&
+		s.SwitchLimitKB == other.SwitchLimitKB &&
+		s.BurstLimitKB == other.BurstLimitKB &&
+		slices.Equal(s.DisabledPlugins, other.DisabledPlugins)
+}
+
+func (s *Settings) SetPluginEnabled(id string, enabled bool) {
+	id = strings.TrimSpace(id)
+	if !validPluginID(id) {
+		return
+	}
+	filtered := make([]string, 0, len(s.DisabledPlugins)+1)
+	for _, existing := range s.DisabledPlugins {
+		if existing != id {
+			filtered = append(filtered, existing)
+		}
+	}
+	if !enabled {
+		filtered = append(filtered, id)
+	}
+	s.DisabledPlugins = normalizeDisabledPlugins(filtered)
 }
 
 // SettingsEdit applies a change to the latest stored preferences under the catalog lock.
@@ -74,23 +146,70 @@ func (draft Settings) EditsFrom(before Settings) SettingsEdit {
 		if draft.ShowResources != before.ShowResources {
 			current.ShowResources = draft.ShowResources
 		}
+		if draft.ShowPreview != before.ShowPreview {
+			current.ShowPreview = draft.ShowPreview
+		}
 		if draft.DefaultTab != before.DefaultTab {
 			current.DefaultTab = draft.DefaultTab
 		}
+		if draft.SwitchLimitKB != before.SwitchLimitKB {
+			current.SwitchLimitKB = draft.SwitchLimitKB
+		}
 		if draft.BurstLimitKB != before.BurstLimitKB {
 			current.BurstLimitKB = draft.BurstLimitKB
+		}
+		if !slices.Equal(draft.DisabledPlugins, before.DisabledPlugins) {
+			// Apply per-plugin toggle deltas so edits from another frontend persist.
+			seen := make(map[string]bool)
+			for _, id := range before.DisabledPlugins {
+				seen[id] = true
+			}
+			for _, id := range draft.DisabledPlugins {
+				seen[id] = true
+			}
+			for id := range seen {
+				if draft.PluginEnabled(id) != before.PluginEnabled(id) {
+					current.SetPluginEnabled(id, draft.PluginEnabled(id))
+				}
+			}
 		}
 		return current, nil
 	}
 }
 
 func Defaults() Settings {
-	return Settings{SchemaVersion: 1, Language: "auto", Theme: "terminal", ColorMode: "auto", RefreshSeconds: 2, ShowResources: true, DefaultTab: "running", BurstLimitKB: DefaultBurstLimitKB}
+	return Settings{
+		SchemaVersion:  1,
+		Language:       "auto",
+		Theme:          "terminal",
+		ColorMode:      "auto",
+		RefreshSeconds: 2,
+		ShowResources:  true,
+		ShowPreview:    true,
+		DefaultTab:     "running",
+		SwitchLimitKB:  DefaultSwitchLimitKB,
+		BurstLimitKB:   DefaultBurstLimitKB,
+	}
 }
 
-func Themes() []string        { return []string{"classic", "terminal"} }
-func ColorModes() []string    { return []string{"auto", "dark", "light"} }
-func BurstLimitOptions() []int { return []int{256, 512, 1024, 2048, 8192} }
+func Themes() []string          { return []string{"terminal"} }
+func ColorModes() []string      { return []string{"auto", "dark", "light"} }
+func SwitchLimitOptions() []int { return []int{16, 32, 64, 128, 256, 512, 1024} }
+func BurstLimitOptions() []int  { return []int{64, 128, 256, 512, 1024, 2048, 8192} }
+
+// EffectiveSwitchLimitKB returns the fast-transfer replay limit bounded by the
+// full history limit so quick switches never transfer more than full history.
+func (s Settings) EffectiveSwitchLimitKB() int {
+	sw := s.SwitchLimitKB
+	if sw <= 0 {
+		sw = DefaultSwitchLimitKB
+	}
+	full := s.BurstLimitKB
+	if full <= 0 {
+		full = DefaultBurstLimitKB
+	}
+	return min(sw, full)
+}
 
 func FormatBurstLimit(kb int) string {
 	if kb <= 0 {
@@ -103,9 +222,17 @@ func FormatBurstLimit(kb int) string {
 }
 
 func ParseBurstLimitKB(value string) (int, error) {
+	return parseByteLimitKB("burst-limit", value, MinBurstLimitKB, MaxBurstLimitKB)
+}
+
+func ParseSwitchLimitKB(value string) (int, error) {
+	return parseByteLimitKB("switch-limit", value, MinSwitchLimitKB, MaxSwitchLimitKB)
+}
+
+func parseByteLimitKB(name, value string, minKB, maxKB int) (int, error) {
 	v := strings.TrimSpace(strings.ToLower(value))
 	if v == "" {
-		return 0, errors.New("burst-limit must be between 64 KB and 8 MB (e.g. 256k, 512k, 2m, 8m)")
+		return 0, fmt.Errorf("%s must be between %s and %s (e.g. 64k, 512k, 2m, 8m)", name, FormatBurstLimit(minKB), FormatBurstLimit(maxKB))
 	}
 	mult := 1
 	switch {
@@ -127,11 +254,11 @@ func ParseBurstLimitKB(value string) (int, error) {
 	}
 	n, err := strconv.Atoi(strings.TrimSpace(v))
 	if err != nil || n <= 0 {
-		return 0, errors.New("burst-limit must be between 64 KB and 8 MB (e.g. 256k, 512k, 2m, 8m)")
+		return 0, fmt.Errorf("%s must be between %s and %s (e.g. 64k, 512k, 2m, 8m)", name, FormatBurstLimit(minKB), FormatBurstLimit(maxKB))
 	}
 	kb := n * mult
-	if kb < MinBurstLimitKB || kb > MaxBurstLimitKB {
-		return 0, fmt.Errorf("burst-limit must be between %d KB and %d KB", MinBurstLimitKB, MaxBurstLimitKB)
+	if kb < minKB || kb > maxKB {
+		return 0, fmt.Errorf("%s must be between %d KB and %d KB", name, minKB, maxKB)
 	}
 	return kb, nil
 }
@@ -154,6 +281,9 @@ func (s Settings) Validate() error {
 	}
 	if s.DefaultTab != "running" {
 		return errors.New("default tab must be running")
+	}
+	if s.SwitchLimitKB < MinSwitchLimitKB || s.SwitchLimitKB > MaxSwitchLimitKB {
+		return fmt.Errorf("switch limit must be between %d KB and %d KB", MinSwitchLimitKB, MaxSwitchLimitKB)
 	}
 	if s.BurstLimitKB < MinBurstLimitKB || s.BurstLimitKB > MaxBurstLimitKB {
 		return fmt.Errorf("burst limit must be between %d KB and %d KB", MinBurstLimitKB, MaxBurstLimitKB)
@@ -201,8 +331,23 @@ func With(s Settings, key, value string) (Settings, error) {
 		default:
 			return s, errors.New("resources must be on or off")
 		}
+	case "preview":
+		switch value {
+		case "on", "true":
+			s.ShowPreview = true
+		case "off", "false":
+			s.ShowPreview = false
+		default:
+			return s, errors.New("preview must be on or off")
+		}
 	case "default-tab":
 		s.DefaultTab = value
+	case "switch-limit":
+		kb, err := ParseSwitchLimitKB(value)
+		if err != nil {
+			return s, err
+		}
+		s.SwitchLimitKB = kb
 	case "burst-limit":
 		kb, err := ParseBurstLimitKB(value)
 		if err != nil {
@@ -210,6 +355,17 @@ func With(s Settings, key, value string) (Settings, error) {
 		}
 		s.BurstLimitKB = kb
 	default:
+		if id, ok := strings.CutPrefix(key, "plugin:"); ok && validPluginID(id) {
+			switch value {
+			case "on", "true":
+				s.SetPluginEnabled(id, true)
+			case "off", "false":
+				s.SetPluginEnabled(id, false)
+			default:
+				return s, errors.New("plugin setting must be on or off")
+			}
+			break
+		}
 		return s, fmt.Errorf("unknown setting %q", key)
 	}
 	return s, s.Validate()

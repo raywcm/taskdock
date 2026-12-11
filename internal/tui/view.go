@@ -18,42 +18,25 @@ import (
 
 type palette struct {
 	accent, muted lipgloss.Style
-	terminal      bool
 	colorMode     string
 }
 
 func (p palette) rule(width int) string {
-	if p.terminal {
-		return strings.Repeat("━", width)
-	}
-	return p.muted.Render(strings.Repeat("─", width))
+	return strings.Repeat("━", width)
 }
 
 func (p palette) arrow(label string, selected bool) string {
 	if selected {
-		label = "› " + label
-		if p.terminal {
-			return p.accent.Bold(true).Render(label)
-		}
-		return label
+		return p.accent.Bold(true).Render("› " + label)
 	}
 	return "  " + label
 }
 
 func (p palette) choice(label string, selected bool) string {
-	if p.terminal {
-		return p.arrow(label, selected)
-	}
-	if selected {
-		return lipgloss.NewStyle().Bold(true).Reverse(true).Render(label)
-	}
-	return label
+	return p.arrow(label, selected)
 }
 
 func (p palette) listChoice(label string, selected bool) string {
-	if !p.terminal {
-		label = "  " + label
-	}
 	return p.choice(label, selected)
 }
 
@@ -63,14 +46,7 @@ func (m model) palette() palette {
 		settings = m.draft
 	}
 	mode := terminal.ResolveColorMode(settings.ColorMode, m.background)
-	if settings.Theme == "terminal" {
-		return palette{accent: lipgloss.NewStyle().Foreground(terminal.TerminalAccent(mode)), muted: lipgloss.NewStyle().Faint(true), terminal: true, colorMode: mode}
-	}
-	accent, muted := "#70E1C8", "#909BAE"
-	if mode == "light" {
-		accent, muted = "#006C70", "#536175"
-	}
-	return palette{accent: lipgloss.NewStyle().Foreground(lipgloss.Color(accent)), muted: lipgloss.NewStyle().Foreground(lipgloss.Color(muted)), colorMode: mode}
+	return palette{accent: lipgloss.NewStyle().Foreground(terminal.TerminalAccent(mode)), muted: lipgloss.NewStyle().Faint(true), colorMode: mode}
 }
 func (m model) header(width int) string {
 	p := m.palette()
@@ -82,22 +58,26 @@ func (m model) header(width int) string {
 	return brand + "  " + m.helpLine(width-brandWidth)
 }
 func (m model) tabs(width int) string {
-	t, p := m.locale().Text, m.palette()
+	l, p := m.locale(), m.palette()
+	t := l.Text
 	n := m.tabTotal()
 	labels := make([]string, n)
 	occupied := 2 * n // an arrow or two padding cells per tab
-	for i, name := range tabNames[:n] {
-		if i == tabAgents {
-			name = "agents_tab"
+	for i := 0; i < n; i++ {
+		switch {
+		case i == tabRunning:
+			labels[i] = t("sessions_tab")
+		case i == m.settingsTab():
+			labels[i] = t("settings")
+		default:
+			if plugin, ok := m.pluginAt(i); ok {
+				labels[i] = safe(plugin.DisplayTitle(l.Language))
+			}
 		}
-		labels[i] = t(name)
 		occupied += ansi.StringWidth(labels[i])
 	}
 	if width < 3*n+(n-1) {
-		if p.terminal {
-			return ansi.Truncate(p.arrow(labels[m.tab], true), width, "")
-		}
-		return p.accent.Bold(true).Render(ansi.Truncate(labels[m.tab], width, "…"))
+		return ansi.Truncate(p.arrow(labels[m.tab], true), width, "")
 	}
 	gap := " "
 	countSpace := width - occupied - 3*(n-1) - 2
@@ -114,9 +94,6 @@ func (m model) tabs(width int) string {
 		}
 	}
 	for i, text := range labels {
-		if !p.terminal {
-			text = " " + text + " "
-		}
 		if m.tab != i {
 			text = p.muted.Render(text)
 		}
@@ -143,8 +120,11 @@ func (m model) rowText(r task.Record, c columns) string {
 	}
 	return c.render(marker+" "+safe(r.Spec.Name), m.shortID(r.Spec.ID), duration(elapsed(r, m.now)), cpu, mem)
 }
+func (m model) showResourcesNow() bool {
+	return m.settings.ShowResources && m.width >= 78 && m.height >= 18
+}
 func (m model) columns(width int) columns {
-	c := layout(width, m.settings.ShowResources)
+	c := layout(width, m.showResourcesNow())
 	if c.id > 0 {
 		longest := c.id
 		for _, r := range m.tasks {
@@ -156,15 +136,7 @@ func (m model) columns(width int) columns {
 	return c
 }
 func (p palette) card(line string, width int, selected bool) string {
-	if p.terminal {
-		return fit(p.arrow(line, selected), width)
-	}
-	style := lipgloss.NewStyle().Width(max(1, width)).Padding(0, 2)
-	if selected {
-		// Keep the previous horizontal layout, but use a one-line side frame.
-		style = style.Padding(0, 1).Border(lipgloss.NormalBorder()).BorderTop(false).BorderBottom(false).Reverse(true).Bold(true).BorderForeground(p.accent.GetForeground())
-	}
-	return style.Render(line)
+	return fit(p.arrow(line, selected), width)
 }
 func (m model) helpLine(width int) string {
 	t, p := m.locale().Text, m.palette()
@@ -180,12 +152,21 @@ func (m model) helpLine(width int) string {
 		hint, compact = t("edit_hint"), "Enter Esc"
 	case m.hasDialog():
 		hint, compact = t("confirm_hint"), "Enter Esc"
-	case m.tab == tabAgents:
-		hint, compact = t("agents_preview_hint"), "←→ Enter q"
-	case m.tab == tabSettings:
+	case m.tab == m.settingsTab():
 		hint, compact = t("settings_tab_hint"), "←→ Enter Esc"
 		if m.settingsEditing {
 			hint, compact = t("settings_hint"), "↑↓ ←→ Enter Esc"
+		}
+	default:
+		if _, ok := m.currentPlugin(); ok {
+			if m.pluginFocused {
+				hint = t("plugin_control_hint")
+				if ansi.StringWidth(hint) <= width {
+					return p.accent.Bold(true).Render(hint)
+				}
+				return p.accent.Bold(true).Render(ansi.Truncate("Esc exit", width, "…"))
+			}
+			hint, compact = t("plugin_preview_hint"), "←→ Enter q"
 		}
 	}
 	if hint != "" {
@@ -232,7 +213,7 @@ func (m model) detail(width int) string {
 	if r.Runtime != nil && r.Runtime.ExitCode != nil {
 		line += fmt.Sprintf(" · %s %d", m.locale().Text("exit_code"), *r.Runtime.ExitCode)
 	}
-	position := fmt.Sprintf("%d / %d", m.cursors[m.tab]+1, len(m.rows(m.tab)))
+	position := fmt.Sprintf("%d / %d", m.cursors[tabRunning]+1, len(m.rows(m.tab)))
 	if width > ansi.StringWidth(position)+8 {
 		return fit(line, width-ansi.StringWidth(position)-2) + "  " + position
 	}
@@ -287,25 +268,39 @@ func (m model) retentionLabel(seconds int64) string {
 	return ""
 }
 func (m model) settingsView(width int) []string {
-	t := m.locale().Text
+	l := m.locale()
+	t := l.Text
 	p := m.palette()
 	language := config.LanguageName(m.draft.Language)
 	if m.draft.Language == "auto" {
 		language = t("auto")
 	}
-	on := t("off")
-	if m.draft.ShowResources {
-		on = t("on")
+	onOff := func(v bool) string {
+		if v {
+			return t("on")
+		}
+		return t("off")
 	}
-	options := [settingsCount][2]string{
-		{t("language"), language}, {t("theme"), t(m.draft.Theme)}, {t("color_mode"), t(m.draft.ColorMode)},
-		{t("interval"), m.retentionLabel(int64(m.draft.RefreshSeconds))}, {t("resources"), on},
-		{t("burst_limit"), config.FormatBurstLimit(m.draft.BurstLimitKB)},
+	options := make([][2]string, 0, m.settingsCount())
+	options = append(options,
+		[2]string{t("language"), language},
+		[2]string{t("color_mode"), t(m.draft.ColorMode)},
+		[2]string{t("interval"), m.retentionLabel(int64(m.draft.RefreshSeconds))},
+		[2]string{t("resources"), onOff(m.draft.ShowResources)},
+		[2]string{t("show_preview"), onOff(m.draft.ShowPreview)},
+		[2]string{t("switch_limit"), config.FormatBurstLimit(m.draft.SwitchLimitKB)},
+		[2]string{t("burst_limit"), config.FormatBurstLimit(m.draft.BurstLimitKB)},
+	)
+	for _, plugin := range m.allPlugins {
+		options = append(options, [2]string{
+			t("plugin_setting") + " · " + safe(plugin.DisplayTitle(l.Language)),
+			onOff(m.draft.PluginEnabled(plugin.ID)),
+		})
 	}
 	version := t("version") + "  v" + strings.TrimPrefix(m.version, "v")
 	lines := []string{m.header(width), "", m.tabs(width), p.rule(width), p.muted.Render(version), ""}
-	labelWidth := min(22, max(10, width/2))
-	valueWidth := max(1, width-labelWidth-5)
+	labelWidth := min(24, max(10, width/2))
+	valueWidth := max(1, width-labelWidth-3)
 	visible := max(1, m.height-len(lines)-2)
 	start := 0
 	if m.settingsEditing {
@@ -314,7 +309,7 @@ func (m model) settingsView(width int) []string {
 	for i := start; i < min(len(options), start+visible); i++ {
 		option := options[i]
 		line := fit(option[0], labelWidth) + " " + fit("‹ "+option[1]+" ›", valueWidth)
-		lines = append(lines, p.listChoice(fit(line, width-2), m.settingsEditing && i == m.settingRow))
+		lines = append(lines, p.listChoice(fit(line, max(1, width-2)), m.settingsEditing && i == m.settingRow))
 	}
 	lines = append(lines, m.status(width))
 	return lines
@@ -323,26 +318,34 @@ func (m model) helpView(width int) []string {
 	t := m.locale().Text
 	p := m.palette()
 	lines := []string{m.header(width), "", p.accent.Bold(true).Render(t("keyboard_help")), p.rule(width)}
-	bindings := [][2]string{
-		{"↑ / ↓ · j / k", t("select")},
-		{"Shift+↑ / Shift+↓", t("move_session")},
-		{"← / → · Tab / Shift+Tab", t("tabs")},
-		{"Enter", t("attach")},
-		{"Ctrl+F", t("search_sessions")},
-		{"c", t("connection_modes")},
+	keyCol := min(18, max(12, width/3))
+	addSection := func(title string, bindings [][2]string) {
+		lines = append(lines, p.muted.Render(title))
+		for _, b := range bindings {
+			lines = append(lines, "  "+p.accent.Render(fit(b[0], keyCol))+"  "+b[1])
+		}
+	}
+	addSection(t("help_section_session"), [][2]string{
+		{"Ctrl+Q / F12", t("help_detach")},
+		{"Ctrl+B e / F11", t("help_expand")},
+		{"Ctrl+B Ctrl+B", t("help_passthrough")},
+	})
+	lines = append(lines, "")
+	addSection(t("help_section_list"), [][2]string{
+		{"Enter", t("help_enter")},
+		{"↑ / ↓", t("select")},
+		{"← / →", t("tabs")},
 		{"n", t("new")},
+		{"Ctrl+F", t("search_sessions")},
 		{"s", t("stop_action")},
-		{"F2 · e", t("rename")},
-		{"Delete / Backspace · x", t("delete")},
-		{"F5 · r", t("refresh")},
+		{"H", t("open_full_history")},
+		{"Shift+↑ / ↓", t("move_session")},
+		{"F2 / e", t("rename")},
+		{"c", t("connection_modes")},
 		{",", t("settings")},
-		{"F1 / ?", t("help")},
-		{"Esc / q / Ctrl+C", t("quit")},
-	}
-	for _, binding := range bindings {
-		lines = append(lines, p.accent.Render(binding[0])+"  "+binding[1])
-	}
-	lines = append(lines, "", t("detach_hint"), t("help_close_hint"))
+		{"r / F5", t("refresh")},
+		{"q / Esc", t("quit")},
+	})
 	return lines
 }
 
@@ -362,39 +365,41 @@ func (m model) connectionView(width int) []string {
 }
 
 func (m model) View() tea.View {
-	if m.quitting {
+	if m.quitting && !(m.syncOutput && m.selected.Kind != "") {
 		view := tea.NewView("")
 		view.AltScreen = true
 		return view
 	}
-	width := max(1, min(120, m.width-4))
+	width := max(1, m.width)
 	t := m.locale().Text
 	p := m.palette()
 	var lines []string
 	if m.tooSmall() {
 		lines = []string{m.header(width), t("small_window"), "q " + t("quit")}
-	} else if m.tab == tabAgents {
-		lines = m.agentsView(width)
 	} else if m.mode == "help" {
 		lines = m.helpView(width)
 	} else if m.mode == "search" {
 		lines = m.searchView(width)
 	} else if m.mode == "connect" {
 		lines = m.connectionView(width)
-	} else if m.tab == tabSettings {
+	} else if m.tab == m.settingsTab() {
 		lines = m.settingsView(width)
+	} else if plugin, ok := m.currentPlugin(); ok {
+		lines = m.pluginView(width, plugin)
+	} else if m.previewVisible() && m.ready && len(m.rows(tabRunning)) > 0 {
+		lines = m.sessionsWithPreview(width)
 	} else {
 		compact := m.height < 18
 		lines = []string{m.header(width), "", m.tabs(width), p.rule(width)}
-		c := m.columns(max(1, width-4))
+		c := m.columns(max(1, width-2))
 		if !compact {
 			lines = append(lines, "  "+p.muted.Render(c.render(t("session"), t("id"), t("uptime"), t("cpu"), t("memory"))))
 		}
 		rows := m.rows(m.tab)
-		footer := m.footer(max(1, m.width-4))
+		footer := m.footer(width)
 		bodyHeight := max(1, m.height-len(lines)-len(footer))
 		visible := bodyHeight
-		cursor := m.cursors[m.tab]
+		cursor := m.cursors[tabRunning]
 		start := max(0, cursor-visible+1)
 		drawn := 0
 		if !m.ready {
@@ -419,20 +424,8 @@ func (m model) View() tea.View {
 	if len(lines) > m.height {
 		lines = lines[:m.height]
 	}
-	padding := strings.Repeat(" ", min(2, m.width-1))
 	for i, line := range lines {
-		lines[i] = padding + ansi.Truncate(line, max(1, m.width-4), "…")
-	}
-	if !p.terminal && p.colorMode != "auto" {
-		base := "\x1b[0m\x1b[38;2;229;237;247m\x1b[48;2;20;26;38m"
-		if p.colorMode == "light" {
-			base = "\x1b[0m\x1b[38;2;31;42;59m\x1b[48;2;246;248;252m"
-		}
-		reset := strings.NewReplacer("\x1b[m", base, "\x1b[0m", base)
-		paint := func(text string) string { return base + reset.Replace(text) + "\x1b[m" }
-		for i, line := range lines {
-			lines[i] = paint(fit(line, m.width))
-		}
+		lines[i] = ansi.Truncate(line, width, "…")
 	}
 	content := strings.Join(lines, "\n")
 	if m.hasDialog() && !m.tooSmall() {

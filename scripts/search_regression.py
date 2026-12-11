@@ -28,7 +28,7 @@ def main():
             t = Terminal()
             wait_view(fd, t, lambda s: 'work-00' in s and 'Memory' in s)
             os.write(fd, b'\x1b[F')
-            wait_view(fd, t, lambda s: 'work-23' in s and '24 / 24' in s)
+            wait_view(fd, t, lambda s: '› ● work-23' in s and '━━ work-23 ━' in s)
             os.write(fd, b'n')
             wait_view(fd, t, lambda s: 'New shell name' in s)
             os.write(fd, b'added\r')

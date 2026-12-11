@@ -18,7 +18,7 @@ func TestSettingsRoundTripPermissionsAndValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	defaults, err := s.Settings()
-	if err != nil || defaults != config.Defaults() {
+	if err != nil || !defaults.Equal(config.Defaults()) {
 		t.Fatalf("defaults: %+v %v", defaults, err)
 	}
 	changed := defaults
@@ -34,7 +34,7 @@ func TestSettingsRoundTripPermissionsAndValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	loaded, err := again.Settings()
-	if err != nil || loaded != changed {
+	if err != nil || !loaded.Equal(changed) {
 		t.Fatalf("preferences did not survive reopen: %+v %v", loaded, err)
 	}
 	info, err := os.Stat(filepath.Join(root, "settings.json"))
@@ -47,7 +47,7 @@ func TestSettingsRoundTripPermissionsAndValidation(t *testing.T) {
 		t.Fatal("accepted invalid interval")
 	}
 	loaded, _ = again.Settings()
-	if loaded != changed {
+	if !loaded.Equal(changed) {
 		t.Fatal("invalid update damaged saved preferences")
 	}
 }
@@ -69,7 +69,7 @@ func TestOldPreferencesUseDefaults(t *testing.T) {
 func TestLegacyAppearanceMigratesOnNextEdit(t *testing.T) {
 	for _, tc := range []struct{ file, theme, mode string }{
 		{`{}`, "terminal", "auto"},
-		{`{"theme":"classic","color_mode":"light"}`, "classic", "light"},
+		{`{"theme":"classic","color_mode":"light"}`, "terminal", "light"},
 		{`{"theme":"auto"}`, "terminal", "auto"},
 		{`{"theme":"dark"}`, "terminal", "dark"},
 		{`{"theme":"light"}`, "terminal", "light"},

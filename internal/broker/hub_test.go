@@ -615,3 +615,55 @@ func TestBurstLimitUnifiesDeltaAttachResyncAndInitialLimits(t *testing.T) {
 	}
 	h.Close()
 }
+
+func TestHubSplitReplayAndBurstLimitsWithOnDemandExpand(t *testing.T) {
+	var h Hub
+	var gotAttachLimit, gotResyncLimit int
+	h.SetShadow(
+		func([]byte) {},
+		func(limit int) []byte {
+			gotAttachLimit = limit
+			return []byte("FAST-SNAP")
+		},
+		func(limit int) []byte {
+			gotResyncLimit = limit
+			return []byte("FULL-HIST")
+		},
+	)
+	h.Publish([]byte("hello"))
+
+	sub, err := h.AttachModeWithOptions(protocol.AttachShared, true, AttachOptions{
+		Snapshot:         true,
+		BurstLimitBytes:  512 * 1024,
+		ReplayLimitBytes: 64 * 1024,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotAttachLimit != 64*1024 {
+		t.Fatalf("expected fast attach replay limit 64 KiB, got %d", gotAttachLimit)
+	}
+	if kind, data := sub.TakeFrame(); kind != protocol.Output || string(data) != "FAST-SNAP" {
+		t.Fatalf("expected initial Output FAST-SNAP, got (%d, %q)", kind, data)
+	}
+
+	epochBefore := sub.DeltaEpoch
+	if !h.ExpandHistory(sub, 512*1024) {
+		t.Fatal("expected ExpandHistory to succeed")
+	}
+	if gotResyncLimit != 512*1024 {
+		t.Fatalf("expected expand limit 512 KiB, got %d", gotResyncLimit)
+	}
+	h.Publish([]byte("AFTER-EXPAND"))
+
+	if kind, data := sub.TakeFrame(); kind != protocol.Expand || string(data) != "FULL-HIST" {
+		t.Fatalf("expected Expand frame FULL-HIST, got (%d, %q)", kind, data)
+	}
+	if kind, data := sub.TakeFrame(); kind != protocol.Output || string(data) != "AFTER-EXPAND" {
+		t.Fatalf("expected Output frame AFTER-EXPAND, got (%d, %q)", kind, data)
+	}
+	if h.deltaEpoch != epochBefore {
+		t.Fatalf("ExpandHistory must not invalidate deltaEpoch: before=%d after=%d", epochBefore, h.deltaEpoch)
+	}
+	h.Close()
+}

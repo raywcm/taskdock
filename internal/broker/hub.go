@@ -14,12 +14,19 @@ import (
 const (
 	OutputChunkSize     = 32 * 1024
 	outputQueueBytes    = 8 * 1024 * 1024
+	minReplayLimitBytes = 16 * 1024
 	minResyncLimitBytes = 64 * 1024
+	rawDeltaMaxBytes    = 32 * 1024
 	defaultReplayBytes  = 512 * 1024
 	deltaRingBytes      = outputQueueBytes
 	burstCoalesceSettle = 100 * time.Millisecond
 	burstCoalesceMax    = 350 * time.Millisecond
 )
+
+type outputItem struct {
+	kind protocol.Kind
+	data []byte
+}
 
 type deltaRing struct {
 	buf  []byte
@@ -109,13 +116,15 @@ type Subscription struct {
 	hub           *Hub
 	outputMu      sync.Mutex
 	ready         chan struct{}
-	queue         [][]byte
+	queue         []outputItem
 	queuedBytes   int
 	replayBytes   int
 	needsResync   bool
+	resynced      bool
 	resyncPending atomic.Bool
 	resyncEnabled bool
 	resyncLimit   int
+	fullLimit     int
 	replayLimit   int
 	burstBytes    int
 	burstLastAt   time.Time
@@ -133,6 +142,7 @@ type Subscription struct {
 	Seq           uint64
 	DeltaEpoch    uint64
 	SnapshotBytes uint64
+	ViewportBytes uint64
 	serial        uint64
 	modern        bool
 }
@@ -149,43 +159,50 @@ func (s *Subscription) signalOutput() {
 // TakeOutput drains the next chunk, if available. Taking ownership of the
 // entire chunk lets the producer continue appending without sharing its bytes.
 func (s *Subscription) TakeOutput() []byte {
+	_, data := s.TakeFrame()
+	return data
+}
+
+// TakeFrame drains the next ordered frame (protocol.Output or protocol.Expand).
+func (s *Subscription) TakeFrame() (protocol.Kind, []byte) {
 	if s.hub != nil && s.resyncPending.Load() {
 		s.hub.mu.Lock()
 		s.outputMu.Lock()
 		if s.needsResync {
 			s.needsResync = false
+			s.resynced = true
 			s.resyncPending.Store(false)
 			s.hub.deltaEpoch++
 			s.queue = nil
 			s.queuedBytes = 0
 			s.replayBytes = 0
 			if s.hub.resyncSnap != nil {
-				if snap := s.hub.resyncSnap(s.replayLimit); len(snap) > 0 {
-					s.queue = appendOutput(s.queue, snap)
+				if snap := s.hub.resyncSnap(s.fullLimit); len(snap) > 0 {
+					s.queue = appendQueue(s.queue, protocol.Output, snap)
 					s.queuedBytes = len(snap)
 					s.replayBytes = len(snap)
 				}
 			}
 		}
-		data := s.popLocked()
+		kind, data := s.popLocked()
 		s.outputMu.Unlock()
 		s.hub.mu.Unlock()
-		return data
+		return kind, data
 	}
 	s.outputMu.Lock()
 	defer s.outputMu.Unlock()
 	return s.popLocked()
 }
 
-func (s *Subscription) popLocked() []byte {
+func (s *Subscription) popLocked() (protocol.Kind, []byte) {
 	if len(s.queue) == 0 {
-		return nil
+		return 0, nil
 	}
-	data := s.queue[0]
-	s.queue[0] = nil
-	s.queuedBytes -= len(data)
+	item := s.queue[0]
+	s.queue[0] = outputItem{}
+	s.queuedBytes -= len(item.data)
 	if s.replayBytes > 0 {
-		s.replayBytes = max(0, s.replayBytes-len(data))
+		s.replayBytes = max(0, s.replayBytes-len(item.data))
 	}
 	if len(s.queue) == 1 {
 		s.queue = s.queue[:0]
@@ -193,7 +210,7 @@ func (s *Subscription) popLocked() []byte {
 		s.queue = s.queue[1:]
 		s.signalOutput()
 	}
-	return data
+	return item.kind, item.data
 }
 
 func (s *Subscription) stopCoalesceLocked(flushResync bool) {
@@ -293,9 +310,23 @@ func (s *Subscription) enqueue(data []byte, canResync bool) bool {
 		}
 	}
 	s.queuedBytes += len(data)
-	s.queue = appendOutput(s.queue, data)
+	s.queue = appendQueue(s.queue, protocol.Output, data)
 	s.signalOutput()
 	return true
+}
+
+func appendQueue(queue []outputItem, kind protocol.Kind, data []byte) []outputItem {
+	if last := len(queue) - 1; last >= 0 && queue[last].kind == kind && len(queue[last].data) < OutputChunkSize {
+		count := min(len(data), OutputChunkSize-len(queue[last].data))
+		queue[last].data = append(queue[last].data, data[:count]...)
+		data = data[count:]
+	}
+	for len(data) != 0 {
+		count := min(len(data), OutputChunkSize)
+		queue = append(queue, outputItem{kind: kind, data: append([]byte(nil), data[:count]...)})
+		data = data[count:]
+	}
+	return queue
 }
 
 func appendOutput(queue [][]byte, data []byte) [][]byte {
@@ -313,30 +344,35 @@ func appendOutput(queue [][]byte, data []byte) [][]byte {
 }
 
 type Hub struct {
-	mu          sync.Mutex
-	members     map[*Subscription]struct{}
-	owner       *Subscription
-	serial      uint64
-	closed      bool
-	capture     bool
-	pending     [][]byte
-	pendingSize int
-	onPublish   func([]byte)
-	attachSnap  func(int) []byte
-	resyncSnap  func(int) []byte
-	altScreen   func() bool
-	modesSnap   func() []byte
-	totalSeq    uint64
-	deltaEpoch  uint64
-	delta       deltaRing
+	mu                 sync.Mutex
+	members            map[*Subscription]struct{}
+	owner              *Subscription
+	serial             uint64
+	closed             bool
+	capture            bool
+	pending            [][]byte
+	pendingSize        int
+	onPublish          func([]byte)
+	attachSnap         func(int) []byte
+	attachTwoPhaseSnap func(int) ([]byte, []byte)
+	resyncSnap         func(int) []byte
+	altScreen          func() bool
+	modesSnap          func() []byte
+	deltaSnap          func(uint64, int) ([]byte, bool)
+	onDetach           func(uint64)
+	totalSeq           uint64
+	deltaEpoch         uint64
+	delta              deltaRing
 }
 
 type AttachOptions struct {
-	Snapshot        bool
-	HasCursor       bool
-	SinceSeq        uint64
-	DeltaEpoch      uint64
-	BurstLimitBytes int
+	Snapshot         bool
+	TwoPhase         bool
+	HasCursor        bool
+	SinceSeq         uint64
+	DeltaEpoch       uint64
+	BurstLimitBytes  int
+	ReplayLimitBytes int
 }
 
 // SetShadow installs passive shadow-terminal callbacks invoked atomically
@@ -356,6 +392,24 @@ func (h *Hub) SetDeltaHooks(altScreen func() bool, modesSnap func() []byte) {
 	defer h.mu.Unlock()
 	h.altScreen = altScreen
 	h.modesSnap = modesSnap
+}
+
+// SetDeltaShadowHooks installs callbacks that record detach boundaries and
+// synthesize incremental main-screen updates (viewport + new scrollback lines
+// only) when raw delta bytes are large (e.g. long-running spinner redraws).
+func (h *Hub) SetDeltaShadowHooks(deltaSnap func(uint64, int) ([]byte, bool), onDetach func(uint64)) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.deltaSnap = deltaSnap
+	h.onDetach = onDetach
+}
+
+// SetTwoPhaseSnapshot installs an optional viewport-first + full-history
+// snapshot callback used when a client advertises Synchronized Output (?2026).
+func (h *Hub) SetTwoPhaseSnapshot(fn func(int) ([]byte, []byte)) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.attachTwoPhaseSnap = fn
 }
 
 // InvalidateDelta advances the delta epoch so returning clients fall back to a
@@ -394,25 +448,37 @@ func (h *Hub) AttachModeWithOptions(mode string, modern bool, opts AttachOptions
 		}
 	}
 	resyncLimit := outputQueueBytes
-	replayLimit := defaultReplayBytes
+	fullLimit := defaultReplayBytes
 	if opts.BurstLimitBytes > 0 {
 		resyncLimit = min(outputQueueBytes, max(minResyncLimitBytes, opts.BurstLimitBytes))
-		replayLimit = resyncLimit
+		fullLimit = resyncLimit
+	}
+	replayLimit := fullLimit
+	if opts.ReplayLimitBytes > 0 {
+		replayLimit = min(fullLimit, max(minReplayLimitBytes, opts.ReplayLimitBytes))
 	}
 	ready, notices, done := make(chan struct{}, 1), make(chan protocol.NoticeMessage, 8), make(chan struct{})
 	h.serial++
+	var initialQueue []outputItem
+	if len(h.pending) > 0 {
+		initialQueue = make([]outputItem, len(h.pending))
+		for i, chunk := range h.pending {
+			initialQueue[i] = outputItem{kind: protocol.Output, data: chunk}
+		}
+	}
 	s := &Subscription{
 		OutputReady: ready, Notices: notices, Done: done,
 		hub: h, ready: ready, notices: notices, done: done,
-		queue: h.pending, queuedBytes: h.pendingSize,
+		queue: initialQueue, queuedBytes: h.pendingSize,
 		resyncEnabled: opts.Snapshot,
 		resyncLimit:   resyncLimit,
+		fullLimit:     fullLimit,
 		replayLimit:   replayLimit,
 		Mode:          mode, serial: h.serial, modern: modern, Initial: h.pendingSize > 0,
 		Seq:        h.totalSeq,
 		DeltaEpoch: h.deltaEpoch,
 	}
-	if s.Initial && opts.Snapshot && opts.BurstLimitBytes > 0 && s.queuedBytes > replayLimit && h.attachSnap != nil {
+	if s.Initial && opts.Snapshot && (opts.BurstLimitBytes > 0 || opts.ReplayLimitBytes > 0) && s.queuedBytes > replayLimit && h.attachSnap != nil {
 		s.queue = nil
 		s.queuedBytes = 0
 		s.Initial = false
@@ -424,9 +490,8 @@ func (h *Hub) AttachModeWithOptions(mode string, modern bool, opts AttachOptions
 			if h.modesSnap != nil {
 				modes = h.modesSnap()
 			}
-			deltaBudget := max(0, replayLimit-len(modes)-len("\x1b[?2026h")-len("\x1b[?2026l"))
-			if delta, ok := h.delta.sliceSince(opts.SinceSeq, h.totalSeq, deltaBudget); ok {
-				s.Delta = true
+			deltaBudget := max(0, fullLimit-len(modes)-len("\x1b[?2026h")-len("\x1b[?2026l"))
+			buildRawDelta := func(delta []byte) []byte {
 				var payload []byte
 				if len(delta) > 0 {
 					payload = append(payload, "\x1b[?2026h"...)
@@ -438,17 +503,56 @@ func (h *Hub) AttachModeWithOptions(mode string, modern bool, opts AttachOptions
 				if len(delta) > 0 {
 					payload = append(payload, "\x1b[?2026l"...)
 				}
-				if len(payload) > 0 {
-					s.queue = appendOutput(nil, payload)
+				return payload
+			}
+			smallBudget := min(deltaBudget, rawDeltaMaxBytes)
+			if delta, ok := h.delta.sliceSince(opts.SinceSeq, h.totalSeq, smallBudget); ok {
+				s.Delta = true
+				if payload := buildRawDelta(delta); len(payload) > 0 {
+					s.queue = appendQueue(nil, protocol.Output, payload)
 					s.queuedBytes = len(payload)
+				}
+			} else if h.deltaSnap != nil {
+				if snap, ok := h.deltaSnap(opts.SinceSeq, fullLimit); ok {
+					s.Delta = true
+					if len(snap) > 0 {
+						s.queue = appendQueue(nil, protocol.Output, snap)
+						s.queuedBytes = len(snap)
+					}
+				}
+			}
+			if !s.Delta {
+				if delta, ok := h.delta.sliceSince(opts.SinceSeq, h.totalSeq, deltaBudget); ok {
+					s.Delta = true
+					if payload := buildRawDelta(delta); len(payload) > 0 {
+						s.queue = appendQueue(nil, protocol.Output, payload)
+						s.queuedBytes = len(payload)
+					}
 				}
 			}
 		}
-		if !s.Delta && h.attachSnap != nil {
-			if snap := h.attachSnap(replayLimit); len(snap) > 0 {
-				s.queue = appendOutput(nil, snap)
-				s.queuedBytes = len(snap)
-				s.Snapshot = true
+		if !s.Delta {
+			if opts.TwoPhase && h.attachTwoPhaseSnap != nil {
+				vp, full := h.attachTwoPhaseSnap(replayLimit)
+				if len(vp) > 0 && len(full) > 0 {
+					// Keep phase 1 (viewport) and phase 2 (history) in
+					// distinct chunks so phase 1 flushes to the client immediately.
+					s.queue = appendQueue(nil, protocol.Output, vp)
+					s.queue = append(s.queue, appendQueue(nil, protocol.Output, full)...)
+					s.queuedBytes = len(vp) + len(full)
+					s.ViewportBytes = uint64(len(vp))
+					s.Snapshot = true
+				} else if len(full) > 0 {
+					s.queue = appendQueue(nil, protocol.Output, full)
+					s.queuedBytes = len(full)
+					s.Snapshot = true
+				}
+			} else if h.attachSnap != nil {
+				if snap := h.attachSnap(replayLimit); len(snap) > 0 {
+					s.queue = appendQueue(nil, protocol.Output, snap)
+					s.queuedBytes = len(snap)
+					s.Snapshot = true
+				}
 			}
 		}
 	}
@@ -579,9 +683,42 @@ func (h *Hub) Detach(s *Subscription) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if _, ok := h.members[s]; ok {
+		if h.onDetach != nil {
+			h.onDetach(h.totalSeq)
+		}
 		h.disconnect(s, "", "")
 		h.notifyRoles()
 	}
+}
+
+// ExpandHistory enqueues a full-history snapshot (up to limitBytes or the
+// subscriber's configured full limit) as ordered protocol.Expand frames at the
+// current stream position without disturbing live sequence tracking or other
+// subscribers.
+func (h *Hub) ExpandHistory(s *Subscription, limitBytes int) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed || h.resyncSnap == nil {
+		return false
+	}
+	if _, ok := h.members[s]; !ok {
+		return false
+	}
+	limit := s.fullLimit
+	if limitBytes > 0 {
+		limit = min(outputQueueBytes, max(minReplayLimitBytes, limitBytes))
+	}
+	snap := h.resyncSnap(limit)
+	if len(snap) == 0 {
+		return false
+	}
+	s.outputMu.Lock()
+	s.queue = appendQueue(s.queue, protocol.Expand, snap)
+	s.queuedBytes += len(snap)
+	s.replayBytes += len(snap)
+	s.signalOutput()
+	s.outputMu.Unlock()
+	return true
 }
 
 // NotifySize sends the existing role notice with the broker's current size.
@@ -659,7 +796,14 @@ func (h *Hub) notifyRoles() {
 	writers := h.writersLocked()
 	for s := range h.members {
 		if s.modern {
-			h.notice(s, protocol.NoticeMessage{Type: "role", SizeOwner: h.owner == s, Writers: writers})
+			notice := protocol.NoticeMessage{Type: "role", SizeOwner: h.owner == s, Writers: writers}
+			s.outputMu.Lock()
+			resynced := s.resynced
+			s.outputMu.Unlock()
+			if !resynced {
+				notice.DeltaEpoch = h.deltaEpoch
+			}
+			h.notice(s, notice)
 		}
 	}
 }
@@ -679,7 +823,14 @@ func (h *Hub) notice(s *Subscription, notice protocol.NoticeMessage) {
 		case previous := <-s.notices:
 			refresh = refresh || previous.Type == "refresh"
 		default:
-			s.notices <- protocol.NoticeMessage{Type: "role", SizeOwner: h.owner == s, Writers: h.writersLocked()}
+			role := protocol.NoticeMessage{Type: "role", SizeOwner: h.owner == s, Writers: h.writersLocked()}
+			s.outputMu.Lock()
+			resynced := s.resynced
+			s.outputMu.Unlock()
+			if !resynced {
+				role.DeltaEpoch = h.deltaEpoch
+			}
+			s.notices <- role
 			if refresh {
 				s.notices <- protocol.NoticeMessage{Type: "refresh"}
 			}

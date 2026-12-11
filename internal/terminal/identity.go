@@ -46,6 +46,11 @@ func newIdentity(spec task.Spec, locale i18n.Locale, size task.Size, noEscape bo
 	}
 	if ansi.StringWidth(label+" · "+hint) <= width {
 		label += " · " + hint
+		if !noEscape {
+			if expand := locale.Text("expand_history_hint"); expand != "" && ansi.StringWidth(label+" · "+expand) <= width {
+				label += " · " + expand
+			}
+		}
 	}
 	return identity{baseTitle: title, title: title, line: label}
 }

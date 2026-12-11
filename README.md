@@ -17,8 +17,8 @@
       <img src="docs/assets/native-shell.png" width="100%" alt="Native bash session with TaskDock [name] prompt prefix, attach/detach banners, and OSC 2 title">
     </td>
     <td width="50%" align="center">
-      <strong>OpenCode</strong><br>
-      <img src="docs/assets/opencode.png" width="100%" alt="OpenCode running natively full-screen inside TaskDock">
+      <strong>Claude Code</strong><br>
+      <img src="docs/assets/claude.png" width="100%" alt="Claude Code running natively full-screen inside TaskDock">
     </td>
   </tr>
 </table>

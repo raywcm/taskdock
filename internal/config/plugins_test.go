@@ -10,6 +10,8 @@ func TestLoadPluginsDiscoveryPriorityAndFiltering(t *testing.T) {
 	stateDir := filepath.Join(t.TempDir(), "state")
 	userConfig := filepath.Join(t.TempDir(), "config")
 	t.Setenv("XDG_CONFIG_HOME", userConfig)
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("PATH", "/bin:/usr/bin")
 
 	statePlugins := filepath.Join(stateDir, "plugins")
 	userPlugins := filepath.Join(userConfig, "taskdock", "plugins")
@@ -121,5 +123,29 @@ func TestSaveRemoveAndDiscoverPlugins(t *testing.T) {
 	}
 	if len(LoadPlugins(stateDir, false)) != 0 {
 		t.Fatal("removed plugin still loaded")
+	}
+}
+
+func TestBuiltinMetraAutoDiscovery(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("PATH", "/bin:/usr/bin")
+
+	localBin := filepath.Join(home, ".local", "bin")
+	if err := os.MkdirAll(localBin, 0755); err != nil {
+		t.Fatal(err)
+	}
+	metraPath := filepath.Join(localBin, "metra")
+	if err := os.WriteFile(metraPath, []byte("#!/bin/sh\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	got := LoadPlugins(filepath.Join(t.TempDir(), "state"), true)
+	if len(got) != 1 || got[0].ID != "metra" || !got[0].KeepAlive || got[0].DisplayTitle("zh-CN") != "性能" || got[0].Resolved != metraPath {
+		t.Fatalf("expected built-in metra discovery, got %+v", got)
+	}
+	if isolated := LoadPlugins(filepath.Join(t.TempDir(), "state"), false); len(isolated) != 0 {
+		t.Fatalf("isolated stateDir should not auto-discover host metra: %+v", isolated)
 	}
 }

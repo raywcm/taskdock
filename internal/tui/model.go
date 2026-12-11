@@ -52,13 +52,14 @@ type Backend interface {
 	KillTmuxSession(context.Context, string) error
 }
 type State struct {
-	Tab        string
-	Selected   task.ID
-	Tasks      []task.Record
-	TmuxTasks  []task.Record
-	Background color.Color
-	Width      int
-	Height     int
+	Tab          string
+	Selected     task.ID
+	Tasks        []task.Record
+	TmuxSessions []service.TmuxSession
+	Collapsed    map[task.ID]bool
+	Background   color.Color
+	Width        int
+	Height       int
 }
 type Options struct {
 	Plugins                   []config.Plugin
@@ -82,7 +83,7 @@ type Selection struct {
 }
 type loaded struct {
 	tasks      []task.Record
-	tmux       []task.Record
+	tmux       []service.TmuxSession
 	err        error
 	generation uint64
 	orderGen   uint64
@@ -107,7 +108,8 @@ type model struct {
 	ctx                                  context.Context
 	catalog                              Backend
 	tasks                                []task.Record
-	tmuxTasks                            []task.Record
+	tmuxSessions                         []service.TmuxSession
+	collapsed                            map[task.ID]bool
 	includeTmux                          bool
 	spinFrame                            int
 	spinnerActive                        bool
@@ -120,6 +122,7 @@ type model struct {
 	mode                                 string
 	target                               task.ID
 	targetName                           string
+	targetTmux                           string
 	connectChoice                        int
 	confirmChoice                        int
 	nameKind, proposedName, conflictName string
@@ -212,26 +215,27 @@ func newModel(ctx context.Context, catalog Backend, notice error, options Option
 		syncOutput:                options.SyncOutput,
 		suppressScrollArrowsUntil: options.SuppressScrollArrowsUntil,
 		includeTmux:               options.IncludeTmux,
+		collapsed:                 mapsClone(options.State.Collapsed),
 		previewLines:              make(map[task.ID][]string),
 		previewMeta:               make(map[task.ID]protocol.PreviewMessage),
 		pluginLines:               make(map[string][]string),
 	}
-	if len(options.State.Tasks) > 0 || len(options.State.TmuxTasks) > 0 {
+	if len(options.State.Tasks) > 0 || len(options.State.TmuxSessions) > 0 {
 		m.tasks = slices.Clone(options.State.Tasks)
-		m.tmuxTasks = slices.Clone(options.State.TmuxTasks)
+		m.tmuxSessions = slices.Clone(options.State.TmuxSessions)
 		m.shortIDs = task.ShortIDs(m.tasks)
 		m.ready = true
 		if m.initial != "" {
-			rows := m.rows(tabRunning)
-			for i, r := range rows {
-				if r.Spec.ID == m.initial {
+			entries := m.sessionEntries()
+			for i, e := range entries {
+				if e.id == m.initial {
 					m.cursors[tabRunning] = i
 					m.initial = ""
 					break
 				}
 			}
 			if m.initial != "" {
-				m.cursors[tabRunning] = min(m.cursors[tabRunning], max(0, len(rows)-1))
+				m.cursors[tabRunning] = min(m.cursors[tabRunning], max(0, len(entries)-1))
 			}
 		}
 	}
@@ -305,18 +309,10 @@ func (m model) rows(tab int) []task.Record {
 	if !m.isTaskTab(tab) {
 		return nil
 	}
-	rows := make([]task.Record, 0, len(m.tasks)+len(m.tmuxTasks))
-	for _, r := range m.tasks {
-		if m.visibleRunning(r) {
-			rows = append(rows, r)
-		}
-	}
-	if m.settings.ShowTmux {
-		for _, r := range m.tmuxTasks {
-			if m.visibleRunning(r) {
-				rows = append(rows, r)
-			}
-		}
+	entries := m.sessionEntries()
+	rows := make([]task.Record, 0, len(entries))
+	for _, e := range entries {
+		rows = append(rows, e.record)
 	}
 	return rows
 }
@@ -350,15 +346,20 @@ func refreshedCursor(rows []task.Record, id task.ID, cursor int) int {
 }
 
 func (m model) current() (task.Record, bool) {
-	if !m.isTaskTab(m.tab) {
+	e, ok := m.currentEntry()
+	if !ok || e.kind == entryGroup {
 		return task.Record{}, false
 	}
-	rows := m.rows(m.tab)
-	i := m.cursors[tabRunning]
-	if i < 0 || i >= len(rows) {
-		return task.Record{}, false
+	return e.record, true
+}
+func mapsClone(src map[task.ID]bool) map[task.ID]bool {
+	dst := make(map[task.ID]bool, len(src))
+	for k, v := range src {
+		if v {
+			dst[k] = true
+		}
 	}
-	return rows[i], true
+	return dst
 }
 func (m model) snapshotTasks() []task.Record {
 	if !m.ready {
@@ -373,34 +374,36 @@ func (m model) snapshotTasks() []task.Record {
 	}
 	return tasks
 }
-func (m model) snapshotTmuxTasks() []task.Record {
+func (m model) snapshotTmuxSessions() []service.TmuxSession {
 	if !m.ready || !m.settings.ShowTmux {
 		return nil
 	}
-	tasks := make([]task.Record, 0, len(m.tmuxTasks))
-	for _, r := range m.tmuxTasks {
-		if m.isStopping(r.Spec.ID) || m.isOptimisticallyStopped(r.Spec.ID) {
+	sessions := make([]service.TmuxSession, 0, len(m.tmuxSessions))
+	for _, s := range m.tmuxSessions {
+		sid := task.ID(tmuxIDPrefix + s.Name)
+		if m.isStopping(sid) || m.isOptimisticallyStopped(sid) {
 			continue
 		}
-		tasks = append(tasks, r)
+		sessions = append(sessions, s)
 	}
-	return tasks
+	return sessions
 }
 func (m model) stateFor(tab string, selected task.ID) State {
 	return State{
-		Tab:        tab,
-		Selected:   selected,
-		Tasks:      m.snapshotTasks(),
-		TmuxTasks:  m.snapshotTmuxTasks(),
-		Background: m.background,
-		Width:      m.width,
-		Height:     m.height,
+		Tab:          tab,
+		Selected:     selected,
+		Tasks:        m.snapshotTasks(),
+		TmuxSessions: m.snapshotTmuxSessions(),
+		Collapsed:    mapsClone(m.collapsed),
+		Background:   m.background,
+		Width:        m.width,
+		Height:       m.height,
 	}
 }
 func (m model) state() State {
 	var selected task.ID
-	if r, ok := m.current(); ok {
-		selected = r.Spec.ID
+	if e, ok := m.currentEntry(); ok {
+		selected = e.id
 	}
 	return m.stateFor(m.tabStateName(m.tab), selected)
 }
@@ -438,16 +441,11 @@ func (m *model) startLoad() tea.Cmd {
 	showResources := m.showResourcesNow()
 	loadTmux := m.includeTmux && m.settings.ShowTmux
 	return func() tea.Msg {
-		var tmuxCh chan []task.Record
+		var tmuxCh chan []service.TmuxSession
 		if loadTmux {
-			tmuxCh = make(chan []task.Record, 1)
+			tmuxCh = make(chan []service.TmuxSession, 1)
 			go func() {
-				sessions := m.catalog.ListTmuxSessions(ctx)
-				recs := make([]task.Record, 0, len(sessions))
-				for _, s := range sessions {
-					recs = append(recs, tmuxToRecord(s))
-				}
-				tmuxCh <- recs
+				tmuxCh <- m.catalog.ListTmuxSessions(ctx)
 			}()
 		}
 		rows, err := m.catalog.List(ctx)
@@ -459,7 +457,7 @@ func (m *model) startLoad() tea.Cmd {
 				}
 			}
 		}
-		var tmuxRows []task.Record
+		var tmuxRows []service.TmuxSession
 		if tmuxCh != nil {
 			tmuxRows = <-tmuxCh
 		}
@@ -735,15 +733,15 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		var selectedID task.ID
-		rows := m.rows(tabRunning)
-		if m.cursors[tabRunning] < len(rows) {
-			selectedID = rows[m.cursors[tabRunning]].Spec.ID
+		entries := m.sessionEntries()
+		if m.cursors[tabRunning] < len(entries) {
+			selectedID = entries[m.cursors[tabRunning]].id
 		}
 		var searchID task.ID
 		if m.mode == "search" {
 			srows := m.searchRows()
 			if m.searchCursor < len(srows) {
-				searchID = srows[m.searchCursor].Spec.ID
+				searchID = srows[m.searchCursor].id
 			}
 		}
 		for id, gen := range m.stoppedGen {
@@ -755,9 +753,9 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.moveInFlight || m.orderDirty || msg.orderGen != m.orderGen {
 			tasks = preserveLocalOrder(tasks, m.tasks)
 		}
-		m.tasks, m.tmuxTasks, m.ready = tasks, msg.tmux, true
+		m.tasks, m.tmuxSessions, m.ready = tasks, msg.tmux, true
 		if m.mode == "search" {
-			m.searchCursor = refreshedCursor(m.searchRows(), searchID, m.searchCursor)
+			m.searchCursor = refreshedEntryCursor(m.searchRows(), searchID, m.searchCursor)
 		}
 		m.shortIDs = task.ShortIDs(m.tasks)
 		m.now = time.Now()
@@ -765,7 +763,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			selectedID = m.initial
 			m.initial = ""
 		}
-		m.cursors[tabRunning] = refreshedCursor(m.rows(tabRunning), selectedID, m.cursors[tabRunning])
+		m.cursors[tabRunning] = refreshedEntryCursor(m.sessionEntries(), selectedID, m.cursors[tabRunning])
 		return m, nil
 	case changed:
 		m.busy = false
@@ -1000,8 +998,11 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// task or quitting does not cancel an in-flight stop request.
 			stopCtx := context.WithoutCancel(m.ctx)
 			if isTmuxID(id) {
-				name := m.targetName
-				return m, func() tea.Msg { return stopFinished{id: id, err: m.catalog.KillTmuxSession(stopCtx, name)} }
+				target := m.targetTmux
+				if target == "" {
+					target = m.targetName
+				}
+				return m, func() tea.Msg { return stopFinished{id: id, err: m.catalog.KillTmuxSession(stopCtx, target)} }
 			}
 			return m, func() tea.Msg { return stopFinished{id: id, err: m.catalog.Stop(stopCtx, string(id))} }
 		}
@@ -1075,9 +1076,18 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					pageSize = max(1, listHeight)
 				}
 				prevCursor := m.cursors[tabRunning]
-				m.cursors[tabRunning] = scrollRow(k, m.cursors[tabRunning], pageSize, len(m.rows(m.tab))-1)
+				m.cursors[tabRunning] = scrollRow(k, m.cursors[tabRunning], pageSize, len(m.sessionEntries())-1)
 				if m.cursors[tabRunning] != prevCursor {
 					m.previewOffset = 0
+				}
+				return m, nil
+			case "space", " ":
+				if e, ok := m.currentEntry(); ok && e.hasChildren {
+					if m.collapsed == nil {
+						m.collapsed = make(map[task.ID]bool)
+					}
+					m.collapsed[e.id] = !m.collapsed[e.id]
+					m.cursors[tabRunning] = refreshedEntryCursor(m.sessionEntries(), e.id, m.cursors[tabRunning])
 				}
 				return m, nil
 			case "[", "]", "alt+up", "alt+down":
@@ -1121,27 +1131,38 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if m.busy {
 					return m, nil
 				}
-				if r, ok := m.current(); ok {
+				if e, ok := m.currentEntry(); ok {
+					if e.kind == entryGroup {
+						if m.collapsed == nil {
+							m.collapsed = make(map[task.ID]bool)
+						}
+						m.collapsed[e.id] = !m.collapsed[e.id]
+						m.cursors[tabRunning] = refreshedEntryCursor(m.sessionEntries(), e.id, m.cursors[tabRunning])
+						return m, nil
+					}
+					r := e.record
 					if !active(r) {
 						return m, nil
 					}
-					if isTmuxRecord(r) {
+					if e.kind == entryTmuxSession || e.kind == entryTmuxWindow {
 						if msg.String() == "H" {
 							return m, nil
 						}
-						m.selected = Selection{Kind: "attach-tmux", ID: r.Spec.ID, Name: tmuxRecordName(r), State: m.state()}
+						m.selected = Selection{Kind: "attach-tmux", ID: e.id, Name: e.tmuxTarget, State: m.state()}
 						return m.quit()
 					}
 					m.selected = Selection{Kind: "attach", ID: r.Spec.ID, State: m.state(), FullHistory: msg.String() == "H"}
 					return m.quit()
 				}
 			case "e", "f2", "x", "delete", "backspace", "s", "c":
-				r, ok := m.current()
-				if !ok || m.busy {
+				e, ok := m.currentEntry()
+				if !ok || m.busy || e.kind == entryGroup {
 					return m, nil
 				}
-				m.target = r.Spec.ID
+				r := e.record
+				m.target = e.id
 				m.targetName = r.Spec.Name
+				m.targetTmux = e.tmuxTarget
 				m.confirmChoice = 0
 				m.err = nil
 				m.message = ""
@@ -1159,7 +1180,11 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 				if k == "e" || k == "f2" {
 					m.mode = "rename"
-					m.input.SetValue(r.Spec.Name)
+					if e.tmuxRename != "" {
+						m.input.SetValue(e.tmuxRename)
+					} else {
+						m.input.SetValue(r.Spec.Name)
+					}
 					return m, m.input.Focus()
 				}
 				if k == "x" || k == "delete" || k == "backspace" {

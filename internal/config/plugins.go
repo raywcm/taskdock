@@ -194,6 +194,29 @@ func DiscoverPlugins(stateDir string, includeUserDir bool) []Plugin {
 			plugins = append(plugins, p)
 		}
 	}
+	// Built-in zero-config discovery for metra when installed on the host and
+	// not explicitly overridden by a user or state-dir manifest.
+	if includeUserDir && !seen["metra"] {
+		if resolved := findExecutable("metra"); resolved != "" {
+			plugins = append(plugins, Plugin{
+				ID:    "metra",
+				Title: "Monitor",
+				Titles: map[string]string{
+					"en":    "Monitor",
+					"zh-CN": "性能",
+					"ja":    "モニター",
+					"fr":    "Moniteur",
+					"es":    "Monitor",
+				},
+				Command:   []string{resolved},
+				Order:     10,
+				KeepAlive: true,
+				Resolved:  resolved,
+				Source:    "builtin",
+			})
+			seen["metra"] = true
+		}
+	}
 	sort.Slice(plugins, func(i, j int) bool {
 		if plugins[i].Order != plugins[j].Order {
 			return plugins[i].Order < plugins[j].Order
@@ -201,6 +224,26 @@ func DiscoverPlugins(stateDir string, includeUserDir bool) []Plugin {
 		return plugins[i].ID < plugins[j].ID
 	})
 	return plugins
+}
+
+func findExecutable(name string) string {
+	if resolved, err := exec.LookPath(name); err == nil {
+		return resolved
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	for _, candidate := range []string{
+		filepath.Join(home, ".local", "bin", name),
+		filepath.Join(home, ".cargo", "bin", name),
+		filepath.Join(home, "bin", name),
+	} {
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() && info.Mode()&0111 != 0 {
+			return candidate
+		}
+	}
+	return ""
 }
 
 // LoadPlugins discovers valid, installed tab plugins from <stateDir>/plugins

@@ -88,7 +88,7 @@ func (m model) tabs(width int) string {
 			labels[i] = ansi.Truncate(label, labelWidth, "…")
 		}
 	} else if countSpace >= 2 {
-		live := strconv.Itoa(len(m.rows(tabRunning)))
+		live := strconv.Itoa(m.leafSessionCount())
 		if len(live) <= countSpace {
 			gap = "   "
 			labels[tabRunning] += " " + live
@@ -130,8 +130,8 @@ func (m model) hasActiveSession() bool {
 	if m.quitting || m.tab != tabRunning || m.mode != "" {
 		return false
 	}
-	for _, r := range m.rows(tabRunning) {
-		if m.sessionActivity(r) == "active" {
+	for _, e := range m.sessionEntries() {
+		if e.kind != entryGroup && m.sessionActivity(e.record) == "active" {
 			return true
 		}
 	}
@@ -182,8 +182,49 @@ func (m model) columnHeader(c columns) string {
 	return "  " + p.muted.Render(c.render(t("session"), t("command_col"), t("dir_col"), t("id"), t("uptime"), t("cpu"), t("memory")))
 }
 
-func (m model) rowText(r task.Record, c columns, selected bool) string {
+func (m model) entryID(e sessionEntry) string {
+	switch e.kind {
+	case entryGroup:
+		return strconv.Itoa(e.childCount)
+	case entryTmuxSession:
+		if e.hasChildren {
+			return fmt.Sprintf("tmux:%d", e.childCount)
+		}
+		return "tmux"
+	case entryTmuxWindow:
+		return "tmux"
+	default:
+		return m.shortID(e.record.Spec.ID)
+	}
+}
+
+func (m model) entryText(e sessionEntry, c columns) string {
+	if e.kind == entryGroup {
+		arrow := "▾"
+		if e.collapsed {
+			arrow = "▸"
+		}
+		cpu, mem := "—", "—"
+		if e.record.Resources != nil {
+			mem = memory(e.record.Resources.MemoryBytes)
+			if e.record.Resources.CPUAvailable {
+				cpu = fmt.Sprintf("%.1f%%", e.record.Resources.CPUPercent)
+			} else {
+				cpu = "…"
+			}
+		}
+		return c.render(arrow+" "+safe(e.label), "—", "—", m.entryID(e), "—", cpu, mem)
+	}
+	r := e.record
 	marker := m.statusIcon(r)
+	prefix := e.indent + marker + " "
+	if e.kind == entryTmuxSession && e.hasChildren {
+		arrow := "▾"
+		if e.collapsed {
+			arrow = "▸"
+		}
+		prefix = arrow + " " + marker + " "
+	}
 	cpu, mem := "—", "—"
 	if !isTmuxRecord(r) && r.Resources != nil {
 		mem = memory(r.Resources.MemoryBytes)
@@ -197,7 +238,11 @@ func (m model) rowText(r task.Record, c columns, selected bool) string {
 	if d := sessionDir(r); d != "" {
 		dir = displayPath(d)
 	}
-	return c.render(marker+" "+safe(r.Spec.Name), sessionCommand(r), dir, m.shortID(r.Spec.ID), duration(elapsed(r, m.now)), cpu, mem)
+	return c.render(prefix+safe(e.label), sessionCommand(r), dir, m.entryID(e), duration(elapsed(r, m.now)), cpu, mem)
+}
+
+func (m model) rowText(r task.Record, c columns, selected bool) string {
+	return m.entryText(sessionEntry{kind: entryTask, id: r.Spec.ID, record: r, label: r.Spec.Name}, c)
 }
 func (m model) showResourcesNow() bool {
 	return m.settings.ShowResources && m.width >= 78 && m.height >= 18
@@ -205,53 +250,62 @@ func (m model) showResourcesNow() bool {
 func (m model) columns(width int) columns {
 	t := m.locale().Text
 	c := layout(width, m.showResourcesNow())
-	rows := m.rows(tabRunning)
+	entries := m.sessionEntries()
 
 	// Measure actual content widths so every right-anchored column fits tightly
 	// to its content with zero wasted padding, while Name takes the left side.
 	if c.id > 0 {
 		w := max(4, ansi.StringWidth(t("id")))
-		for _, r := range rows {
-			w = max(w, ansi.StringWidth(m.shortID(r.Spec.ID)))
+		for _, e := range entries {
+			w = max(w, ansi.StringWidth(m.entryID(e)))
 		}
 		c.id = w
 	}
 	if c.age > 0 {
 		w := max(8, ansi.StringWidth(t("uptime")))
-		for _, r := range rows {
-			w = max(w, ansi.StringWidth(duration(elapsed(r, m.now))))
+		for _, e := range entries {
+			if e.kind == entryGroup {
+				continue
+			}
+			w = max(w, ansi.StringWidth(duration(elapsed(e.record, m.now))))
 		}
 		c.age = w
 	}
 	if c.cpu > 0 {
 		w := max(5, ansi.StringWidth(t("cpu")))
-		for _, r := range rows {
-			if !isTmuxRecord(r) && r.Resources != nil && r.Resources.CPUAvailable {
-				w = max(w, len(fmt.Sprintf("%.1f%%", r.Resources.CPUPercent)))
+		for _, e := range entries {
+			if !isTmuxRecord(e.record) && e.record.Resources != nil && e.record.Resources.CPUAvailable {
+				w = max(w, len(fmt.Sprintf("%.1f%%", e.record.Resources.CPUPercent)))
 			}
 		}
 		c.cpu = w
 	}
 	if c.mem > 0 {
 		w := max(7, ansi.StringWidth(t("memory")))
-		for _, r := range rows {
-			if !isTmuxRecord(r) && r.Resources != nil {
-				w = max(w, len(memory(r.Resources.MemoryBytes)))
+		for _, e := range entries {
+			if !isTmuxRecord(e.record) && e.record.Resources != nil {
+				w = max(w, len(memory(e.record.Resources.MemoryBytes)))
 			}
 		}
 		c.mem = w
 	}
 	if c.cmd > 0 {
 		w := ansi.StringWidth(t("command_col"))
-		for _, r := range rows {
-			w = max(w, ansi.StringWidth(sessionCommand(r)))
+		for _, e := range entries {
+			if e.kind == entryGroup {
+				continue
+			}
+			w = max(w, ansi.StringWidth(sessionCommand(e.record)))
 		}
 		c.cmd = min(18, max(4, w))
 	}
 	if c.dir > 0 {
 		w := ansi.StringWidth(t("dir_col"))
-		for _, r := range rows {
-			if d := sessionDir(r); d != "" {
+		for _, e := range entries {
+			if e.kind == entryGroup {
+				continue
+			}
+			if d := sessionDir(e.record); d != "" {
 				w = max(w, ansi.StringWidth(displayPath(d)))
 			}
 		}
@@ -380,6 +434,9 @@ func (m model) status(width int) string {
 	}
 	if m.message != "" {
 		return ansi.Truncate(m.message, width, "…")
+	}
+	if m.mode == "settings" && !m.draft.Equal(m.settings) {
+		return m.palette().accent.Render(ansi.Truncate(m.locale().Text("settings_hint"), width, "…"))
 	}
 	if len(m.stopping) > 0 {
 		return ansi.Truncate(m.locale().Text("stopping")+"…", width, "…")
@@ -532,7 +589,7 @@ func (m model) View() tea.View {
 		lines = m.settingsView(width)
 	} else if plugin, ok := m.currentPlugin(); ok {
 		lines = m.pluginView(width, plugin)
-	} else if m.previewVisible() && m.ready && len(m.rows(tabRunning)) > 0 {
+	} else if m.previewVisible() && m.ready && len(m.sessionEntries()) > 0 {
 		lines = m.sessionsWithPreview(width)
 	} else {
 		compact := m.height < 18
@@ -541,7 +598,7 @@ func (m model) View() tea.View {
 		if !compact {
 			lines = append(lines, m.columnHeader(c))
 		}
-		rows := m.rows(m.tab)
+		entries := m.sessionEntries()
 		footer := m.footer(width)
 		bodyHeight := max(1, m.height-len(lines)-len(footer))
 		visible := bodyHeight
@@ -551,12 +608,12 @@ func (m model) View() tea.View {
 		if !m.ready {
 			lines = append(lines, t("loading"))
 			drawn = 1
-		} else if len(rows) == 0 {
+		} else if len(entries) == 0 {
 			lines = append(lines, t("empty_running"))
 			drawn = 1
 		} else {
-			for i := start; i < min(len(rows), start+visible); i++ {
-				lines = append(lines, p.card(m.rowText(rows[i], c, i == cursor), width, i == cursor))
+			for i := start; i < min(len(entries), start+visible); i++ {
+				lines = append(lines, p.card(m.entryText(entries[i], c), width, i == cursor))
 				drawn++
 			}
 		}

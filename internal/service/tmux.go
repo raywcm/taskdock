@@ -13,6 +13,16 @@ import (
 	"github.com/raywcm/taskdock/internal/protocol"
 )
 
+// TmuxWindow describes one window (tab) inside a tmux session.
+type TmuxWindow struct {
+	Index      int
+	Name       string
+	Active     bool
+	ActivityAt time.Time
+	Command    string
+	Dir        string
+}
+
 // TmuxSession describes a live session discovered from the local tmux server.
 type TmuxSession struct {
 	ID         string
@@ -23,6 +33,7 @@ type TmuxSession struct {
 	Attached   int
 	Command    string
 	Dir        string
+	WindowList []TmuxWindow
 }
 
 const tmuxQueryTimeout = 400 * time.Millisecond
@@ -74,27 +85,86 @@ func parseTmuxSessions(raw string) []TmuxSession {
 	return out
 }
 
+func parseTmuxWindows(raw string) map[string][]TmuxWindow {
+	raw = strings.TrimRight(raw, "\r\n")
+	if raw == "" {
+		return nil
+	}
+	bySession := make(map[string][]TmuxWindow)
+	for _, line := range strings.Split(raw, "\n") {
+		parts := strings.Split(line, "\t")
+		if len(parts) < 7 {
+			continue
+		}
+		sessName := strings.TrimSpace(parts[0])
+		if sessName == "" {
+			continue
+		}
+		idx, err := strconv.Atoi(strings.TrimSpace(parts[1]))
+		if err != nil {
+			continue
+		}
+		winName := strings.TrimSpace(parts[2])
+		active := strings.TrimSpace(parts[3]) == "1"
+		cmd := strings.TrimSpace(parts[4])
+		dir := strings.TrimSpace(parts[5])
+		actSec, _ := strconv.ParseInt(strings.TrimSpace(parts[6]), 10, 64)
+		var actAt time.Time
+		if actSec > 0 {
+			actAt = time.Unix(actSec, 0).UTC()
+		}
+		bySession[sessName] = append(bySession[sessName], TmuxWindow{
+			Index:      idx,
+			Name:       winName,
+			Active:     active,
+			ActivityAt: actAt,
+			Command:    cmd,
+			Dir:        dir,
+		})
+	}
+	for sess := range bySession {
+		sort.Slice(bySession[sess], func(i, j int) bool {
+			return bySession[sess][i].Index < bySession[sess][j].Index
+		})
+	}
+	return bySession
+}
+
 func (m *Manager) ListTmuxSessions(ctx context.Context) []TmuxSession {
 	if _, err := exec.LookPath("tmux"); err != nil {
 		return nil
 	}
 	qctx, cancel := context.WithTimeout(ctx, tmuxQueryTimeout)
 	defer cancel()
-	format := "#{session_id}\t#{session_name}\t#{session_created}\t#{session_windows}\t#{session_attached}\t#{session_activity}\t#{pane_current_command}\t#{pane_current_path}"
-	out, err := exec.CommandContext(qctx, "tmux", "list-sessions", "-F", format).Output()
+	sessFmt := "#{session_id}\t#{session_name}\t#{session_created}\t#{session_windows}\t#{session_attached}\t#{session_activity}\t#{pane_current_command}\t#{pane_current_path}"
+	out, err := exec.CommandContext(qctx, "tmux", "list-sessions", "-F", sessFmt).Output()
 	if err != nil {
 		return nil
 	}
-	return parseTmuxSessions(string(out))
+	sessions := parseTmuxSessions(string(out))
+	if len(sessions) == 0 {
+		return nil
+	}
+	winFmt := "#{session_name}\t#{window_index}\t#{window_name}\t#{window_active}\t#{pane_current_command}\t#{pane_current_path}\t#{window_activity}"
+	if wout, werr := exec.CommandContext(qctx, "tmux", "list-windows", "-a", "-F", winFmt).Output(); werr == nil {
+		bySession := parseTmuxWindows(string(wout))
+		for i := range sessions {
+			if wins := bySession[sessions[i].Name]; len(wins) > 0 {
+				sessions[i].WindowList = wins
+				sessions[i].Windows = len(wins)
+			}
+		}
+	}
+	return sessions
 }
 
-func captureTmuxPreview(ctx context.Context, name string, maxLines int) ([]string, error) {
+func captureTmuxPreview(ctx context.Context, target string, maxLines int) ([]string, error) {
 	if maxLines <= 0 {
 		maxLines = 200
 	}
 	qctx, cancel := context.WithTimeout(ctx, tmuxQueryTimeout)
 	defer cancel()
-	out, err := exec.CommandContext(qctx, "tmux", "capture-pane", "-e", "-p", "-S", "-200", "-t", name).Output()
+	out, err := exec.CommandContext(qctx, "tmux", "capture-pane", "-e", "-p", "-S", "-200", "-t", target).Output()
 	if err != nil {
 		return nil, err
 	}
@@ -108,9 +178,9 @@ func captureTmuxPreview(ctx context.Context, name string, maxLines int) ([]strin
 	return lines, nil
 }
 
-func (m *Manager) SubscribeTmuxPreview(ctx context.Context, name string, rows int) (<-chan protocol.PreviewMessage, error) {
-	if strings.TrimSpace(name) == "" {
-		return nil, errors.New("tmux session name is required")
+func (m *Manager) SubscribeTmuxPreview(ctx context.Context, target string, rows int) (<-chan protocol.PreviewMessage, error) {
+	if strings.TrimSpace(target) == "" {
+		return nil, errors.New("tmux target is required")
 	}
 	maxLines := min(200, max(1, rows))
 	out := make(chan protocol.PreviewMessage, 1)
@@ -118,7 +188,7 @@ func (m *Manager) SubscribeTmuxPreview(ctx context.Context, name string, rows in
 		defer close(out)
 		var last []byte
 		emit := func() {
-			lines, err := captureTmuxPreview(ctx, name, maxLines)
+			lines, err := captureTmuxPreview(ctx, target, maxLines)
 			if err != nil {
 				return
 			}
@@ -144,14 +214,18 @@ func (m *Manager) SubscribeTmuxPreview(ctx context.Context, name string, rows in
 	return out, nil
 }
 
-func (m *Manager) RenameTmuxSession(ctx context.Context, oldName, newName string) error {
+func (m *Manager) RenameTmuxSession(ctx context.Context, target, newName string) error {
 	newName = strings.TrimSpace(newName)
 	if newName == "" {
 		return errors.New("session name cannot be empty")
 	}
 	qctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	if out, err := exec.CommandContext(qctx, "tmux", "rename-session", "-t", oldName, newName).CombinedOutput(); err != nil {
+	subcmd := "rename-session"
+	if strings.Contains(target, ":") {
+		subcmd = "rename-window"
+	}
+	if out, err := exec.CommandContext(qctx, "tmux", subcmd, "-t", target, newName).CombinedOutput(); err != nil {
 		msg := strings.TrimSpace(string(out))
 		if msg != "" {
 			return errors.New(msg)
@@ -161,10 +235,14 @@ func (m *Manager) RenameTmuxSession(ctx context.Context, oldName, newName string
 	return nil
 }
 
-func (m *Manager) KillTmuxSession(ctx context.Context, name string) error {
+func (m *Manager) KillTmuxSession(ctx context.Context, target string) error {
 	qctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	if out, err := exec.CommandContext(qctx, "tmux", "kill-session", "-t", name).CombinedOutput(); err != nil {
+	subcmd := "kill-session"
+	if strings.Contains(target, ":") {
+		subcmd = "kill-window"
+	}
+	if out, err := exec.CommandContext(qctx, "tmux", subcmd, "-t", target).CombinedOutput(); err != nil {
 		msg := strings.TrimSpace(string(out))
 		if msg != "" {
 			return errors.New(msg)

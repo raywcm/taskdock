@@ -58,9 +58,13 @@ func (s *Settings) UnmarshalJSON(data []byte) error {
 	}
 	if doc.ShowPreview == nil {
 		s.ShowPreview = true
+	} else {
+		s.ShowPreview = *doc.ShowPreview
 	}
 	if doc.ShowTmux == nil {
 		s.ShowTmux = true
+	} else {
+		s.ShowTmux = *doc.ShowTmux
 	}
 	if s.DefaultTab == "stop" || s.DefaultTab == "tmux" || s.DefaultTab == "browse" {
 		s.DefaultTab = "running"

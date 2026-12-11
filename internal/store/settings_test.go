@@ -171,3 +171,23 @@ func TestUpdateSettingsReenablingPluginClearsDisabledPlugins(t *testing.T) {
 		t.Fatalf("re-enabling plugin did not persist across reload: %+v %v", reloaded, err)
 	}
 }
+
+func TestUpdateSettingsDisableShowTmuxAndShowPreviewPersists(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.UpdateSettings(t.Context(), func(current config.Settings) (config.Settings, error) {
+		var err error
+		if current, err = config.With(current, "tmux", "off"); err != nil {
+			return current, err
+		}
+		return config.With(current, "preview", "off")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := s.Settings()
+	if err != nil || reloaded.ShowTmux || reloaded.ShowPreview {
+		t.Fatalf("disabled ShowTmux/ShowPreview did not persist across reload: %+v %v", reloaded, err)
+	}
+}

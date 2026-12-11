@@ -18,8 +18,11 @@ func (m model) submitName(kind, name string) (tea.Model, tea.Cmd) {
 	m.busy = true
 	m.input.SetValue(name)
 	if isTmuxID(id) {
-		oldName := m.targetName
-		return m, func() tea.Msg { return changed{m.catalog.RenameTmuxSession(m.ctx, oldName, name)} }
+		target := m.targetTmux
+		if target == "" {
+			target = m.targetName
+		}
+		return m, func() tea.Msg { return changed{m.catalog.RenameTmuxSession(m.ctx, target, name)} }
 	}
 	return m, func() tea.Msg { return changed{m.catalog.Rename(m.ctx, string(id), name)} }
 }

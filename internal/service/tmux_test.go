@@ -17,3 +17,12 @@ func TestParseTmuxSessions(t *testing.T) {
 		t.Fatalf("unexpected second tmux session: %+v", got[1])
 	}
 }
+
+func TestParseTmuxWindows(t *testing.T) {
+	raw := "beta\t2\tlogs\t0\ttail\t/var/log\t1700000600\nbeta\t0\tzsh\t1\tzsh\t/tmp/beta\t1700000500\n"
+	got := parseTmuxWindows(raw)
+	wins := got["beta"]
+	if len(wins) != 2 || wins[0].Index != 0 || wins[0].Name != "zsh" || !wins[0].Active || wins[1].Index != 2 || wins[1].Name != "logs" || wins[1].Command != "tail" {
+		t.Fatalf("unexpected tmux windows: %+v", wins)
+	}
+}

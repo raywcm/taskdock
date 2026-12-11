@@ -1460,6 +1460,79 @@ func TestTmuxSessionsUnifiedInListPreviewRenameStopAndAttach(t *testing.T) {
 	}
 }
 
+func TestTmuxMultiWindowAndSessionGroupTrees(t *testing.T) {
+	f := &fakeBackend{
+		records: []task.Record{
+			record(t, "npu/train", task.Running),
+			record(t, "npu/eval", task.Running),
+			record(t, "plain", task.Running),
+		},
+		settings: config.Defaults(),
+		tmuxSessions: []service.TmuxSession{{
+			ID:        "$0",
+			Name:      "dev",
+			CreatedAt: time.Now().Add(-10 * time.Minute),
+			Windows:   2,
+			Command:   "zsh",
+			Dir:       "/tmp/dev",
+			WindowList: []service.TmuxWindow{
+				{Index: 0, Name: "zsh", Active: true, Command: "zsh", Dir: "/tmp/dev"},
+				{Index: 1, Name: "vim", Active: false, Command: "vim", Dir: "/tmp/dev/src"},
+			},
+		}},
+	}
+	m := newModel(context.Background(), f, nil, Options{Version: "0.2.0-test", IncludeTmux: true})
+	m.width, m.height = 140, 28
+	next, _ := m.Update(m.startLoad()())
+	m = next.(model)
+
+	// Entries: group "npu", child "train", child "eval", flat "plain", tmux parent "dev", win 0:zsh, win 1:vim.
+	entries := m.sessionEntries()
+	if len(entries) != 7 {
+		t.Fatalf("expected 7 tree entries, got %d: %+v", len(entries), entries)
+	}
+	view := ansi.Strip(m.View().Content)
+	for _, want := range []string{"▾ npu", "├─ ● train", "└─ ● eval", "● plain", "▾ ◇ dev", "tmux:2", "├─ ◇ 0:zsh", "└─ ◇ 1:vim"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("tree view missing %q:\n%s", want, view)
+		}
+	}
+
+	// Pressing Enter on group header "npu" collapses its 2 children (7 -> 5 entries).
+	m, _ = press(m, tea.KeyEnter)
+	if len(m.sessionEntries()) != 5 || !strings.Contains(ansi.Strip(m.View().Content), "▸ npu") {
+		t.Fatalf("Enter on group header did not collapse children: len=%d", len(m.sessionEntries()))
+	}
+	// Expand back with Space.
+	m, _ = press(m, ' ')
+	if len(m.sessionEntries()) != 7 {
+		t.Fatalf("Space did not expand group header: len=%d", len(m.sessionEntries()))
+	}
+
+	// Move to tmux window 1:vim (index 6) and press Enter -> native attach-tmux to "dev:1".
+	for range 6 {
+		m, _ = press(m, tea.KeyDown)
+	}
+	m, _ = press(m, tea.KeyEnter)
+	if m.selected.Kind != "attach-tmux" || m.selected.Name != "dev:1" {
+		t.Fatalf("Enter on tmux window did not target dev:1: %+v", m.selected)
+	}
+
+	// Rename tmux window routes to RenameTmuxSession with "dev:1".
+	m.quitting = false
+	m.selected = Selection{}
+	m, _ = press(m, tea.KeyF2)
+	if m.input.Value() != "vim" {
+		t.Fatalf("rename prefill should be window name 'vim', got %q", m.input.Value())
+	}
+	m.input.SetValue("editor")
+	m, cmd := press(m, tea.KeyEnter)
+	runCmd(cmd)
+	if f.tmuxRenamedFrom != "dev:1" || f.tmuxRenamedTo != "editor" {
+		t.Fatalf("tmux window rename failed: %q -> %q", f.tmuxRenamedFrom, f.tmuxRenamedTo)
+	}
+}
+
 func TestPluginKeepAliveAndFocusedMouseForwarding(t *testing.T) {
 	f := &fakeBackend{settings: config.Defaults()}
 	sess := &fakePluginSession{ch: make(chan protocol.PreviewMessage, 4)}

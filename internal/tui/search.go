@@ -17,12 +17,13 @@ func (m *model) openSearch() tea.Cmd {
 	return m.input.Focus()
 }
 
-func (m model) searchRows() []task.Record {
+func (m model) searchRows() []sessionEntry {
 	query := strings.Fields(strings.ToLower(m.input.Value()))
-	all := m.rows(tabRunning)
-	rows := make([]task.Record, 0, len(all))
-	for _, r := range all {
-		text := strings.ToLower(r.Spec.Name + " " + string(r.Spec.ID) + " " + sessionDir(r) + " " + sessionCommand(r) + " " + strings.Join(r.Spec.Command, " "))
+	all := m.searchEntries()
+	rows := make([]sessionEntry, 0, len(all))
+	for _, e := range all {
+		r := e.record
+		text := strings.ToLower(e.label + " " + r.Spec.Name + " " + string(e.id) + " " + sessionDir(r) + " " + sessionCommand(r) + " " + strings.Join(r.Spec.Command, " "))
 		matches := true
 		for _, word := range query {
 			if !strings.Contains(text, word) {
@@ -31,7 +32,7 @@ func (m model) searchRows() []task.Record {
 			}
 		}
 		if matches {
-			rows = append(rows, r)
+			rows = append(rows, e)
 		}
 	}
 	return rows
@@ -58,23 +59,33 @@ func (m model) updateSearch(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if len(rows) == 0 {
 				return m, nil
 			}
-			r := rows[m.searchCursor]
+			e := rows[m.searchCursor]
 			m.mode = ""
 			m.input.Blur()
 			if !m.isTaskTab(m.tab) {
 				m.tab = m.lastTaskTab
 			}
 			m.lastTaskTab = m.tab
-			for i, row := range m.rows(m.tab) {
-				if row.Spec.ID == r.Spec.ID {
+			// Uncollapse parent group or tmux session if hidden so cursor lands cleanly.
+			if e.kind == entryTask {
+				if g, _, ok := splitSessionGroup(e.record.Spec.Name); ok && m.collapsed != nil {
+					delete(m.collapsed, task.ID(groupIDPrefix+g))
+				}
+			} else if e.kind == entryTmuxWindow {
+				if sess, _, ok := strings.Cut(e.tmuxTarget, ":"); ok && m.collapsed != nil {
+					delete(m.collapsed, task.ID(tmuxIDPrefix+sess))
+				}
+			}
+			for i, entry := range m.sessionEntries() {
+				if entry.id == e.id {
 					m.cursors[tabRunning] = i
 					break
 				}
 			}
-			if isTmuxRecord(r) {
-				m.selected = Selection{Kind: "attach-tmux", ID: r.Spec.ID, Name: tmuxRecordName(r), State: m.state()}
+			if e.kind == entryTmuxSession || e.kind == entryTmuxWindow {
+				m.selected = Selection{Kind: "attach-tmux", ID: e.id, Name: e.tmuxTarget, State: m.state()}
 			} else {
-				m.selected = Selection{Kind: "attach", ID: r.Spec.ID, State: m.state()}
+				m.selected = Selection{Kind: "attach", ID: e.record.Spec.ID, State: m.state()}
 			}
 			return m.quit()
 		}
@@ -97,12 +108,13 @@ func (m model) searchView(width int) []string {
 	height := max(1, m.height-7)
 	start := max(0, cursor-height+1)
 	for i := start; i < min(count, start+height); i++ {
-		r := rows[i]
+		e := rows[i]
+		r := e.record
 		state := t("stop")
 		if active(r) {
 			state = t("running")
 		}
-		label := fmt.Sprintf("%s [%s] · %s", safe(r.Spec.Name), m.shortID(r.Spec.ID), state)
+		label := fmt.Sprintf("%s [%s] · %s", safe(e.label), m.entryID(e), state)
 		label = ansi.Truncate(label, max(1, width-4), "…")
 		lines = append(lines, p.listChoice(label, i == cursor))
 	}
@@ -116,6 +128,6 @@ func (m model) searchView(width int) []string {
 	if count > 0 {
 		position = cursor + 1
 	}
-	lines = append(lines, p.muted.Render(fmt.Sprintf("%d / %d · %d %s", position, count, len(m.rows(tabRunning)), t("sessions"))), "")
+	lines = append(lines, p.muted.Render(fmt.Sprintf("%d / %d · %d %s", position, count, m.leafSessionCount(), t("sessions"))), "")
 	return lines
 }

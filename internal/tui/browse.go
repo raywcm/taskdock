@@ -140,8 +140,15 @@ func (m *model) reconcilePreview(prev model) tea.Cmd {
 		}
 		return nil
 	}
-	r, ok := m.current()
-	if !ok || !active(r) || r.Runtime == nil {
+	e, ok := m.currentEntry()
+	if !ok || e.kind == entryGroup {
+		if m.previewCancel != nil || m.previewID != "" {
+			m.stopPreview()
+		}
+		return nil
+	}
+	r := e.record
+	if !active(r) || r.Runtime == nil {
 		if m.previewCancel != nil || m.previewID != "" {
 			m.stopPreview()
 		}
@@ -220,12 +227,12 @@ func (m model) sessionsWithPreview(width int) []string {
 	lines = append(lines, m.columnHeader(c))
 
 	listHeight, previewContent := m.browseHeights()
-	rows := m.rows(tabRunning)
+	entries := m.sessionEntries()
 	cursor := m.cursors[tabRunning]
 	start := max(0, cursor-listHeight+1)
 	drawn := 0
-	for i := start; i < min(len(rows), start+listHeight); i++ {
-		lines = append(lines, p.card(m.rowText(rows[i], c, i == cursor), width, i == cursor))
+	for i := start; i < min(len(entries), start+listHeight); i++ {
+		lines = append(lines, p.card(m.entryText(entries[i], c), width, i == cursor))
 		drawn++
 	}
 	for drawn < listHeight {
@@ -242,11 +249,27 @@ func (m model) sessionsWithPreview(width int) []string {
 
 func (m model) previewDivider(width, previewHeight int) string {
 	p := m.palette()
-	r, ok := m.current()
+	e, ok := m.currentEntry()
 	if !ok {
 		return p.rule(width)
 	}
-	parts := []string{m.statusIcon(r) + " " + safe(r.Spec.Name)}
+	if e.kind == entryGroup {
+		label := fmt.Sprintf(" %s (%d) ", safe(e.label), e.childCount)
+		prefix := "━━"
+		maxLabel := max(0, width-ansi.StringWidth(prefix)-2)
+		if maxLabel <= 0 {
+			return p.rule(width)
+		}
+		label = ansi.Truncate(label, maxLabel, "…")
+		trail := max(0, width-ansi.StringWidth(prefix)-ansi.StringWidth(label))
+		return p.accent.Render(prefix) + p.muted.Render(label+strings.Repeat("━", trail))
+	}
+	r := e.record
+	title := safe(r.Spec.Name)
+	if e.kind == entryTmuxWindow {
+		title = safe(e.tmuxTarget) + " (" + safe(e.tmuxRename) + ")"
+	}
+	parts := []string{m.statusIcon(r) + " " + title}
 	if offset := m.effectivePreviewOffset(previewHeight); offset > 0 {
 		parts = append(parts, fmt.Sprintf("↑%d", offset))
 	}
@@ -256,7 +279,7 @@ func (m model) previewDivider(width, previewHeight int) string {
 	if dir := sessionDir(r); dir != "" {
 		parts = append(parts, displayPath(dir))
 	}
-	parts = append(parts, m.shortID(r.Spec.ID), duration(elapsed(r, m.now)))
+	parts = append(parts, m.entryID(e), duration(elapsed(r, m.now)))
 	if !isTmuxRecord(r) && r.Resources != nil {
 		if r.Resources.CPUAvailable {
 			parts = append(parts, fmt.Sprintf("%.1f%%", r.Resources.CPUPercent))
@@ -277,13 +300,14 @@ func (m model) previewDivider(width, previewHeight int) string {
 func (m model) previewBody(width, height int) []string {
 	t, p := m.locale().Text, m.palette()
 	out := make([]string, 0, height)
-	r, ok := m.current()
-	if !ok {
+	e, ok := m.currentEntry()
+	if !ok || e.kind == entryGroup {
 		for len(out) < height {
 			out = append(out, "")
 		}
 		return out
 	}
+	r := e.record
 	cached := m.previewLines[r.Spec.ID]
 	switch {
 	case m.previewErr != nil && len(cached) == 0:

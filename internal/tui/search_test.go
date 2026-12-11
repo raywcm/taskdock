@@ -23,11 +23,11 @@ func TestSearchLargeListFiltersAllTabsAndScrolls(t *testing.T) {
 	m.openSearch()
 	m.input.SetValue("worker-1998 中文")
 	rows := m.searchRows()
-	if len(rows) != 1 || rows[0].Spec.ID != m.tasks[1998].Spec.ID {
+	if len(rows) != 1 || rows[0].record.Spec.ID != m.tasks[1998].Spec.ID {
 		t.Fatal("case-insensitive terms did not match running records")
 	}
 	m.input.SetValue(string(m.tasks[1728].Spec.ID)[8:])
-	if rows := m.searchRows(); len(rows) != 1 || rows[0].Spec.ID != m.tasks[1728].Spec.ID {
+	if rows := m.searchRows(); len(rows) != 1 || rows[0].record.Spec.ID != m.tasks[1728].Spec.ID {
 		t.Fatal("ID search failed")
 	}
 	m.input.SetValue("")

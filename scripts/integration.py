@@ -205,7 +205,7 @@ def test_settings_and_session_controls(h):
     assert all(p.wait(timeout=5) == 0 for p in writers)
     saved = json.loads(h.cli('settings','--json').stdout)
     assert saved == dict(schema_version=1, language='fr', theme='terminal', color_mode='light', refresh_seconds=5,
-                         show_resources=False, show_preview=True, show_tmux=True, default_tab='running', switch_limit_kb=128, burst_limit_kb=2048), saved
+                         show_resources=False, show_preview=True, show_tmux=True, mouse=True, default_tab='running', switch_limit_kb=128, burst_limit_kb=2048), saved
     task = h.create('settings-recovery', '/bin/sh', '-c', 'echo retained; read hold')
     settings = h.state/'settings.json'
     try:

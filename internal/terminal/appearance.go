@@ -30,15 +30,8 @@ func ResolveColorMode(mode string, background color.Color) string {
 	return "light"
 }
 
-func TerminalAccent(mode string) ansi.BasicColor {
-	switch mode {
-	case "light":
-		return ansi.Blue
-	case "dark":
-		return ansi.BrightCyan
-	default:
-		return ansi.Cyan
-	}
+func TerminalAccent(_ string) ansi.BasicColor {
+	return ansi.Blue
 }
 
 func BackgroundReply(raw []byte) color.Color {

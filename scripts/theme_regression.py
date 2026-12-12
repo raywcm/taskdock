@@ -47,7 +47,7 @@ os.write(1, b'APP-COLOR:' + data.hex().encode())
 def check_palettes(h):
     palettes = [
         ('light', 'blue', 'default'),
-        ('dark', 'brightcyan', 'default'),
+        ('dark', 'blue', 'default'),
     ]
     for mode, accent, background in palettes:
         opposite = 'dark' if mode == 'light' else 'light'
@@ -84,19 +84,18 @@ def test_terminal_theme(h):
         return term.current.buffer[term.display.index(row)][row.index(label)]
 
     wait_view(fd, term, lambda view: 'theme-work' in view)
-    os.write(fd, b',\x1b[B\x1b[D')  # Settings -> Color mode, Light -> Dark preview
-    wait_view(fd, term, lambda view: '› Color mode' in view and '‹ Dark ›' in view)
-    assert selected('› Color mode').fg == 'brightcyan' and appearance(h) == ('terminal', 'light')
+    os.write(fd, b',\x1b[B\x1b[C')  # Settings -> Refresh, 2s -> 5s preview
+    wait_view(fd, term, lambda view: '› Refresh' in view and '‹ 5 seconds ›' in view)
+    assert selected('› Refresh').fg == 'blue' and 'Color mode' not in '\n'.join(term.display)
     os.write(fd, b'\x1b')
-    wait_view(fd, term, lambda view: '‹ Light ›' in view and 'Theme' not in view)
-    h.cli('settings', 'set', 'refresh', '5')
+    wait_view(fd, term, lambda view: '‹ 2 seconds ›' in view and 'Theme' not in view and 'Color mode' not in view)
     h.cli('settings', 'set', 'switch-limit', '128k')
-    os.write(fd, b',\x1b[D\r')  # Save Color mode Dark, merging external refresh and switch-limit changes.
-    until(lambda: appearance(h) == ('terminal', 'dark'))
-    wait_view(fd, term, lambda view: '5 seconds' in view and '128 KB' in view and '‹ Dark ›' in view)
-    os.write(fd, b',\x1b[C\r')  # Color mode Dark -> Light and save.
-    until(lambda: appearance(h) == ('terminal', 'light'))
-    wait_view(fd, term, lambda view: '‹ Light ›' in view)
+    os.write(fd, b',\x1b[C\r')  # Save Refresh 5s, merging external switch-limit change.
+    until(lambda: json.loads(h.cli('settings', '--json').stdout)['refresh_seconds'] == 5)
+    wait_view(fd, term, lambda view: '5 seconds' in view and '128 KB' in view)
+    os.write(fd, b',\x1b[D\r')  # Refresh 5s -> 2s and save.
+    until(lambda: json.loads(h.cli('settings', '--json').stdout)['refresh_seconds'] == 2)
+    wait_view(fd, term, lambda view: '‹ 2 seconds ›' in view)
     os.write(fd, b'\x1b')
     wait_view(fd, term, lambda view: bool(re.search(r'› [●⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] theme-work\b', view)))
     assert selected('theme-work').fg == 'blue'

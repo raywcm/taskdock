@@ -180,10 +180,6 @@ func (f *fakeBackend) Resources(context.Context, []task.Record) map[task.ID]task
 }
 func (f *fakeBackend) Stop(_ context.Context, id string) error { f.stopped = task.ID(id); return nil }
 func (f *fakeBackend) Rename(_ context.Context, id, name string) error {
-	suggestion := service.SuggestedName(f.records, name, task.ID(id))
-	if suggestion != name {
-		return &service.NameConflictError{Name: name, Suggestion: suggestion}
-	}
 	f.renamed = task.ID(id)
 	f.renamedName = name
 	for i := range f.records {
@@ -350,14 +346,15 @@ func TestSettingsSaveReflectsAnotherFrontend(t *testing.T) {
 	m := readyModel(t)
 	m, _ = press(m, ',')
 	m, _ = press(m, tea.KeyDown)
-	m, _ = press(m, tea.KeyLeft) // Color mode: auto -> light
+	m, _ = press(m, tea.KeyDown)
+	m, _ = press(m, tea.KeyLeft) // ShowResources: true -> false
 	backend := m.catalog.(*fakeBackend)
 	backend.settings.Language = "fr"
 	backend.settings.RefreshSeconds = 5
 	m, cmd := press(m, tea.KeyEnter)
 	next, _ := m.Update(cmd())
 	m = next.(model)
-	if m.settings.ColorMode != "light" || m.settings.RefreshSeconds != 5 || m.settings.Language != "fr" ||
+	if m.settings.ShowResources || m.settings.RefreshSeconds != 5 || m.settings.Language != "fr" ||
 		!m.draft.Equal(m.settings) || !backend.settings.Equal(m.settings) {
 		t.Fatalf("stale draft overwrote another frontend: %+v", m.settings)
 	}
@@ -811,7 +808,7 @@ func TestBusyConnectionOpensSafeLocalizedMenu(t *testing.T) {
 	}
 }
 
-func TestNumberedNameRequiresConfirmationForNewAndRename(t *testing.T) {
+func TestDuplicateNameAllowedDirectlyForNewAndRename(t *testing.T) {
 	for _, kind := range []string{"new", "rename"} {
 		m := readyModel(t)
 		target := m.tasks[0].Spec.ID
@@ -822,38 +819,21 @@ func TestNumberedNameRequiresConfirmationForNewAndRename(t *testing.T) {
 		m, _ = press(m, key)
 		m.input.SetValue("other")
 		m, cmd := press(m, tea.KeyEnter)
-		if cmd == nil || !m.busy {
-			t.Fatal("name was not checked")
-		}
-		next, _ := m.Update(cmd())
-		m = next.(model)
-		if m.mode != "name-conflict" || m.proposedName != "other-2" || m.selected.Kind != "" {
-			t.Fatal("missing numbered name confirmation")
-		}
-		view := ansi.Strip(m.View().Content)
-		if !strings.Contains(view, "╭") || !strings.Contains(view, "╰") || !strings.Contains(view, "Name already exists") || !strings.Contains(view, "other-2") {
-			t.Fatalf("name conflict is not an obvious dialog: %s", view)
-		}
-		m, _ = press(m, tea.KeyEnter)
-		if m.mode != kind || m.catalog.(*fakeBackend).renamed != "" || m.selected.Kind != "" {
-			t.Fatal("default Enter must cancel the numbered name")
-		}
-		m, cmd = press(m, tea.KeyEnter)
-		next, _ = m.Update(cmd())
-		m = next.(model)
-		m, cmd = press(m, 'y')
 		if cmd == nil {
-			t.Fatal("confirmation did not submit")
+			t.Fatalf("%s did not submit duplicate name directly", kind)
+		}
+		if m.mode == "name-conflict" {
+			t.Fatalf("%s unexpectedly blocked on name-conflict", kind)
 		}
 		if kind == "new" {
-			if m.selected.Kind != "new" || m.selected.Name != "other-2" {
-				t.Fatal("new did not submit the exact reviewed suggestion")
+			if m.selected.Kind != "new" || m.selected.Name != "other" {
+				t.Fatalf("new did not submit duplicate name directly: %+v", m.selected)
 			}
 		} else {
 			cmd()
 			f := m.catalog.(*fakeBackend)
-			if f.renamed != target || f.renamedName != "other-2" {
-				t.Fatal("rename did not submit the exact reviewed target/name")
+			if f.renamed != target || f.renamedName != "other" {
+				t.Fatalf("rename did not submit duplicate name directly: target=%s name=%q", f.renamed, f.renamedName)
 			}
 		}
 	}
@@ -1037,8 +1017,8 @@ func TestAutomaticColorModeMatchesExplicitModeInEachTheme(t *testing.T) {
 				t.Fatalf("%s: automatic and manual %s render differently", theme, tc.mode)
 			}
 			manual.settings.ColorMode = tc.opposite
-			if m.palette().accent.GetForeground() == manual.palette().accent.GetForeground() {
-				t.Fatalf("%s: explicit color mode did not change the accent", theme)
+			if m.palette().accent.GetForeground() != ansi.Blue || manual.palette().accent.GetForeground() != ansi.Blue {
+				t.Fatalf("%s: expected unified blue accent across modes", theme)
 			}
 		}
 	}
@@ -1726,16 +1706,11 @@ func TestNewSessionInheritsGroupAndLiveDir(t *testing.T) {
 	if m.mode != "new" || m.input.Value() != "agents/" || m.newDir != "/tmp/live-repo" {
 		t.Fatalf("unexpected group new defaults: mode=%q value=%q dir=%q", m.mode, m.input.Value(), m.newDir)
 	}
-	// Pressing Enter with trailing "agents/" expands to "agents/<timestamp>" and carries Dir.
+	// Pressing Enter with trailing "agents/" expands to "agents/session1" and carries Dir directly.
 	var cmd tea.Cmd
 	m, cmd = press(m, tea.KeyEnter)
-	if cmd == nil {
-		t.Fatal("expected NameSuggestion cmd for grouped auto name")
-	}
-	next, _ := m.Update(cmd())
-	m = next.(model)
-	if m.selected.Kind != "new" || !strings.HasPrefix(m.selected.Name, "agents/") || len(m.selected.Name) <= len("agents/") {
-		t.Fatalf("expected generated grouped session name, got %+v", m.selected)
+	if cmd == nil || m.selected.Kind != "new" || m.selected.Name != "agents/session1" {
+		t.Fatalf("expected generated grouped session name agents/session1, got %+v", m.selected)
 	}
 	if m.selected.Dir != "/tmp/live-repo" {
 		t.Fatalf("expected inherited live dir, got %q", m.selected.Dir)
@@ -1745,7 +1720,7 @@ func TestNewSessionInheritsGroupAndLiveDir(t *testing.T) {
 func TestBackgroundAlertForwardingAndAgentTitleDisplay(t *testing.T) {
 	base := readyModel(t)
 	t1 := time.Now().Add(-5 * time.Second)
-	base.tasks[0].Spec.Name = "agents/20261212-023500"
+	base.tasks[0].Spec.Name = "agents/session1"
 	base.tasks[0].Runtime.Title = "Fix broker reconnect"
 	base.tasks[0].Runtime.AlertAt = &t1
 
@@ -1757,24 +1732,24 @@ func TestBackgroundAlertForwardingAndAgentTitleDisplay(t *testing.T) {
 	})
 	m.width, m.height = 120, 26
 
-	// First load seeds pre-existing alerts without ringing, and renders the live agent title in place of the timestamp name.
+	// First load seeds pre-existing alerts without ringing, and renders "[orig] title" preserving the original session name.
 	next, _ := m.Update(m.startLoad()())
 	m = next.(model)
 	if len(notified) != 0 {
 		t.Fatalf("initial load should seed pre-existing alerts silently, got %v", notified)
 	}
 	view := ansi.Strip(m.View().Content)
-	if !strings.Contains(view, "Fix broker reconnect") || strings.Contains(view, "20261212-023500") {
-		t.Fatalf("expected live agent title to replace session name in view:\n%s", view)
+	if !strings.Contains(view, "[session1] Fix broker reconnect") {
+		t.Fatalf("expected [session1] prefix before live agent title in view:\n%s", view)
 	}
 
-	// A newer background alert fires OnAlert once with the live agent title.
+	// A newer background alert fires OnAlert once with "[orig] title".
 	t2 := time.Now()
 	f.records[0].Runtime.AlertAt = &t2
 	next, _ = m.Update(m.startLoad()())
 	m = next.(model)
-	if len(notified) != 1 || notified[0] != "Fix broker reconnect" {
-		t.Fatalf("expected one forwarded alert with agent title, got %v", notified)
+	if len(notified) != 1 || notified[0] != "[agents/session1] Fix broker reconnect" {
+		t.Fatalf("expected one forwarded alert with prefixed agent title, got %v", notified)
 	}
 	// Reloading again with the same AlertAt does not duplicate the notification.
 	next, _ = m.Update(m.startLoad()())
@@ -1890,8 +1865,8 @@ func TestMouseAndTouchInteractionsAndToggle(t *testing.T) {
 	if m.tab != m.settingsTab() || m.mode != "settings" {
 		t.Fatalf("tapping Settings tab failed: tab=%d mode=%q", m.tab, m.mode)
 	}
-	// Mouse row is index 8 -> Y = 6 + 8 = 14.
-	next, _ = m.Update(tea.MouseClickMsg{X: 10, Y: 14, Button: tea.MouseLeft})
+	// Mouse row is index 7 -> Y = 6 + 7 = 13.
+	next, _ = m.Update(tea.MouseClickMsg{X: 10, Y: 13, Button: tea.MouseLeft})
 	m = next.(model)
 	if m.draft.Mouse {
 		t.Fatal("tapping Mouse setting row did not toggle draft.Mouse to false")
@@ -2046,9 +2021,9 @@ func TestGroupHeaderBlocksAttachAndRendersHorizontalPreview(t *testing.T) {
 	if !m.collapsed[task.ID("tmux:work")] {
 		t.Fatal("Enter on multi-window tmux group header did not collapse it")
 	}
-	// Even while collapsed, horizontal preview still shows both tmux windows side-by-side!
+	// Even while collapsed, horizontal preview still shows both tmux windows side-by-side with "[idx:name] title".
 	tView := ansi.Strip(m.View().Content)
-	if !strings.Contains(tView, "window 0 output") || !strings.Contains(tView, "window 1 output") {
-		t.Fatalf("expected horizontal tmux group preview while selected:\n%s", tView)
+	if !strings.Contains(tView, "window 0 output") || !strings.Contains(tView, "window 1 output") || !strings.Contains(tView, "[0:agy] 模型推理调优") {
+		t.Fatalf("expected horizontal tmux group preview with prefixed agent title while selected:\n%s", tView)
 	}
 }

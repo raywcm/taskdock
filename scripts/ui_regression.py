@@ -73,7 +73,7 @@ def main():
             wait_view(fd,terminal,lambda text:'live-work' in text and 'Memory' in text)
             os.write(fd,b',') # Shortcut directly focuses settings editor
             text=wait_view(fd,terminal,lambda text:'Language' in text and 'CPU / memory' in text and 'Session preview' in text and 'Quick replay' in text and 'Full history' in text)
-            assert 'Theme' not in text, 'Theme row should be removed from Settings'
+            assert 'Theme' not in text and 'Color mode' not in text, 'Theme and Color mode rows should be removed from Settings'
             os.write(fd,b'\x1b[D') # English -> simplified Chinese, preview before saving
             wait_view(fd,terminal,lambda text:'语言' in text and '设置' in text)
             os.write(fd,b'\r')
@@ -83,7 +83,7 @@ def main():
             os.write(fd,b'\x1b[D') # Settings -> Sessions
             wait_view(fd,terminal,lambda text:'live-work' in text)
             os.write(fd,b',');wait_view(fd,terminal,lambda text:'刷新间隔' in text)
-            os.write(fd,b'\x1b[B' * 3 + b'\x1b[C\r')
+            os.write(fd,b'\x1b[B' * 2 + b'\x1b[C\r')
             wait_view(fd,terminal,lambda text:'设置已保存' in text and '刷新间隔' in text)
             assert json.loads(h.cli('settings','--json').stdout)['show_resources'] is False
             os.write(fd,b'\x1b[Z') # Settings -> Sessions

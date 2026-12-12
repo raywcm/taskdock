@@ -231,7 +231,15 @@ def test_lifecycle(h):
     assert h.cli('delete', task, check=False).returncode != 0
     h.cli('rename', task, 'renamed')
     assert h.show('renamed')['spec']['id'] == task
-    assert h.cli('new', '-d', '-s', 'renamed', '--', '/bin/sh', check=False).returncode != 0
+    dup = h.create('renamed', '/bin/sh', '-c', 'sleep 20')
+    assert dup != task
+    # Ambiguous active name must fail safely and direct callers to use ID.
+    ambig = h.cli('show', 'renamed', check=False)
+    assert ambig.returncode != 0 and b'multiple active sessions' in ambig.stderr, ambig.stderr
+    assert h.show(dup)['spec']['id'] == dup
+    h.cli('stop', dup)
+    h.cli('delete', dup)
+    assert h.show('renamed')['spec']['id'] == task
     assert b'ready' in h.cli('logs', task).stdout
     h.cli('stop', task)
     assert h.show(task)['runtime']['exit_code'] == 143
@@ -387,13 +395,15 @@ def test_jobs_crash_and_concurrency(h):
         tasks = list(pool.map(create, range(16)))
         list(pool.map(lambda task: h.cli('stop', task), tasks))
     assert all(h.show(task)['health'] == 'finished' for task in tasks)
-    # Only one concurrent creator may reserve the same user-visible name.
-    def same(_):return h.cli('new','-d','-s','same-name','--','/bin/sh','-c','sleep 20',check=False).returncode
+    # Concurrent creators with the same name all succeed with distinct IDs.
+    def same(_):return h.cli('new','-d','-s','same-name','--','/bin/sh','-c','sleep 20').stdout.decode().strip()
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-        codes=list(pool.map(same,range(4)))
-    assert codes.count(0)==1,codes
-    h.cli('stop','same-name')
-    print('PASS session job cleanup, stopping after broker SIGKILL, 16 tasks and concurrent name reservation', flush=True)
+        same_ids=list(pool.map(same,range(4)))
+    assert len(set(same_ids))==4,same_ids
+    assert h.cli('stop','same-name',check=False).returncode!=0
+    for sid in same_ids:
+        h.cli('stop',sid)
+    print('PASS session job cleanup, stopping after broker SIGKILL, 16 tasks and concurrent duplicate-name sessions', flush=True)
 
 
 def test_stop_grace(h):

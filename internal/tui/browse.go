@@ -488,11 +488,15 @@ func (m model) previewDivider(width, previewHeight int) string {
 	r := e.record
 	title := safe(sessionDisplayName(r, r.Spec.Name))
 	if e.kind == entryTmuxWindow {
-		winTitle := e.tmuxRename
-		if r.Resources != nil && r.Resources.AgentTitle != "" {
-			winTitle = r.Resources.AgentTitle
+		base := safe(e.tmuxTarget)
+		if e.tmuxRename != "" {
+			base += " (" + safe(e.tmuxRename) + ")"
 		}
-		title = safe(e.tmuxTarget) + " (" + safe(winTitle) + ")"
+		if r.Resources != nil && strings.TrimSpace(r.Resources.AgentTitle) != "" {
+			title = formatDisplayTitle(base, safe(r.Resources.AgentTitle))
+		} else {
+			title = base
+		}
 	}
 	left := m.statusIcon(r) + " " + title
 	var meta []string

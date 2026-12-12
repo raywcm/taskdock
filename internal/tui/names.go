@@ -17,6 +17,7 @@ func (m model) submitName(kind, name string) (tea.Model, tea.Cmd) {
 	m.mode = ""
 	m.busy = true
 	m.input.SetValue(name)
+	m.input.Blur()
 	if isTmuxID(id) {
 		target := m.targetTmux
 		if target == "" {

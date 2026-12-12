@@ -732,7 +732,7 @@ def check_plugin_tab_live_preview_and_handoff(h):
         # Settings can disable the plugin and remove its tab.
         os.write(fd, b",")
         wait_view(fd, term, lambda s: "Plugin · Monitor" in s, timeout=3)
-        os.write(fd, b"\x1b[B" * 9 + b"\x1b[C\r")
+        os.write(fd, b"\x1b[B" * 8 + b"\x1b[C\r")
         wait_view(fd, term, lambda s: "Settings saved" in s and "Monitor" not in term.display[2], timeout=3)
         os.write(fd, b"q")
         assert h.join(pid) == 0
@@ -743,16 +743,15 @@ def check_plugin_tab_live_preview_and_handoff(h):
 
 
 def check_auto_name_alert_preview_scroll_and_plugin_cli(h):
-    """Auto-generated session names use timestamps, detached bell sets/clears alert_at,
+    """Auto-generated session names use session1/session2..., detached bell sets/clears alert_at,
     '[' / ']' scrolls the read-only preview pane, and 'tdock plugin add/ls/rm' works."""
-    # 1. Auto-generated timestamp session name + rapid same-second dedup.
+    # 1. Auto-generated sequential session names (session1, session2, ...).
     r1 = json.loads(h.cli("new", "--json", "--", "/bin/sh", "-c", "sleep 30").stdout)
     r2 = json.loads(h.cli("new", "--json", "--", "/bin/sh", "-c", "sleep 30").stdout)
     try:
         name1, name2 = r1["spec"]["name"], r2["spec"]["name"]
-        assert re.fullmatch(r"\d{8}-\d{6}(-\d+)?", name1), f"expected timestamp auto-name, got {name1!r}"
-        assert re.fullmatch(r"\d{8}-\d{6}(-\d+)?", name2), f"expected timestamp auto-name, got {name2!r}"
-        assert name1 != name2, f"auto-names collided: {name1!r}"
+        assert name1 == "session1", f"expected session1 auto-name, got {name1!r}"
+        assert name2 == "session2", f"expected session2 auto-name, got {name2!r}"
     finally:
         h.cli("stop", r1["spec"]["id"])
         h.cli("stop", r2["spec"]["id"])
@@ -818,7 +817,7 @@ def check_auto_name_alert_preview_scroll_and_plugin_cli(h):
     assert any(p["id"] == "cli-demo" and p.get("keep_alive") and p.get("available") for p in ls_json), ls_json
     rm_res = h.cli("plugin", "rm", "cli-demo")
     assert rm_res.returncode == 0, rm_res.stderr
-    print("PASS timestamp auto-names, bell alert badge, preview scroll '['/']', and plugin CLI", flush=True)
+    print("PASS sessionN auto-names, bell alert badge, preview scroll '['/']', and plugin CLI", flush=True)
 
 
 def main():

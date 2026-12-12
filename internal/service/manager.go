@@ -155,17 +155,25 @@ func (m *Manager) Resolve(ctx context.Context, ref string) (task.Record, error) 
 	if err != nil {
 		return task.Record{}, err
 	}
-	var byName *task.Record
+	var activeByName []task.Record
+	var exitedByName *task.Record
 	for i := range records {
 		if records[i].Spec.Name == ref {
 			if activeRecord(records[i]) {
-				byName = &records[i]
-				break
-			}
-			if byName == nil {
-				byName = &records[i]
+				activeByName = append(activeByName, records[i])
+			} else if exitedByName == nil {
+				exitedByName = &records[i]
 			}
 		}
+	}
+	if len(activeByName) > 1 {
+		return task.Record{}, ambiguousActiveNameError(ref, activeByName, records)
+	}
+	var byName *task.Record
+	if len(activeByName) == 1 {
+		byName = &activeByName[0]
+	} else {
+		byName = exitedByName
 	}
 	var byPrefix, activePrefix []task.Record
 	if len(ref) >= 4 {
@@ -203,56 +211,94 @@ func (m *Manager) Resolve(ctx context.Context, ref string) (task.Record, error) 
 	return task.Record{}, fmt.Errorf("task %q not found", ref)
 }
 
+func ambiguousActiveNameError(name string, matches, all []task.Record) error {
+	ids := task.ShortIDs(all)
+	shortList := make([]string, 0, len(matches))
+	for _, match := range matches {
+		id := ids[match.Spec.ID]
+		if id == "" {
+			id = string(match.Spec.ID)
+		}
+		shortList = append(shortList, id)
+	}
+	return fmt.Errorf("multiple active sessions named %q (%s); use the task ID", name, strings.Join(shortList, ", "))
+}
+
 func (m *Manager) Create(ctx context.Context, name string, argv []string, dir string, size task.Size, capture bool) (task.Record, error) {
 	return m.CreateWindow(ctx, name, "", argv, dir, size, capture)
 }
 
 func (m *Manager) CreateWindow(ctx context.Context, name, windowName string, argv []string, dir string, size task.Size, capture bool) (task.Record, error) {
+	r, _, err := m.createWindow(ctx, name, windowName, argv, dir, size, capture, false)
+	return r, err
+}
+
+func (m *Manager) CreateOrReuseWindow(ctx context.Context, name, windowName string, argv []string, dir string, size task.Size, capture bool) (task.Record, bool, error) {
+	return m.createWindow(ctx, name, windowName, argv, dir, size, capture, true)
+}
+
+func (m *Manager) createWindow(ctx context.Context, name, windowName string, argv []string, dir string, size task.Size, capture, reuse bool) (task.Record, bool, error) {
 	id, err := task.NewID()
 	if err != nil {
-		return task.Record{}, err
+		return task.Record{}, false, err
 	}
 	now := time.Now()
 	autoName := name == ""
+	autoGroup := ""
+	if !autoName && strings.HasSuffix(name, "/") {
+		autoName = true
+		autoGroup = strings.TrimRight(name, "/")
+	}
 	if autoName {
-		name = now.Local().Format("20060102-150405")
+		if autoGroup != "" {
+			name = autoGroup + "/session1"
+		} else {
+			name = "session1"
+		}
 	}
 	spec := task.Spec{SchemaVersion: 1, ID: id, Name: name, WindowName: windowName, Command: argv, Dir: dir, Size: size, CaptureInitial: capture, CreatedAt: now.UTC()}
 	if err := spec.Validate(); err != nil {
-		return task.Record{}, err
+		return task.Record{}, false, err
 	}
 	if err := size.Validate(); err != nil {
-		return task.Record{}, err
+		return task.Record{}, false, err
 	}
 	unlock, err := m.Store.Lock(ctx)
 	if err != nil {
-		return task.Record{}, err
+		return task.Record{}, false, err
 	}
 	defer unlock()
 	records, err := m.Store.List(ctx)
 	if err != nil {
-		return task.Record{}, err
+		return task.Record{}, false, err
 	}
-	for _, r := range records {
-		if activeRecord(r) && r.Spec.Name == name {
-			if autoName {
-				name = SuggestedName(records, name, "")
-				spec.Name = name
-				break
+	if autoName {
+		spec.Name = NextSessionName(records, autoGroup)
+		if err := spec.Validate(); err != nil {
+			return task.Record{}, false, err
+		}
+	} else if reuse {
+		var matches []task.Record
+		for _, r := range records {
+			if activeRecord(r) && r.Spec.Name == name {
+				matches = append(matches, r)
 			}
-			// Preserve the exact name match for new -A, even when the name
-			// is also the full ID or ID prefix of another task.
-			return r, &NameConflictError{Name: name, Suggestion: SuggestedName(records, name, "")}
+		}
+		if len(matches) == 1 {
+			return matches[0], true, nil
+		}
+		if len(matches) > 1 {
+			return task.Record{}, false, ambiguousActiveNameError(name, matches, records)
 		}
 	}
 	if err := m.Store.Create(ctx, spec); err != nil {
-		return task.Record{}, err
+		return task.Record{}, false, err
 	}
 	if err := m.launch(ctx, id); err != nil {
-		return task.Record{Spec: spec}, fmt.Errorf("task %s: %w (inspect with tdock show %s)", id, err, id)
+		return task.Record{Spec: spec}, false, fmt.Errorf("task %s: %w (inspect with tdock show %s)", id, err, id)
 	}
 	r, err := m.Store.Load(context.Background(), id)
-	return r, err
+	return r, false, err
 }
 
 func (m *Manager) launch(ctx context.Context, id task.ID) error {
@@ -313,15 +359,6 @@ func (m *Manager) Rename(ctx context.Context, ref, name string) error {
 	r, err := m.Resolve(ctx, ref)
 	if err != nil {
 		return err
-	}
-	records, err := m.Store.List(ctx)
-	if err != nil {
-		return err
-	}
-	for _, other := range records {
-		if activeRecord(other) && other.Spec.ID != r.Spec.ID && other.Spec.Name == name {
-			return &NameConflictError{Name: name, Suggestion: SuggestedName(records, name, r.Spec.ID)}
-		}
 	}
 	return m.Store.Rename(ctx, r.Spec.ID, name)
 }

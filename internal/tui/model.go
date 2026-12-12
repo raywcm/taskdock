@@ -31,7 +31,7 @@ const (
 	tabPluginStart
 )
 
-const baseSettingsCount = 9
+const baseSettingsCount = 8
 
 type Backend interface {
 	service.TaskList
@@ -1266,25 +1266,15 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			if k == "enter" {
 				name := strings.TrimSpace(m.input.Value())
-				kind, id := m.mode, m.target
+				kind := m.mode
 				if kind == "new" && strings.HasSuffix(name, "/") {
 					if prefix := strings.TrimRight(name, "/"); prefix != "" {
-						name = prefix + "/" + time.Now().Format("20060102-150405")
+						name = service.NextSessionName(m.tasks, prefix)
 					} else {
 						name = ""
 					}
 				}
-				if (kind == "new" && name == "") || (kind == "rename" && isTmuxID(id)) {
-					return m.submitName(kind, name)
-				}
-				m.busy = true
-				if kind == "new" {
-					id = ""
-				}
-				return m, func() tea.Msg {
-					suggestion, err := m.catalog.NameSuggestion(m.ctx, name, id)
-					return checkedName{kind: kind, name: name, suggested: suggestion, err: err}
-				}
+				return m.submitName(kind, name)
 			}
 		} else {
 			switch k {
@@ -1561,20 +1551,18 @@ func (m *model) adjustSetting(step int) {
 	case 0:
 		m.draft.Language = cycle(m.draft.Language, config.LanguageCodes(), step)
 	case 1:
-		m.draft.ColorMode = cycle(m.draft.ColorMode, config.ColorModes(), step)
-	case 2:
 		m.draft.RefreshSeconds = cycle(m.draft.RefreshSeconds, []int{1, 2, 5}, step)
-	case 3:
+	case 2:
 		m.draft.ShowResources = !m.draft.ShowResources
-	case 4:
+	case 3:
 		m.draft.ShowPreview = !m.draft.ShowPreview
-	case 5:
+	case 4:
 		m.draft.ShowTmux = !m.draft.ShowTmux
-	case 6:
+	case 5:
 		m.draft.SwitchLimitKB = cycle(m.draft.SwitchLimitKB, config.SwitchLimitOptions(), step)
-	case 7:
+	case 6:
 		m.draft.BurstLimitKB = cycle(m.draft.BurstLimitKB, config.BurstLimitOptions(), step)
-	case 8:
+	case 7:
 		m.draft.Mouse = !m.draft.Mouse
 	default:
 		idx := m.settingRow - baseSettingsCount
@@ -1755,14 +1743,10 @@ func (m model) moveTargetToGroup(group string) (tea.Model, tea.Cmd) {
 	}
 	if newName == m.targetName {
 		m.mode = ""
+		m.input.Blur()
 		return m, nil
 	}
-	id := m.target
-	m.busy = true
-	return m, func() tea.Msg {
-		suggestion, err := m.catalog.NameSuggestion(m.ctx, newName, id)
-		return checkedName{kind: "rename", name: newName, suggested: suggestion, err: err}
-	}
+	return m.submitName("rename", newName)
 }
 
 func (m model) newSessionDefaults() (prefix, dir string) {

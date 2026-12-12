@@ -349,12 +349,19 @@ func NewRoot() *cobra.Command {
 		if interactive {
 			size = terminal.CurrentSize(input)
 		}
-		r, err := m.CreateWindow(cmd.Context(), name, windowName, args, cwd, size, interactive && !detached && !newJSON)
+		var (
+			r      task.Record
+			reused bool
+		)
+		if reuse {
+			r, reused, err = m.CreateOrReuseWindow(cmd.Context(), name, windowName, args, cwd, size, interactive && !detached && !newJSON)
+		} else {
+			r, err = m.CreateWindow(cmd.Context(), name, windowName, args, cwd, size, interactive && !detached && !newJSON)
+		}
 		if err != nil {
-			var collision *service.NameConflictError
-			if !reuse || !errors.As(err, &collision) {
-				return err
-			}
+			return err
+		}
+		if reused {
 			r = m.Observe(cmd.Context(), r)
 			if r.Health != "online" || r.Runtime == nil || r.Runtime.State != task.Running {
 				return errors.New("session is not running; use another name or inspect its logs")

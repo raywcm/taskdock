@@ -172,11 +172,7 @@ func tmuxWindowToRecord(s service.TmuxSession, w service.TmuxWindow) task.Record
 	if w.Command != "" || w.AgentTitle != "" {
 		res = &task.Resources{ForegroundCommand: w.Command, AgentTitle: w.AgentTitle}
 	}
-	winLabel := w.Name
-	if w.AgentTitle != "" {
-		winLabel = w.AgentTitle
-	}
-	name := fmt.Sprintf("%d:%s", w.Index, winLabel)
+	name := formatDisplayTitle(fmt.Sprintf("%d:%s", w.Index, w.Name), w.AgentTitle)
 	return task.Record{
 		Spec: task.Spec{
 			SchemaVersion: 1,
@@ -434,7 +430,7 @@ func (m model) searchEntries() []sessionEntry {
 					kind:       entryTmuxWindow,
 					id:         wRec.Spec.ID,
 					record:     wRec,
-					label:      s.Name + "/" + wRec.Spec.Name,
+					label:      formatDisplayTitle(fmt.Sprintf("%s/%d:%s", s.Name, w.Index, w.Name), w.AgentTitle),
 					tmuxTarget: fmt.Sprintf("%s:%d", s.Name, w.Index),
 					tmuxRename: w.Name,
 				})

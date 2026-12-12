@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -151,10 +152,14 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 
 	locale := i18n.New(preferences.Language)
 	specForIdentity := record.Spec
-	if record.Resources != nil && record.Resources.AgentTitle != "" {
-		specForIdentity.Name = record.Resources.AgentTitle
-	} else if r.Title != "" {
-		specForIdentity.Name = r.Title
+	dynamicTitle := ""
+	if record.Resources != nil && strings.TrimSpace(record.Resources.AgentTitle) != "" {
+		dynamicTitle = strings.TrimSpace(record.Resources.AgentTitle)
+	} else if strings.TrimSpace(r.Title) != "" {
+		dynamicTitle = strings.TrimSpace(r.Title)
+	}
+	if dynamicTitle != "" && dynamicTitle != specForIdentity.Name {
+		specForIdentity.Name = "[" + specForIdentity.Name + "] " + dynamicTitle
 	}
 	identity := newIdentity(specForIdentity, locale, size, options.NoEscape)
 	readOnly := session.Welcome.AttachMode == protocol.AttachReadOnly

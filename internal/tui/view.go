@@ -163,12 +163,24 @@ func (m model) hasActiveSession() bool {
 	return false
 }
 
+func formatDisplayTitle(base, dynamic string) string {
+	base = strings.TrimSpace(base)
+	dynamic = strings.TrimSpace(dynamic)
+	if dynamic == "" || dynamic == base {
+		return base
+	}
+	if base == "" {
+		return dynamic
+	}
+	return "[" + base + "] " + dynamic
+}
+
 func sessionDisplayName(r task.Record, fallback string) string {
 	if r.Resources != nil && strings.TrimSpace(r.Resources.AgentTitle) != "" {
-		return r.Resources.AgentTitle
+		return formatDisplayTitle(fallback, r.Resources.AgentTitle)
 	}
 	if r.Runtime != nil && strings.TrimSpace(r.Runtime.Title) != "" {
-		return r.Runtime.Title
+		return formatDisplayTitle(fallback, r.Runtime.Title)
 	}
 	return fallback
 }
@@ -535,7 +547,6 @@ func (m model) settingsView(width int) []string {
 	options := make([][2]string, 0, m.settingsCount())
 	options = append(options,
 		[2]string{t("language"), language},
-		[2]string{t("color_mode"), t(m.draft.ColorMode)},
 		[2]string{t("interval"), m.retentionLabel(int64(m.draft.RefreshSeconds))},
 		[2]string{t("resources"), onOff(m.draft.ShowResources)},
 		[2]string{t("show_preview"), onOff(m.draft.ShowPreview)},

@@ -49,6 +49,33 @@ func SuggestedName(records []task.Record, name string, exclude task.ID) string {
 		}
 	}
 }
+// NextSessionName returns the lowest unused "sessionN" (or "<group>/sessionN"
+// when groupPrefix is non-empty) among active records.
+func NextSessionName(records []task.Record, groupPrefix string) string {
+	used := make(map[string]bool, len(records))
+	for _, r := range records {
+		if activeRecord(r) {
+			used[r.Spec.Name] = true
+		}
+	}
+	prefix := "session"
+	if groupPrefix != "" {
+		prefix = groupPrefix + "/session"
+	}
+	for n := 1; ; n++ {
+		suffix := strconv.Itoa(n)
+		p := prefix
+		for len(p)+len(suffix) > 128 {
+			_, size := utf8.DecodeLastRuneInString(p)
+			p = p[:len(p)-size]
+		}
+		candidate := p + suffix
+		if !used[candidate] {
+			return candidate
+		}
+	}
+}
+
 func (m *Manager) NameSuggestion(ctx context.Context, name string, exclude task.ID) (string, error) {
 	records, err := m.Store.List(ctx)
 	if err != nil {

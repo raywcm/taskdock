@@ -56,6 +56,62 @@ func splitSessionGroup(name string) (group, sub string, ok bool) {
 	return before, after, true
 }
 
+// isGroupHeader reports whether an entry is a collapsible group header
+// (either a TaskDock group or a multi-window tmux session header).
+func isGroupHeader(e sessionEntry) bool {
+	return e.kind == entryGroup || (e.kind == entryTmuxSession && e.hasChildren)
+}
+
+// groupMembers returns all visible child sessions belonging to a group header,
+// regardless of whether the group is currently expanded or collapsed.
+func (m model) groupMembers(e sessionEntry) []sessionEntry {
+	switch e.kind {
+	case entryGroup:
+		var members []sessionEntry
+		for _, r := range m.tasks {
+			if !m.visibleRunning(r) {
+				continue
+			}
+			if g, sub, ok := splitSessionGroup(r.Spec.Name); ok && g == e.label {
+				members = append(members, sessionEntry{
+					kind:   entryTask,
+					id:     r.Spec.ID,
+					record: r,
+					label:  sessionDisplayName(r, sub),
+				})
+			}
+		}
+		return members
+	case entryTmuxSession:
+		if !e.hasChildren {
+			return nil
+		}
+		for _, s := range m.tmuxSessions {
+			if s.Name != e.tmuxTarget {
+				continue
+			}
+			var members []sessionEntry
+			for _, w := range s.WindowList {
+				wid := task.ID(fmt.Sprintf("%s%s:%d", tmuxIDPrefix, s.Name, w.Index))
+				if m.isStopping(wid) || m.isOptimisticallyStopped(wid) {
+					continue
+				}
+				wRec := tmuxWindowToRecord(s, w)
+				members = append(members, sessionEntry{
+					kind:       entryTmuxWindow,
+					id:         wRec.Spec.ID,
+					record:     wRec,
+					label:      wRec.Spec.Name,
+					tmuxTarget: fmt.Sprintf("%s:%d", s.Name, w.Index),
+					tmuxRename: w.Name,
+				})
+			}
+			return members
+		}
+	}
+	return nil
+}
+
 func tmuxToRecord(s service.TmuxSession) task.Record {
 	cmd := []string{"tmux"}
 	if s.Command != "" {

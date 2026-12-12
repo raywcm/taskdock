@@ -43,7 +43,18 @@ type TmuxSession struct {
 	WindowList []TmuxWindow
 }
 
-const tmuxQueryTimeout = 400 * time.Millisecond
+const tmuxQueryTimeout = 1500 * time.Millisecond
+
+func isTmuxEmptyError(out []byte, err error) bool {
+	if errors.Is(err, exec.ErrNotFound) {
+		return true
+	}
+	msg := strings.ToLower(strings.TrimSpace(string(out)))
+	return strings.Contains(msg, "no server running") ||
+		strings.Contains(msg, "no sessions") ||
+		strings.Contains(msg, "error connecting to") ||
+		strings.Contains(msg, "failed to connect to server")
+}
 
 func parseTmuxSessions(raw string) []TmuxSession {
 	raw = strings.TrimRight(raw, "\r\n")
@@ -157,28 +168,40 @@ func parseTmuxWindows(raw string) map[string][]TmuxWindow {
 	return bySession
 }
 
-func (m *Manager) ListTmuxSessions(ctx context.Context) []TmuxSession {
+func (m *Manager) ListTmuxSessions(ctx context.Context) ([]TmuxSession, error) {
 	if _, err := exec.LookPath("tmux"); err != nil {
-		return nil
+		return nil, nil
 	}
 	qctx, cancel := context.WithTimeout(ctx, tmuxQueryTimeout)
-	defer cancel()
 	sessFmt := "#{session_id}\t#{session_name}\t#{session_created}\t#{session_windows}\t#{session_attached}\t#{session_activity}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_pid}\t#{pane_title}"
-	out, err := exec.CommandContext(qctx, "tmux", "list-sessions", "-F", sessFmt).Output()
+	out, err := exec.CommandContext(qctx, "tmux", "list-sessions", "-F", sessFmt).CombinedOutput()
+	cancel()
 	if err != nil {
-		return nil
+		if isTmuxEmptyError(out, err) {
+			return nil, nil
+		}
+		return nil, err
 	}
 	sessions := parseTmuxSessions(string(out))
 	if len(sessions) == 0 {
-		return nil
+		return nil, nil
 	}
+	wctx, wcancel := context.WithTimeout(ctx, tmuxQueryTimeout)
 	winFmt := "#{session_name}\t#{window_index}\t#{window_name}\t#{window_active}\t#{pane_current_command}\t#{pane_current_path}\t#{window_activity}\t#{pane_pid}\t#{pane_title}"
-	if wout, werr := exec.CommandContext(qctx, "tmux", "list-windows", "-a", "-F", winFmt).Output(); werr == nil {
-		bySession := parseTmuxWindows(string(wout))
-		for i := range sessions {
-			if wins := bySession[sessions[i].Name]; len(wins) > 0 {
-				sessions[i].WindowList = wins
-				sessions[i].Windows = len(wins)
+	wout, werr := exec.CommandContext(wctx, "tmux", "list-windows", "-a", "-F", winFmt).Output()
+	wcancel()
+	if werr != nil {
+		return nil, werr
+	}
+	bySession := parseTmuxWindows(string(wout))
+	for i := range sessions {
+		if wins := bySession[sessions[i].Name]; len(wins) > 0 {
+			sessions[i].WindowList = wins
+			sessions[i].Windows = len(wins)
+			for _, w := range wins {
+				if w.ActivityAt.After(sessions[i].ActivityAt) {
+					sessions[i].ActivityAt = w.ActivityAt
+				}
 			}
 		}
 	}
@@ -216,7 +239,7 @@ func (m *Manager) ListTmuxSessions(ctx context.Context) []TmuxSession {
 			sessions[i].AgentTitle = title
 		}
 	}
-	return sessions
+	return sessions, nil
 }
 
 func captureTmuxPreview(ctx context.Context, target string, maxLines int) ([]string, error) {

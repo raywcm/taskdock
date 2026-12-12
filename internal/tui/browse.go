@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"sync"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/raywcm/taskdock/internal/protocol"
 	"github.com/raywcm/taskdock/internal/task"
@@ -18,6 +20,8 @@ const (
 	previewHistoryLines   = 200
 	minPreviewHeight      = 20
 	minPreviewWidth       = 36
+	maxGroupPreviewSubs   = 8
+	minGroupTileWidth     = 28
 )
 
 type previewInit struct{}
@@ -42,6 +46,18 @@ type previewFrame struct {
 	ok    bool
 }
 
+type groupPreviewMsg struct {
+	id    task.ID
+	frame protocol.PreviewMessage
+}
+
+type groupPreviewFrame struct {
+	gen   uint64
+	id    task.ID
+	frame protocol.PreviewMessage
+	ok    bool
+}
+
 // previewVisible reports whether the Sessions tab should display the lower
 // golden-ratio read-only preview pane. Automatically disables on short or
 // narrow terminals (such as split panes or portrait mobile SSH screens).
@@ -59,8 +75,11 @@ func (m model) browseHeights() (listHeight, previewContent int) {
 	if m.height < minPreviewHeight || m.width < minPreviewWidth {
 		return max(1, m.height-5), 0
 	}
-	const topChrome = 5    // header, blank, tabs, rule, column header
-	const bottomChrome = 1 // status
+	const topChrome = 5 // header, blank, tabs, rule, column header
+	bottomChrome := 0
+	if m.hasStatus() {
+		bottomChrome = 1
+	}
 	avail := m.height - topChrome - bottomChrome
 	if avail < 5 {
 		return max(1, avail), 0
@@ -83,6 +102,8 @@ func (m *model) stopPreview() {
 		m.previewCancel = nil
 	}
 	m.previewCh = nil
+	m.previewGroupCh = nil
+	m.previewGroupSig = ""
 	m.previewID = ""
 	m.previewRows = 0
 	m.previewOffset = 0
@@ -129,6 +150,88 @@ func waitPreview(gen uint64, id task.ID, ch <-chan protocol.PreviewMessage) tea.
 	}
 }
 
+func waitGroupPreview(gen uint64, ch <-chan groupPreviewMsg) tea.Cmd {
+	if ch == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		msg, ok := <-ch
+		return groupPreviewFrame{gen: gen, id: msg.id, frame: msg.frame, ok: ok}
+	}
+}
+
+func (m *model) beginGroupPreviewStream(members []sessionEntry, rows int) tea.Cmd {
+	if m.previewCancel != nil {
+		m.previewCancel()
+	}
+	baseCtx := m.ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	pctx, cancel := context.WithCancel(baseCtx)
+	m.previewCancel = cancel
+	gen := m.previewGen
+	catalog := m.catalog
+	limit := min(len(members), maxGroupPreviewSubs)
+	out := make(chan groupPreviewMsg, max(8, limit*2))
+	m.previewGroupCh = out
+
+	var wg sync.WaitGroup
+	for i := 0; i < limit; i++ {
+		r := members[i].record
+		if !active(r) || r.Runtime == nil {
+			continue
+		}
+		wg.Add(1)
+		go func(rec task.Record) {
+			defer wg.Done()
+			var (
+				ch  <-chan protocol.PreviewMessage
+				err error
+			)
+			if isTmuxRecord(rec) {
+				ch, err = catalog.SubscribeTmuxPreview(pctx, tmuxRecordName(rec), rows)
+			} else {
+				ch, err = catalog.SubscribePreview(pctx, rec, rows)
+			}
+			if err != nil || ch == nil {
+				return
+			}
+			for {
+				select {
+				case <-pctx.Done():
+					return
+				case frame, ok := <-ch:
+					if !ok {
+						return
+					}
+					select {
+					case out <- groupPreviewMsg{id: rec.Spec.ID, frame: frame}:
+					case <-pctx.Done():
+						return
+					}
+				}
+			}
+		}(r)
+	}
+	go func() {
+		wg.Wait()
+		close(out)
+	}()
+	return waitGroupPreview(gen, out)
+}
+
+func groupMemberSignature(members []sessionEntry) string {
+	var b strings.Builder
+	for i, m := range members {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(string(m.id))
+	}
+	return b.String()
+}
+
 func (m *model) reconcilePreview(prev model) tea.Cmd {
 	if !m.previewStartedOnce || m.quitting || m.tab != tabRunning || m.mode != "" || !m.previewVisible() {
 		if m.previewCancel != nil || m.previewID != "" {
@@ -144,11 +247,41 @@ func (m *model) reconcilePreview(prev model) tea.Cmd {
 		return nil
 	}
 	e, ok := m.currentEntry()
-	if !ok || e.kind == entryGroup {
+	if !ok {
 		if m.previewCancel != nil || m.previewID != "" {
 			m.stopPreview()
 		}
 		return nil
+	}
+	if isGroupHeader(e) {
+		members := m.groupMembers(e)
+		if len(members) == 0 {
+			if m.previewCancel != nil || m.previewID != "" {
+				m.stopPreview()
+			}
+			return nil
+		}
+		sig := groupMemberSignature(members)
+		if m.previewID == e.id && m.previewGroupSig == sig && m.previewCancel != nil {
+			return nil
+		}
+		if m.previewCancel != nil {
+			m.previewCancel()
+			m.previewCancel = nil
+		}
+		m.previewCh = nil
+		m.previewGroupCh = nil
+		m.previewGen++
+		if m.previewID != e.id {
+			m.previewOffset = 0
+		}
+		m.previewID = e.id
+		m.previewGroupSig = sig
+		m.previewRows = previewHistoryLines
+		m.previewErr = nil
+		m.previewPending = false
+		m.previewLoading = false
+		return m.beginGroupPreviewStream(members, 40)
 	}
 	r := e.record
 	if !active(r) || r.Runtime == nil {
@@ -167,6 +300,8 @@ func (m *model) reconcilePreview(prev model) tea.Cmd {
 		m.previewCancel = nil
 	}
 	m.previewCh = nil
+	m.previewGroupCh = nil
+	m.previewGroupSig = ""
 	m.previewGen++
 	if m.previewID != r.Spec.ID {
 		m.previewOffset = 0
@@ -192,6 +327,15 @@ func (m model) effectivePreviewOffset(height int) int {
 	if m.previewOffset <= 0 || height <= 0 {
 		return 0
 	}
+	if e, ok := m.currentEntry(); ok && isGroupHeader(e) {
+		members := m.groupMembers(e)
+		if len(members) == 0 {
+			return 0
+		}
+		all := m.groupPreviewLines(max(1, m.width), height, members)
+		maxOffset := max(0, len(all)-height)
+		return min(m.previewOffset, maxOffset)
+	}
 	r, ok := m.current()
 	if !ok {
 		return 0
@@ -208,11 +352,15 @@ func (m *model) scrollPreview(delta int) {
 	if previewContent <= 0 {
 		return
 	}
-	r, ok := m.current()
-	if !ok {
+	maxOffset := 0
+	if e, ok := m.currentEntry(); ok && isGroupHeader(e) {
+		all := m.groupPreviewLines(max(1, m.width), previewContent, m.groupMembers(e))
+		maxOffset = max(0, len(all)-previewContent)
+	} else if r, ok := m.current(); ok {
+		maxOffset = max(0, len(m.previewLines[r.Spec.ID])-previewContent)
+	} else {
 		return
 	}
-	maxOffset := max(0, len(m.previewLines[r.Spec.ID])-previewContent)
 	next := m.previewOffset + delta
 	if next < 0 {
 		next = 0
@@ -284,26 +432,58 @@ func (m model) sessionsWithPreview(width int) []string {
 		lines = append(lines, m.previewDivider(width, previewContent))
 		lines = append(lines, m.previewBody(width, previewContent)...)
 	}
-	lines = append(lines, m.status(width))
+	if m.hasStatus() {
+		lines = append(lines, m.status(width))
+	}
 	return lines
+}
+
+func renderPreviewBar(width int, left, right string, p palette) string {
+	line := p.accent
+	title := p.accent.Bold(true)
+	if width <= 6 {
+		return line.Render(strings.Repeat("━", width))
+	}
+	const prefix = "━━"
+	const suffix = "━━"
+	leftLabel := " " + left + " "
+	if right == "" {
+		leftLabel = ansi.Truncate(leftLabel, max(1, width-4), "…")
+		trail := max(0, width-2-ansi.StringWidth(leftLabel))
+		return line.Render(prefix) + title.Render(leftLabel) + line.Render(strings.Repeat("━", trail))
+	}
+	rightLabel := " " + right + " "
+	lw := ansi.StringWidth(leftLabel)
+	rw := ansi.StringWidth(rightLabel)
+	if 2+lw+2+rw+2 <= width {
+		mid := width - 2 - lw - rw - 2
+		return line.Render(prefix) + title.Render(leftLabel) + line.Render(strings.Repeat("━", mid)) + p.muted.Render(rightLabel) + line.Render(suffix)
+	}
+	combined := ansi.Truncate(" "+left+" · "+right+" ", max(1, width-4), "…")
+	trail := max(0, width-2-ansi.StringWidth(combined))
+	return line.Render(prefix) + title.Render(combined) + line.Render(strings.Repeat("━", trail))
 }
 
 func (m model) previewDivider(width, previewHeight int) string {
 	p := m.palette()
 	e, ok := m.currentEntry()
 	if !ok {
-		return p.rule(width)
+		return p.accent.Render(strings.Repeat("━", width))
 	}
-	if e.kind == entryGroup {
-		label := fmt.Sprintf(" %s (%d) ", safe(e.label), e.childCount)
-		prefix := "━━"
-		maxLabel := max(0, width-ansi.StringWidth(prefix)-2)
-		if maxLabel <= 0 {
-			return p.rule(width)
+	if isGroupHeader(e) {
+		icon := "▾"
+		if e.collapsed {
+			icon = "▸"
 		}
-		label = ansi.Truncate(label, maxLabel, "…")
-		trail := max(0, width-ansi.StringWidth(prefix)-ansi.StringWidth(label))
-		return p.accent.Render(prefix) + p.muted.Render(label+strings.Repeat("━", trail))
+		if e.kind == entryTmuxSession {
+			icon += " ◇"
+		}
+		left := fmt.Sprintf("%s %s (%d)", icon, safe(e.label), e.childCount)
+		right := ""
+		if offset := m.effectivePreviewOffset(previewHeight); offset > 0 {
+			right = fmt.Sprintf("↑%d", offset)
+		}
+		return renderPreviewBar(width, left, right, p)
 	}
 	r := e.record
 	title := safe(sessionDisplayName(r, r.Spec.Name))
@@ -314,39 +494,235 @@ func (m model) previewDivider(width, previewHeight int) string {
 		}
 		title = safe(e.tmuxTarget) + " (" + safe(winTitle) + ")"
 	}
-	parts := []string{m.statusIcon(r) + " " + title}
+	left := m.statusIcon(r) + " " + title
+	var meta []string
 	if offset := m.effectivePreviewOffset(previewHeight); offset > 0 {
-		parts = append(parts, fmt.Sprintf("↑%d", offset))
+		meta = append(meta, fmt.Sprintf("↑%d", offset))
 	}
 	if cmd := sessionCommand(r); cmd != "" && cmd != "—" {
-		parts = append(parts, cmd)
+		meta = append(meta, cmd)
 	}
 	if dir := sessionDir(r); dir != "" {
-		parts = append(parts, displayPath(dir))
+		meta = append(meta, displayPath(dir))
 	}
-	parts = append(parts, m.entryID(e), duration(elapsed(r, m.now)))
+	meta = append(meta, m.entryID(e), duration(elapsed(r, m.now)))
 	if !isTmuxRecord(r) && r.Resources != nil {
 		if r.Resources.CPUAvailable {
-			parts = append(parts, fmt.Sprintf("%.1f%%", r.Resources.CPUPercent))
+			meta = append(meta, fmt.Sprintf("%.1f%%", r.Resources.CPUPercent))
 		}
-		parts = append(parts, memory(r.Resources.MemoryBytes))
+		meta = append(meta, memory(r.Resources.MemoryBytes))
 	}
-	label := " " + strings.Join(parts, " · ") + " "
-	prefix := "━━"
-	maxLabel := max(0, width-ansi.StringWidth(prefix)-2)
-	if maxLabel <= 0 {
-		return p.rule(width)
+	return renderPreviewBar(width, left, strings.Join(meta, " · "), p)
+}
+
+func (m model) groupGridLayout(width, height, count int) (cols, rows, tileH int, colWidths []int) {
+	if count <= 0 {
+		return 1, 0, 0, nil
 	}
-	label = ansi.Truncate(label, maxLabel, "…")
-	trail := max(0, width-ansi.StringWidth(prefix)-ansi.StringWidth(label))
-	return p.accent.Render(prefix) + p.muted.Render(label+strings.Repeat("━", trail))
+	maxCols := max(1, (width+1)/(minGroupTileWidth+1))
+	cols = min(count, min(maxCols, 4))
+	rows = (count + cols - 1) / cols
+	// Balance columns across rows (e.g., 5 items -> 3+2 instead of 4+1).
+	if rows > 1 {
+		cols = (count + rows - 1) / rows
+	}
+	availW := max(cols, width-(cols-1))
+	baseW := availW / cols
+	remW := availW % cols
+	colWidths = make([]int, cols)
+	for i := 0; i < cols; i++ {
+		colWidths[i] = baseW
+		if i < remW {
+			colWidths[i]++
+		}
+	}
+	// Each rounded card needs at least 4 lines (top border + 2 content lines + bottom border).
+	tileH = height / max(1, rows)
+	if tileH < 4 {
+		tileH = 4
+	}
+	return cols, rows, tileH, colWidths
+}
+
+func trimTrailingBlankLines(lines []string) []string {
+	end := len(lines)
+	for end > 0 && strings.TrimSpace(ansi.Strip(lines[end-1])) == "" {
+		end--
+	}
+	return lines[:end]
+}
+
+func (m model) renderGroupTile(member sessionEntry, width, height int) []string {
+	t, p := m.locale().Text, m.palette()
+	out := make([]string, 0, height)
+	r := member.record
+	act := m.sessionActivity(r)
+	isHot := act == "active" || act == "alert"
+	borderStyle := p.muted
+	titleStyle := lipgloss.NewStyle().Bold(true)
+	if isHot {
+		borderStyle = p.accent
+		titleStyle = p.accent.Bold(true)
+	}
+
+	title := m.statusIcon(r) + " " + safe(member.label)
+	if cmd := sessionCommand(r); cmd != "" && cmd != "—" && ansi.StringWidth(title)+len(cmd)+9 <= width {
+		title += " · " + cmd
+	}
+
+	if width < 8 || height < 2 {
+		out = append(out, titleStyle.Render(fit(ansi.Truncate(title, width, "…"), width)))
+		for len(out) < height {
+			out = append(out, strings.Repeat(" ", width))
+		}
+		return out
+	}
+
+	// Top rounded border with embedded title: ╭─ <title> ───╮
+	maxTitleW := max(1, width-6)
+	truncTitle := ansi.Truncate(title, maxTitleW, "…")
+	tw := ansi.StringWidth(truncTitle)
+	dashes := max(1, width-5-tw)
+	top := borderStyle.Render("╭─ ") + titleStyle.Render(truncTitle) + borderStyle.Render(" "+strings.Repeat("─", dashes)+"╮")
+	out = append(out, top)
+
+	innerW := width - 4
+	bodyH := max(0, height-2)
+	leftEdge := borderStyle.Render("│") + " "
+	rightEdge := " " + borderStyle.Render("│")
+	if bodyH > 0 {
+		cached := trimTrailingBlankLines(m.previewLines[member.id])
+		if len(cached) == 0 {
+			msg := t("preview_loading")
+			if _, known := m.previewLines[member.id]; known {
+				msg = t("preview_empty")
+			}
+			out = append(out, leftEdge+p.muted.Render(fit(ansi.Truncate(msg, innerW, "…"), innerW))+rightEdge)
+		} else {
+			start := max(0, len(cached)-bodyH)
+			for _, line := range cached[start:] {
+				out = append(out, leftEdge+fit(sanitizePreviewLine(line, innerW), innerW)+rightEdge)
+			}
+		}
+		emptyRow := leftEdge + strings.Repeat(" ", innerW) + rightEdge
+		for len(out) < height-1 {
+			out = append(out, emptyRow)
+		}
+	}
+
+	bottom := borderStyle.Render("╰" + strings.Repeat("─", width-2) + "╯")
+	out = append(out, bottom)
+	return out
+}
+
+func (m model) groupPreviewLines(width, height int, members []sessionEntry) []string {
+	if len(members) == 0 || height <= 0 {
+		return nil
+	}
+	cols, rows, tileH, colWidths := m.groupGridLayout(width, height, len(members))
+	var all []string
+	for rowIdx := 0; rowIdx < rows; rowIdx++ {
+		rowH := tileH
+		if rowIdx == rows-1 && len(all)+rowH < height {
+			rowH = height - len(all)
+		}
+		tiles := make([][]string, cols)
+		for c := 0; c < cols; c++ {
+			idx := rowIdx*cols + c
+			if idx < len(members) {
+				tiles[c] = m.renderGroupTile(members[idx], colWidths[c], rowH)
+			} else {
+				blank := make([]string, rowH)
+				for y := range blank {
+					blank[y] = strings.Repeat(" ", colWidths[c])
+				}
+				tiles[c] = blank
+			}
+		}
+		for y := 0; y < rowH; y++ {
+			var b strings.Builder
+			for c := 0; c < cols; c++ {
+				if c > 0 {
+					b.WriteByte(' ')
+				}
+				b.WriteString(tiles[c][y])
+			}
+			all = append(all, b.String())
+		}
+	}
+	return all
+}
+
+func (m model) groupMemberAtPreview(width, height, relX, relY int, members []sessionEntry) (sessionEntry, bool) {
+	if len(members) == 0 || relX < 0 || relY < 0 || relY >= height {
+		return sessionEntry{}, false
+	}
+	cols, rows, tileH, colWidths := m.groupGridLayout(width, height, len(members))
+	all := m.groupPreviewLines(width, height, members)
+	offset := m.effectivePreviewOffset(height)
+	end := max(0, len(all)-offset)
+	start := max(0, end-height)
+	absY := start + relY
+
+	// Find grid row from absY.
+	rowIdx := -1
+	curY := 0
+	for r := 0; r < rows; r++ {
+		rowH := tileH
+		if r == rows-1 && curY+rowH < height {
+			rowH = height - curY
+		}
+		if absY >= curY && absY < curY+rowH {
+			rowIdx = r
+			break
+		}
+		curY += rowH
+	}
+	if rowIdx < 0 {
+		return sessionEntry{}, false
+	}
+	// Find grid col from relX.
+	colIdx := -1
+	curX := 0
+	for c := 0; c < cols; c++ {
+		if c > 0 {
+			if relX == curX {
+				return sessionEntry{}, false // clicked gap between cards
+			}
+			curX++
+		}
+		if relX >= curX && relX < curX+colWidths[c] {
+			colIdx = c
+			break
+		}
+		curX += colWidths[c]
+	}
+	if colIdx < 0 {
+		return sessionEntry{}, false
+	}
+	idx := rowIdx*cols + colIdx
+	if idx < 0 || idx >= len(members) {
+		return sessionEntry{}, false
+	}
+	return members[idx], true
 }
 
 func (m model) previewBody(width, height int) []string {
 	t, p := m.locale().Text, m.palette()
 	out := make([]string, 0, height)
 	e, ok := m.currentEntry()
-	if !ok || e.kind == entryGroup {
+	if !ok {
+		for len(out) < height {
+			out = append(out, "")
+		}
+		return out
+	}
+	if isGroupHeader(e) {
+		all := m.groupPreviewLines(width, height, m.groupMembers(e))
+		offset := m.effectivePreviewOffset(height)
+		end := max(0, len(all)-offset)
+		start := max(0, end-height)
+		out = append(out, all[start:end]...)
 		for len(out) < height {
 			out = append(out, "")
 		}

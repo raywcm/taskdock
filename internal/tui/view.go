@@ -104,10 +104,8 @@ func (m model) tabs(width int) string {
 }
 
 const (
-	activeOutputWindow = 2500 * time.Millisecond
-	// Pure-CPU threshold when there has been no recent PTY output; tuned above
-	// typical idle Node/agent heartbeat jitter (~1-2%).
-	activeCPUThreshold = 3.0
+	activeOutputWindow     = 4 * time.Second
+	tmuxActiveOutputWindow = 5 * time.Second
 )
 
 var brailleSpinner = [...]string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
@@ -122,10 +120,22 @@ func (m model) sessionActivity(r task.Record) string {
 	if r.Runtime != nil && r.Runtime.AlertAt != nil {
 		return "alert"
 	}
-	if r.Runtime != nil && r.Runtime.LastOutputAt != nil && m.now.Sub(*r.Runtime.LastOutputAt) <= activeOutputWindow {
-		return "active"
+	ref := m.tasksAt
+	if isTmuxRecord(r) {
+		ref = m.tmuxAt
 	}
-	if r.Resources != nil && r.Resources.CPUAvailable && r.Resources.CPUPercent > activeCPUThreshold {
+	if ref.IsZero() {
+		ref = m.lastLoad
+	}
+	if ref.IsZero() {
+		ref = m.now
+	}
+	refresh := time.Duration(max(1, m.settings.RefreshSeconds)) * time.Second
+	window := max(activeOutputWindow, refresh+2*time.Second)
+	if isTmuxRecord(r) {
+		window = max(tmuxActiveOutputWindow, refresh+3*time.Second)
+	}
+	if r.Runtime != nil && r.Runtime.LastOutputAt != nil && ref.Sub(*r.Runtime.LastOutputAt) <= window {
 		return "active"
 	}
 	return "idle"
@@ -361,6 +371,8 @@ func (m model) helpLine(width int) string {
 		hint, compact = t("search_hint"), "↑↓ Enter Esc"
 	case m.mode == "connect":
 		hint, compact = t("connection_hint"), "↑↓ Enter Esc"
+	case m.mode == "group":
+		hint, compact = t("group_picker_hint"), "↑↓ Enter Esc"
 	case m.mode == "new" || m.mode == "rename":
 		hint, compact = t("edit_hint"), "Enter Esc"
 	case m.hasDialog():
@@ -432,6 +444,10 @@ func (m model) detail(width int) string {
 	}
 	return ansi.Truncate(line, width, "…")
 }
+func (m model) hasStatus() bool {
+	return m.loadErr != nil || m.err != nil || m.busy || m.message != "" ||
+		(m.mode == "settings" && !m.draft.Equal(m.settings)) || len(m.stopping) > 0
+}
 func (m model) status(width int) string {
 	err := m.loadErr
 	if err == nil {
@@ -460,7 +476,10 @@ func (m model) status(width int) string {
 }
 func (m model) footer(width int) []string {
 	p := m.palette()
-	lines := []string{"", p.muted.Render(m.detail(width)), m.status(width)}
+	lines := []string{"", p.muted.Render(m.detail(width))}
+	if m.hasStatus() {
+		lines = append(lines, m.status(width))
+	}
 	return lines
 }
 func (m model) retentionLabel(seconds int64) string {

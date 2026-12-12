@@ -667,11 +667,11 @@ def check_browse_live_preview_without_resize(h):
     pid, fd = h.spawn_tty(size=(40, 100))
     term = Terminal(100, 40)
     try:
-        wait_view(fd, term, lambda s: "browse-live" in s and bool(re.search(r"━━ [●⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] browse-live · ", s)) and "BROWSE-INIT-1" in s)
+        wait_view(fd, term, lambda s: "browse-live" in s and bool(re.search(r"━━ [●⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] browse-live [━·]", s)) and "BROWSE-INIT-1" in s)
         assert "read-only" not in "\n".join(term.display)
 
         # Verify Sessions uses golden-ratio lower split (divider sits near row ~18 of 40).
-        div_row = next(i for i, line in enumerate(term.display) if re.search(r"━━ [●⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] browse-live · ", line))
+        div_row = next(i for i, line in enumerate(term.display) if re.search(r"━━ [●⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] browse-live [━·]", line))
         assert 14 <= div_row <= 22, f"unexpected golden-ratio divider row {div_row} in 40-row terminal"
 
         # Trigger new PTY output while staying on Sessions: live push appears immediately without resizing PTY.
@@ -720,8 +720,8 @@ def check_plugin_tab_live_preview_and_handoff(h):
         term = Terminal(100, 30)
         wait_view(fd, term, lambda s: "Sessions" in s and "Monitor" in s and "Settings" in s)
         os.write(fd, b"\x1b[C")  # Sessions -> Monitor (plugin)
-        # Viewport height is 30 - 5 = 25, width = 100 (full-width, zero padding).
-        wait_view(fd, term, lambda s: "› Monitor" in s and "PLUGIN-OK 100x25" in s, timeout=5)
+        # Viewport height is 30 - 4 = 26 (no wasted empty status row), width = 100.
+        wait_view(fd, term, lambda s: "› Monitor" in s and "PLUGIN-OK 100x26" in s, timeout=5)
         # Enter enables in-place control; keys go straight to the plugin; Esc exits control without restarting.
         os.write(fd, b"\r")
         wait_view(fd, term, lambda s: "Controlling plugin" in s, timeout=3)
@@ -785,13 +785,13 @@ def check_auto_name_alert_preview_scroll_and_plugin_cli(h):
         wait_view(
             fd,
             term,
-            lambda s: "★ bell-scroll" in s and "Command" in s and "━━ ★ bell-scroll · " in s and "SCROLL-LINE-40" in s,
+            lambda s: "★ bell-scroll" in s and "Command" in s and bool(re.search(r"━━ ★ bell-scroll [━·]", s)) and "SCROLL-LINE-40" in s,
             timeout=5,
         )
         os.write(fd, b"[")
-        wait_view(fd, term, lambda s: "· ↑" in s and "SCROLL-LINE-40" not in s, timeout=3)
+        wait_view(fd, term, lambda s: bool(re.search(r"↑\d+", s)) and "SCROLL-LINE-40" not in s, timeout=3)
         os.write(fd, b"]")
-        wait_view(fd, term, lambda s: "· ↑" not in s and "SCROLL-LINE-40" in s, timeout=3)
+        wait_view(fd, term, lambda s: not re.search(r"↑\d+", s) and "SCROLL-LINE-40" in s, timeout=3)
         # Esc on main Sessions list must NOT quit TaskDock.
         os.write(fd, b"\x1b")
         time.sleep(0.15)

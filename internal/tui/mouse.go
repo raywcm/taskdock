@@ -125,11 +125,15 @@ func (m model) handleMouseWheel(wheel tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	switch {
-	case m.mode == "group" && len(m.groupOptions) > 0:
-		if wheel.Button == tea.MouseWheelUp {
-			m.groupCursor = (m.groupCursor + len(m.groupOptions) - 1) % len(m.groupOptions)
-		} else if wheel.Button == tea.MouseWheelDown {
-			m.groupCursor = (m.groupCursor + 1) % len(m.groupOptions)
+	case m.mode == "group":
+		opts := m.visibleGroupOptions()
+		if len(opts) > 0 {
+			cur := min(max(0, m.groupCursor), len(opts)-1)
+			if wheel.Button == tea.MouseWheelUp {
+				m.groupCursor = (cur + len(opts) - 1) % len(opts)
+			} else if wheel.Button == tea.MouseWheelDown {
+				m.groupCursor = (cur + 1) % len(opts)
+			}
 		}
 	case m.mode == "settings":
 		count := m.settingsCount()
@@ -277,7 +281,7 @@ func (m model) handleMouseClick(click tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 				if !alreadySelected {
 					m.previewOffset = 0
 				}
-				if e.kind == entryGroup {
+				if isGroupHeader(e) {
 					if m.collapsed == nil {
 						m.collapsed = make(map[task.ID]bool)
 					}
@@ -297,6 +301,24 @@ func (m model) handleMouseClick(click tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 			}
 		}
 		if m.previewVisible() && click.Y >= dividerY && click.Y < m.height-1 {
+			if cur, ok := m.currentEntry(); ok && isGroupHeader(cur) && click.Y > dividerY {
+				_, previewContent := m.browseHeights()
+				members := m.groupMembers(cur)
+				if member, hit := m.groupMemberAtPreview(width, previewContent, click.X, click.Y-(dividerY+1), members); hit {
+					// Expand group if collapsed and jump cursor directly to the clicked member!
+					if m.collapsed != nil {
+						delete(m.collapsed, cur.id)
+					}
+					for i, ent := range m.sessionEntries() {
+						if ent.id == member.id {
+							m.initial = ""
+							m.cursors[tabRunning] = i
+							m.previewOffset = 0
+							return m, nil
+						}
+					}
+				}
+			}
 			m.previewDragActive = true
 			m.previewDragY = click.Y
 		}
@@ -324,31 +346,31 @@ func (m model) handleDialogClick(click tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 
 	// Clicking outside a modal cancels it cleanly.
 	if click.X < x0 || click.X >= x0+renderedW || click.Y < y0 || click.Y >= y0+renderedH {
-		if m.mode == "group-new" && len(m.groupOptions) > 1 {
-			m.mode = "group"
-		} else {
-			m.mode = ""
-			m.message = ""
+		if m.mode == "group" {
+			m.input.Blur()
 		}
+		m.mode = ""
+		m.message = ""
 		return m, nil
 	}
 
 	// Body lines start 2 rows inside the box (1 border + 1 vertical padding).
 	bodyRow := click.Y - (y0 + 2)
 	if m.mode == "group" {
+		opts := m.visibleGroupOptions()
 		const optionsTop = 3 // title, target, blank
-		maxVisible := max(3, m.height-12)
-		start := max(0, m.groupCursor-maxVisible+1)
-		end := min(len(m.groupOptions), start+maxVisible)
+		maxVisible := max(3, m.height-15)
+		cursor := min(max(0, m.groupCursor), max(0, len(opts)-1))
+		start := max(0, cursor-maxVisible+1)
+		end := min(len(opts), start+maxVisible)
 		idx := start + (bodyRow - optionsTop)
 		if bodyRow >= optionsTop && idx >= start && idx < end {
 			m.groupCursor = idx
-			opt := m.groupOptions[idx]
+			opt := opts[idx]
+			m.input.Blur()
 			switch opt.kind {
-			case "new":
-				m.mode = "group-new"
-				m.input.SetValue("")
-				return m, m.input.Focus()
+			case "create":
+				return m.moveTargetToGroup(opt.name)
 			case "none":
 				return m.moveTargetToGroup("")
 			default:

@@ -153,8 +153,12 @@ func (m model) tabStateName(tab int) string {
 }
 
 func (m model) pluginBodyHeight() int {
-	// 4 top chrome rows (header, blank, tabs, rule) + 1 bottom status row.
-	return max(0, m.height-5)
+	// 4 top chrome rows (header, blank, tabs, rule) + optional bottom status row.
+	bottom := 0
+	if m.hasStatus() {
+		bottom = 1
+	}
+	return max(0, m.height-4-bottom)
 }
 
 func (m *model) stopPluginSession() {
@@ -391,7 +395,9 @@ func (m model) pluginView(width int, plugin config.Plugin) []string {
 			}
 		}
 	}
-	lines = append(lines, m.status(width))
+	if m.hasStatus() {
+		lines = append(lines, m.status(width))
+	}
 	return lines
 }
 

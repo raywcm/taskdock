@@ -29,7 +29,7 @@ def main():
             t = Terminal()
             wait_view(fd, t, lambda s: 'work-00' in s and 'Memory' in s)
             os.write(fd, b'\x1b[F')
-            wait_view(fd, t, lambda s: bool(re.search(r'› [●⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] work-23\b', s)) and bool(re.search(r'━━ [●⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] work-23 · ', s)))
+            wait_view(fd, t, lambda s: bool(re.search(r'› [●⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] work-23\b', s)) and bool(re.search(r'━━ [●⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] work-23 [━·]', s)))
             os.write(fd, b'n')
             wait_view(fd, t, lambda s: 'New shell name' in s)
             os.write(fd, b'added\r')

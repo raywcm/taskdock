@@ -8,16 +8,14 @@ import (
 )
 
 func (m model) hasDialog() bool {
-	return m.mode == "stop" || m.mode == "delete" || m.mode == "takeover" || m.mode == "name-conflict" || m.mode == "new" || m.mode == "rename" || m.mode == "group" || m.mode == "group-new"
+	return m.mode == "stop" || m.mode == "delete" || m.mode == "takeover" || m.mode == "name-conflict" || m.mode == "new" || m.mode == "rename" || m.mode == "group"
 }
 func (m model) dialogBody(textWidth int, p palette) []string {
 	t := m.locale().Text
-	if m.mode == "new" || m.mode == "rename" || m.mode == "group-new" {
+	if m.mode == "new" || m.mode == "rename" {
 		prompt := t("new_prompt")
 		if m.mode == "rename" {
 			prompt = t("rename_prompt")
-		} else if m.mode == "group-new" {
-			prompt = t("new_group_prompt")
 		}
 		lines := strings.Split(ansi.Wrap(prompt, textWidth, ""), "\n")
 		if m.mode == "new" && m.newDir != "" {
@@ -35,26 +33,32 @@ func (m model) dialogBody(textWidth int, p palette) []string {
 			p.muted.Render(safe(displayName) + " [" + m.shortID(m.target) + "]"),
 			"",
 		}
-		maxVisible := max(3, m.height-12)
-		start := max(0, m.groupCursor-maxVisible+1)
-		end := min(len(m.groupOptions), start+maxVisible)
-		for i := start; i < end; i++ {
-			opt := m.groupOptions[i]
-			var label string
-			switch opt.kind {
-			case "new":
-				label = t("new_group_option")
-			case "none":
-				label = t("no_group_option")
-			default:
-				label = safe(opt.name)
-				if opt.current {
-					label += " ✓"
+		opts := m.visibleGroupOptions()
+		if len(opts) == 0 {
+			body = append(body, p.muted.Render("  "+t("no_groups_yet")))
+		} else {
+			cursor := min(max(0, m.groupCursor), len(opts)-1)
+			maxVisible := max(3, m.height-15)
+			start := max(0, cursor-maxVisible+1)
+			end := min(len(opts), start+maxVisible)
+			for i := start; i < end; i++ {
+				opt := opts[i]
+				var label string
+				switch opt.kind {
+				case "create":
+					label = t("create_and_move_group") + ` "` + safe(opt.name) + `"`
+				case "none":
+					label = t("no_group_option")
+				default:
+					label = safe(opt.name)
+					if opt.current {
+						label += " ✓"
+					}
 				}
+				body = append(body, p.listChoice(ansi.Truncate(label, max(1, textWidth-2), "…"), i == cursor))
 			}
-			body = append(body, p.listChoice(ansi.Truncate(label, max(1, textWidth-2), "…"), i == m.groupCursor))
 		}
-		body = append(body, "", t("edit_hint"))
+		body = append(body, "", p.muted.Render(t("new_group_prompt")), m.input.View(), "", t("group_picker_hint"))
 		if st := m.status(textWidth); st != "" {
 			body = append(body, st)
 		}

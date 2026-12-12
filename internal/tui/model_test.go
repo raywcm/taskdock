@@ -60,13 +60,17 @@ type fakeBackend struct {
 	pluginSessions   map[string]*fakePluginSession
 	pluginOpenCalls  int
 	tmuxSessions     []service.TmuxSession
+	tmuxErr          error
 	tmuxRenamedFrom  string
 	tmuxRenamedTo    string
 	tmuxKilled       string
 }
 
-func (f *fakeBackend) ListTmuxSessions(context.Context) []service.TmuxSession {
-	return append([]service.TmuxSession(nil), f.tmuxSessions...)
+func (f *fakeBackend) ListTmuxSessions(context.Context) ([]service.TmuxSession, error) {
+	if f.tmuxErr != nil {
+		return nil, f.tmuxErr
+	}
+	return append([]service.TmuxSession(nil), f.tmuxSessions...), nil
 }
 func (f *fakeBackend) SubscribeTmuxPreview(ctx context.Context, name string, rows int) (<-chan protocol.PreviewMessage, error) {
 	return f.SubscribePreview(ctx, task.Record{Spec: task.Spec{ID: task.ID(tmuxIDPrefix + name)}}, rows)
@@ -1155,7 +1159,7 @@ func TestSessionsDefaultGoldenRatioPreviewAndAutoHide(t *testing.T) {
 		m.width, m.height = size[0], size[1]
 		listH, previewH := m.browseHeights()
 		if size[1] >= 24 {
-			avail := size[1] - 6
+			avail := size[1] - 5
 			ratio := float64(previewH+1) / float64(avail)
 			if ratio < 0.58 || ratio > 0.66 || listH < 3 || !m.previewVisible() {
 				t.Fatalf("size %v ratio %.3f (list=%d preview=%d)", size, ratio, listH, previewH)
@@ -1214,7 +1218,7 @@ func TestSessionsDefaultGoldenRatioPreviewAndAutoHide(t *testing.T) {
 	if !strings.Contains(view, "LIVE-LINE-1") || !strings.Contains(view, fullWidthBorder) {
 		t.Fatalf("sessions preview missing full-width live content:\n%s", view)
 	}
-	if !strings.Contains(view, "━━ ● 中文会话 · ") || strings.Contains(view, "read-only") || strings.Contains(view, "100×40") {
+	if !strings.Contains(view, " ● 中文会话 ") || strings.Contains(view, "read-only") || strings.Contains(view, "100×40") {
 		t.Fatalf("preview divider should show session icon, name and metadata:\n%s", view)
 	}
 
@@ -1284,7 +1288,7 @@ func TestPluginTabInPlaceControlAndSettingsToggle(t *testing.T) {
 	next, resizeCmd := m.Update(tea.WindowSizeMsg{Width: 120, Height: 35})
 	m = next.(model)
 	runCmd(resizeCmd)
-	if f.pluginOpenCalls != 1 || len(sess.resizes) != 1 || sess.resizes[0] != [2]int{120, 30} {
+	if f.pluginOpenCalls != 1 || len(sess.resizes) != 1 || sess.resizes[0] != [2]int{120, 31} {
 		t.Fatalf("expected in-place resize without reopening: opens=%d resizes=%v", f.pluginOpenCalls, sess.resizes)
 	}
 	// Esc exits plugin control mode cleanly.
@@ -1328,7 +1332,7 @@ func TestPreviewScrollUpDownAndResetOnSwitch(t *testing.T) {
 		t.Fatalf("expected positive previewOffset after '[', got %d", m.previewOffset)
 	}
 	scrolled := ansi.Strip(m.View().Content)
-	if !strings.Contains(scrolled, fmt.Sprintf("· ↑%d", m.previewOffset)) || strings.Contains(scrolled, "preview-line-60") {
+	if !strings.Contains(scrolled, fmt.Sprintf("↑%d", m.previewOffset)) || strings.Contains(scrolled, "preview-line-60") {
 		t.Fatalf("scrolled preview missing offset indicator or still pinned to bottom:\n%s", scrolled)
 	}
 	// ']' scrolls back down to bottom.
@@ -1386,15 +1390,16 @@ func TestWideColumnsActivityAndAlertBadge(t *testing.T) {
 		t.Fatalf("spinner did not advance to next braille frame: frame=%d", m.spinFrame)
 	}
 
-	// Low idle heartbeat CPU (1.5%) without recent output stays idle (●);
-	// higher CPU (>3%) without recent output keeps the spinner active (⠙).
+	// Activity is purely output-driven: high CPU without recent output stays idle (●),
+	// while recent output keeps the spinner active (⠙).
 	m.tasks[0].Runtime.LastOutputAt = nil
 	m.tasks[0].Resources.CurrentDir = "/tmp/after-cd"
+	m.tasks[0].Resources.CPUPercent = 25.0
 	m.width, m.height = 140, 24
 	if got := m.sessionActivity(m.tasks[0]); got != "idle" {
-		t.Fatalf("expected 1.5%% idle heartbeat CPU without output to be idle, got %q", got)
+		t.Fatalf("expected high CPU without recent output to be idle, got %q", got)
 	}
-	m.tasks[0].Resources.CPUPercent = 3.5
+	m.tasks[0].Runtime.LastOutputAt = &recent
 	wide := ansi.Strip(m.View().Content)
 	if strings.Contains(wide, "Status") || strings.Contains(wide, "Active") || strings.Contains(wide, "Alert") {
 		t.Fatalf("wide view should use prefix icon instead of Status column:\n%s", wide)
@@ -1785,8 +1790,9 @@ func TestGroupPickerMovesToExistingNewAndUngrouped(t *testing.T) {
 	// Entries: 0="agents" (group), 1="claude" (in agents), 2="shell" (ungrouped).
 	m.cursors[tabRunning] = 2
 	m, _ = press(m, 'g')
-	if m.mode != "group" || len(m.groupOptions) != 2 || m.groupOptions[0].name != "agents" || m.groupOptions[1].kind != "new" {
-		t.Fatalf("unexpected group picker options: mode=%q opts=%+v", m.mode, m.groupOptions)
+	opts := m.visibleGroupOptions()
+	if m.mode != "group" || len(opts) != 1 || opts[0].kind != "group" || opts[0].name != "agents" {
+		t.Fatalf("unexpected group picker options (should list existing groups first): mode=%q opts=%+v", m.mode, opts)
 	}
 	// Pick existing group "agents" -> renames "shell" to "agents/shell".
 	var cmd tea.Cmd
@@ -1798,29 +1804,36 @@ func TestGroupPickerMovesToExistingNewAndUngrouped(t *testing.T) {
 		t.Fatalf("expected rename to agents/shell, got %q", f.renamedName)
 	}
 
-	// Open picker on "agents/claude" (cursor 1) and choose "+ New group..." -> type "moe".
+	// Open picker on "agents/claude" (cursor 1): existing groups shown first + "(No group)",
+	// and typing any letters (including 'q', which must NOT quit!) creates and moves to the new group.
 	m.busy = false
 	m.mode = ""
 	m.cursors[tabRunning] = 1
 	m, _ = press(m, 'g')
-	if m.mode != "group" || len(m.groupOptions) != 3 || !m.groupOptions[0].current || m.groupOptions[2].kind != "none" {
-		t.Fatalf("expected current group + new + none options, got %+v", m.groupOptions)
+	opts = m.visibleGroupOptions()
+	if m.mode != "group" || len(opts) != 2 || !opts[0].current || opts[1].kind != "none" {
+		t.Fatalf("expected current group + none options, got %+v", opts)
 	}
-	m, _ = press(m, tea.KeyDown) // "+ New group..."
-	m, _ = press(m, tea.KeyEnter)
-	if m.mode != "group-new" {
-		t.Fatalf("expected group-new input mode, got %q", m.mode)
+	for _, r := range "qmoe" {
+		next, _ = m.Update(tea.KeyPressMsg{Code: r, Text: string(r)})
+		m = next.(model)
 	}
-	m.input.SetValue("moe")
+	if m.quitting || m.mode != "group" || m.input.Value() != "qmoe" {
+		t.Fatalf("typing in group picker failed: quitting=%v mode=%q input=%q", m.quitting, m.mode, m.input.Value())
+	}
+	opts = m.visibleGroupOptions()
+	if len(opts) == 0 || opts[0].kind != "create" || opts[0].name != "qmoe" {
+		t.Fatalf("expected create-and-move option at top after typing, got %+v", opts)
+	}
 	m, cmd = press(m, tea.KeyEnter)
 	next, cmd = m.Update(runCmd(cmd))
 	m = next.(model)
 	runCmd(cmd)
-	if f.renamedName != "moe/claude" {
-		t.Fatalf("expected rename to moe/claude, got %q", f.renamedName)
+	if f.renamedName != "qmoe/claude" {
+		t.Fatalf("expected rename to qmoe/claude, got %q", f.renamedName)
 	}
 
-	// Reload so model sees "moe/claude", then choose "(No group)" -> strips group prefix back to "claude".
+	// Reload so model sees "qmoe/claude", then choose "(No group)" -> strips group prefix back to "claude".
 	m.busy = false
 	m.mode = ""
 	next, _ = m.Update(m.startLoad()())
@@ -1832,7 +1845,8 @@ func TestGroupPickerMovesToExistingNewAndUngrouped(t *testing.T) {
 		}
 	}
 	m, _ = press(m, 'g')
-	m.groupCursor = len(m.groupOptions) - 1 // "(No group)"
+	opts = m.visibleGroupOptions()
+	m.groupCursor = len(opts) - 1 // "(No group)"
 	m, cmd = press(m, tea.KeyEnter)
 	next, cmd = m.Update(runCmd(cmd))
 	m = next.(model)
@@ -1915,5 +1929,119 @@ func TestPreviewThresholdAndSessionListScrollbar(t *testing.T) {
 	m = next.(model)
 	if m.cursors[tabRunning] != len(m.sessionEntries())-1 {
 		t.Fatalf("clicking bottom of scrollbar did not jump to last entry: got %d, want %d", m.cursors[tabRunning], len(m.sessionEntries())-1)
+	}
+}
+
+func TestTmuxTransientErrorPreservesSessionsAndStableActivity(t *testing.T) {
+	act := time.Now().Add(-2 * time.Second).Truncate(time.Second)
+	f := &fakeBackend{
+		records:  readyModel(t).tasks,
+		settings: config.Defaults(),
+		tmuxSessions: []service.TmuxSession{{
+			ID:         "$0",
+			Name:       "dev",
+			CreatedAt:  time.Now().Add(-time.Hour),
+			ActivityAt: act,
+			Windows:    1,
+			Command:    "agy",
+		}},
+	}
+	m := newModel(context.Background(), f, nil, Options{Version: "0.10.21-test", IncludeTmux: true})
+	m.width, m.height = 120, 26
+	next, _ := m.Update(m.startLoad()())
+	m = next.(model)
+	if len(m.tmuxSessions) != 1 {
+		t.Fatalf("expected 1 tmux session, got %d", len(m.tmuxSessions))
+	}
+
+	// Advancing m.now and starting the next in-flight refresh (which bumps m.lastLoad)
+	// must NOT flip an active session to idle before the new snapshot arrives.
+	m.now = m.lastLoad.Add(10 * time.Second)
+	_ = m.startLoad() // in-flight refresh updates m.lastLoad, but keeps m.tasksAt / m.tmuxAt
+	tmuxRec := tmuxToRecord(m.tmuxSessions[0])
+	if got := m.sessionActivity(tmuxRec); got != "active" {
+		t.Fatalf("tmux activity flickered to %q while refresh was in flight", got)
+	}
+
+	// Transient tmux query timeout must keep previously loaded tmux sessions AND their activity state.
+	f.tmuxErr = context.DeadlineExceeded
+	next, _ = m.Update(m.startLoad()())
+	m = next.(model)
+	if len(m.tmuxSessions) != 1 || m.tmuxSessions[0].Name != "dev" {
+		t.Fatalf("transient tmux error wiped tmux sessions: %+v", m.tmuxSessions)
+	}
+	if got := m.sessionActivity(tmuxToRecord(m.tmuxSessions[0])); got != "active" {
+		t.Fatalf("transient tmux error flipped preserved session activity to %q", got)
+	}
+
+	// Genuine empty tmux server (nil, nil) clears them cleanly.
+	f.tmuxErr = nil
+	f.tmuxSessions = nil
+	next, _ = m.Update(m.startLoad()())
+	m = next.(model)
+	if len(m.tmuxSessions) != 0 {
+		t.Fatalf("expected empty tmux list to clear sessions, got %+v", m.tmuxSessions)
+	}
+}
+
+func TestGroupHeaderBlocksAttachAndRendersHorizontalPreview(t *testing.T) {
+	t1 := record(t, "agents/claude", task.Running)
+	t2 := record(t, "agents/tests", task.Running)
+	f := &fakeBackend{
+		records:  []task.Record{t1, t2},
+		settings: config.Defaults(),
+		tmuxSessions: []service.TmuxSession{{
+			ID:        "$0",
+			Name:      "work",
+			CreatedAt: time.Now().Add(-5 * time.Minute),
+			Windows:   2,
+			Command:   "agy",
+			Dir:       "/tmp/work",
+			WindowList: []service.TmuxWindow{
+				{Index: 0, Name: "agy", AgentTitle: "模型推理调优", Command: "agy", Dir: "/tmp/work"},
+				{Index: 1, Name: "agy", AgentTitle: "内网穿透方案", Command: "agy", Dir: "/tmp/work"},
+			},
+		}},
+	}
+	m := newModel(context.Background(), f, nil, Options{Version: "0.10.21-test", IncludeTmux: true})
+	m.width, m.height = 120, 28
+	next, _ := m.Update(m.startLoad()())
+	m = next.(model)
+	m.previewLines[t1.Spec.ID] = []string{"claude line 1", "claude line 2"}
+	m.previewLines[t2.Spec.ID] = []string{"go test PASS"}
+	m.previewLines[task.ID("tmux:work:0")] = []string{"window 0 output"}
+	m.previewLines[task.ID("tmux:work:1")] = []string{"window 1 output"}
+
+	// Cursor 0 is TaskDock group header "agents": horizontal preview shows both rounded cards side-by-side.
+	view := ansi.Strip(m.View().Content)
+	if !strings.Contains(view, "claude line 2") || !strings.Contains(view, "go test PASS") || !strings.Contains(view, "╭─ ") || !strings.Contains(view, "╰─") {
+		t.Fatalf("expected horizontal rounded card group preview:\n%s", view)
+	}
+	// Clicking the right-hand tile selects the second member ("agents/tests").
+	listH, _ := m.browseHeights()
+	next, _ = m.Update(tea.MouseClickMsg{X: m.width - 10, Y: 5 + listH + 2, Button: tea.MouseLeft})
+	m = next.(model)
+	if cur, ok := m.currentEntry(); !ok || cur.id != t2.Spec.ID {
+		t.Fatalf("clicking right group preview tile did not select second member: got %+v", cur)
+	}
+
+	// Move to multi-window tmux header "work": Enter must toggle collapse, NEVER attach-tmux!
+	for i, e := range m.sessionEntries() {
+		if e.id == task.ID("tmux:work") {
+			m.cursors[tabRunning] = i
+			break
+		}
+	}
+	m, _ = press(m, tea.KeyEnter)
+	if m.selected.Kind != "" {
+		t.Fatalf("Enter on multi-window tmux group header must not attach, got %+v", m.selected)
+	}
+	if !m.collapsed[task.ID("tmux:work")] {
+		t.Fatal("Enter on multi-window tmux group header did not collapse it")
+	}
+	// Even while collapsed, horizontal preview still shows both tmux windows side-by-side!
+	tView := ansi.Strip(m.View().Content)
+	if !strings.Contains(tView, "window 0 output") || !strings.Contains(tView, "window 1 output") {
+		t.Fatalf("expected horizontal tmux group preview while selected:\n%s", tView)
 	}
 }

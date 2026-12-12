@@ -47,7 +47,7 @@ type Backend interface {
 	SaveOrder(context.Context, []task.ID) error
 	SubscribePreview(context.Context, task.Record, int) (<-chan protocol.PreviewMessage, error)
 	OpenPluginSession(context.Context, config.Plugin, int, int, string, color.Color) (service.PluginSession, error)
-	ListTmuxSessions(context.Context) []service.TmuxSession
+	ListTmuxSessions(context.Context) ([]service.TmuxSession, error)
 	SubscribeTmuxPreview(context.Context, string, int) (<-chan protocol.PreviewMessage, error)
 	RenameTmuxSession(context.Context, string, string) error
 	KillTmuxSession(context.Context, string) error
@@ -89,7 +89,10 @@ type Selection struct {
 }
 type loaded struct {
 	tasks      []task.Record
+	tasksAt    time.Time
 	tmux       []service.TmuxSession
+	tmuxAt     time.Time
+	tmuxErr    error
 	err        error
 	generation uint64
 	orderGen   uint64
@@ -109,7 +112,7 @@ type spinnerTick struct{}
 type exitRequested struct{}
 
 type groupOption struct {
-	kind    string // "group", "new", "none"
+	kind    string // "group", "create", "none"
 	name    string
 	current bool
 }
@@ -140,7 +143,6 @@ type model struct {
 	confirmChoice                        int
 	nameKind, proposedName, conflictName string
 	newDir                               string
-	groupOptions                         []groupOption
 	groupCursor                          int
 	searchCursor                         int
 	repaintPending                       bool
@@ -155,7 +157,7 @@ type model struct {
 	lastTaskTab                          int
 	version                              string
 	initial                              task.ID
-	now, lastLoad                        time.Time
+	now, lastLoad, tasksAt, tmuxAt       time.Time
 	generation                           uint64
 	orderGen                             uint64
 	moveInFlight                         bool
@@ -177,6 +179,8 @@ type model struct {
 	listDragActive                       bool
 	previewCancel                        context.CancelFunc
 	previewCh                            <-chan protocol.PreviewMessage
+	previewGroupCh                       <-chan groupPreviewMsg
+	previewGroupSig                      string
 	previewLines                         map[task.ID][]string
 	previewMeta                          map[task.ID]protocol.PreviewMessage
 	previewStartedOnce                   bool
@@ -524,15 +528,23 @@ func (m *model) startLoad() tea.Cmd {
 	m.loading = true
 	m.lastLoad = m.now
 	loadTmux := m.includeTmux && m.settings.ShowTmux
+	type tmuxResult struct {
+		sessions []service.TmuxSession
+		at       time.Time
+		err      error
+	}
 	return func() tea.Msg {
-		var tmuxCh chan []service.TmuxSession
+		var tmuxCh chan tmuxResult
 		if loadTmux {
-			tmuxCh = make(chan []service.TmuxSession, 1)
+			tmuxCh = make(chan tmuxResult, 1)
 			go func() {
-				tmuxCh <- m.catalog.ListTmuxSessions(ctx)
+				at := time.Now()
+				sessions, terr := m.catalog.ListTmuxSessions(ctx)
+				tmuxCh <- tmuxResult{sessions: sessions, at: at, err: terr}
 			}()
 		}
 		rows, err := m.catalog.List(ctx)
+		tasksAt := time.Now()
 		if err == nil {
 			samples := m.catalog.Resources(ctx, rows)
 			for i := range rows {
@@ -542,10 +554,13 @@ func (m *model) startLoad() tea.Cmd {
 			}
 		}
 		var tmuxRows []service.TmuxSession
+		var tmuxAt time.Time
+		var tmuxErr error
 		if tmuxCh != nil {
-			tmuxRows = <-tmuxCh
+			res := <-tmuxCh
+			tmuxRows, tmuxAt, tmuxErr = res.sessions, res.at, res.err
 		}
-		return loaded{rows, tmuxRows, err, generation, orderGen}
+		return loaded{rows, tasksAt, tmuxRows, tmuxAt, tmuxErr, err, generation, orderGen}
 	}
 }
 
@@ -762,6 +777,23 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.previewLoading = false
 		m.previewErr = nil
 		return m, waitPreview(msg.gen, msg.id, m.previewCh)
+	case groupPreviewFrame:
+		if msg.gen != m.previewGen {
+			return m, nil
+		}
+		if !msg.ok {
+			m.previewGroupCh = nil
+			return m, nil
+		}
+		if m.previewLines == nil {
+			m.previewLines = make(map[task.ID][]string)
+		}
+		if m.previewMeta == nil {
+			m.previewMeta = make(map[task.ID]protocol.PreviewMessage)
+		}
+		m.previewLines[msg.id] = msg.frame.Lines
+		m.previewMeta[msg.id] = msg.frame
+		return m, waitGroupPreview(msg.gen, m.previewGroupCh)
 	case tea.BackgroundColorMsg:
 		if msg.Color != nil {
 			m.background = msg.Color
@@ -816,13 +848,27 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.moveInFlight || m.orderDirty || msg.orderGen != m.orderGen {
 			tasks = preserveLocalOrder(tasks, m.tasks)
 		}
-		m.tasks, m.tmuxSessions, m.ready = tasks, msg.tmux, true
+		m.tasks, m.ready = tasks, true
+		m.now = time.Now()
+		m.lastLoad = m.now
+		if !msg.tasksAt.IsZero() {
+			m.tasksAt = msg.tasksAt
+		} else {
+			m.tasksAt = m.now
+		}
+		if msg.tmuxErr == nil {
+			m.tmuxSessions = msg.tmux
+			if !msg.tmuxAt.IsZero() {
+				m.tmuxAt = msg.tmuxAt
+			} else {
+				m.tmuxAt = m.now
+			}
+		}
 		m.observeAlerts(tasks)
 		if m.mode == "search" {
 			m.searchCursor = refreshedEntryCursor(m.searchRows(), searchID, m.searchCursor)
 		}
 		m.shortIDs = task.ShortIDs(m.tasks)
-		m.now = time.Now()
 		if m.initial != "" && m.isTaskTab(m.tab) {
 			selectedID = m.initial
 			m.initial = ""
@@ -975,6 +1021,9 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.mode == "search" {
 			return m.updateSearch(msg)
 		}
+		if m.mode == "group" {
+			return m.updateGroup(msg)
+		}
 		if k == "ctrl+f" && m.mode == "" && !m.busy {
 			return m, m.openSearch()
 		}
@@ -1081,71 +1130,6 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.mode = m.nameKind
 			m.input.SetValue(m.conflictName)
 			return m, m.input.Focus()
-		}
-		if m.mode == "group" {
-			if m.busy {
-				return m, nil
-			}
-			switch k {
-			case "esc", "q":
-				m.mode = ""
-				return m, nil
-			case "up", "k", "shift+tab":
-				if len(m.groupOptions) > 0 {
-					m.groupCursor = (m.groupCursor + len(m.groupOptions) - 1) % len(m.groupOptions)
-				}
-				return m, nil
-			case "down", "j", "tab":
-				if len(m.groupOptions) > 0 {
-					m.groupCursor = (m.groupCursor + 1) % len(m.groupOptions)
-				}
-				return m, nil
-			case "enter":
-				if len(m.groupOptions) == 0 {
-					m.mode = ""
-					return m, nil
-				}
-				opt := m.groupOptions[m.groupCursor]
-				switch opt.kind {
-				case "new":
-					m.mode = "group-new"
-					m.input.SetValue("")
-					return m, m.input.Focus()
-				case "none":
-					return m.moveTargetToGroup("")
-				default:
-					if opt.current {
-						m.mode = ""
-						return m, nil
-					}
-					return m.moveTargetToGroup(opt.name)
-				}
-			}
-			return m, nil
-		}
-		if m.mode == "group-new" {
-			if m.busy {
-				return m, nil
-			}
-			if k == "esc" {
-				if len(m.groupOptions) > 1 {
-					m.mode = "group"
-				} else {
-					m.mode = ""
-				}
-				return m, nil
-			}
-			if k == "enter" {
-				group := strings.Trim(strings.TrimSpace(m.input.Value()), "/")
-				if i := strings.IndexByte(group, '/'); i >= 0 {
-					group = strings.TrimSpace(group[:i])
-				}
-				if group == "" {
-					m.mode = ""
-					return m, nil
-				}
-				return m.moveTargetToGroup(group)
-			}
 		}
 		if m.mode == "new" || m.mode == "rename" {
 			if m.busy {
@@ -1271,7 +1255,10 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					return m, nil
 				}
 				if e, ok := m.currentEntry(); ok {
-					if e.kind == entryGroup {
+					if isGroupHeader(e) {
+						if msg.String() == "H" {
+							return m, nil
+						}
 						if m.collapsed == nil {
 							m.collapsed = make(map[task.ID]bool)
 						}
@@ -1357,7 +1344,10 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if m.mode == "search" {
 		return m.updateSearch(msg)
 	}
-	if m.mode == "new" || m.mode == "rename" || m.mode == "group-new" {
+	if m.mode == "group" {
+		return m.updateGroup(msg)
+	}
+	if m.mode == "new" || m.mode == "rename" {
 		var cmd tea.Cmd
 		m.input, cmd = m.input.Update(msg)
 		return m, cmd
@@ -1502,32 +1492,126 @@ func (m model) existingGroups() []string {
 	return groups
 }
 
+func normalizeGroupInput(raw string) string {
+	group := strings.Trim(strings.TrimSpace(raw), "/")
+	if i := strings.IndexByte(group, '/'); i >= 0 {
+		group = strings.TrimSpace(group[:i])
+	}
+	return group
+}
+
+func (m model) visibleGroupOptions() []groupOption {
+	curGroup, _, _ := splitSessionGroup(m.targetName)
+	groups := m.existingGroups()
+	typed := normalizeGroupInput(m.input.Value())
+	if typed == "" {
+		opts := make([]groupOption, 0, len(groups)+1)
+		for _, g := range groups {
+			opts = append(opts, groupOption{kind: "group", name: g, current: g == curGroup})
+		}
+		if curGroup != "" {
+			opts = append(opts, groupOption{kind: "none"})
+		}
+		return opts
+	}
+	lowerTyped := strings.ToLower(typed)
+	opts := make([]groupOption, 0, len(groups)+1)
+	exactIdx := -1
+	for i, g := range groups {
+		if g == typed {
+			exactIdx = i
+			break
+		}
+	}
+	if exactIdx >= 0 {
+		g := groups[exactIdx]
+		opts = append(opts, groupOption{kind: "group", name: g, current: g == curGroup})
+	} else {
+		opts = append(opts, groupOption{kind: "create", name: typed})
+	}
+	for i, g := range groups {
+		if i == exactIdx {
+			continue
+		}
+		if strings.Contains(strings.ToLower(g), lowerTyped) {
+			opts = append(opts, groupOption{kind: "group", name: g, current: g == curGroup})
+		}
+	}
+	return opts
+}
+
 func (m model) openGroupPicker(r task.Record) (tea.Model, tea.Cmd) {
 	m.target = r.Spec.ID
 	m.targetName = r.Spec.Name
 	m.targetLabel = sessionDisplayName(r, r.Spec.Name)
 	m.err = nil
 	m.message = ""
-	curGroup, _, _ := splitSessionGroup(r.Spec.Name)
-	groups := m.existingGroups()
-	opts := make([]groupOption, 0, len(groups)+2)
-	for _, g := range groups {
-		opts = append(opts, groupOption{kind: "group", name: g, current: g == curGroup})
-	}
-	opts = append(opts, groupOption{kind: "new"})
-	if curGroup != "" {
-		opts = append(opts, groupOption{kind: "none"})
-	}
-	m.groupOptions = opts
 	m.groupCursor = 0
-	// If no groups exist yet and this session is ungrouped, jump straight to typing a new group name.
-	if len(groups) == 0 && curGroup == "" {
-		m.mode = "group-new"
-		m.input.SetValue("")
-		return m, m.input.Focus()
-	}
+	m.input.SetValue("")
+	m.input.SetWidth(max(4, min(68, m.width-6)-9))
 	m.mode = "group"
-	return m, nil
+	return m, m.input.Focus()
+}
+
+func (m model) updateGroup(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if key, ok := msg.(tea.KeyPressMsg); ok {
+		k := key.String()
+		if k == "ctrl+c" {
+			return m.quit()
+		}
+		if m.busy {
+			return m, nil
+		}
+		opts := m.visibleGroupOptions()
+		switch k {
+		case "esc":
+			m.mode = ""
+			m.input.Blur()
+			return m, nil
+		case "up", "shift+tab":
+			if len(opts) > 0 {
+				m.groupCursor = (min(max(0, m.groupCursor), len(opts)-1) + len(opts) - 1) % len(opts)
+			}
+			return m, nil
+		case "down", "tab":
+			if len(opts) > 0 {
+				m.groupCursor = (min(max(0, m.groupCursor), len(opts)-1) + 1) % len(opts)
+			}
+			return m, nil
+		case "ctrl+enter":
+			return m, nil
+		case "enter":
+			if len(opts) == 0 {
+				m.mode = ""
+				m.input.Blur()
+				return m, nil
+			}
+			opt := opts[min(max(0, m.groupCursor), len(opts)-1)]
+			m.input.Blur()
+			switch opt.kind {
+			case "none":
+				return m.moveTargetToGroup("")
+			case "create":
+				return m.moveTargetToGroup(opt.name)
+			default:
+				if opt.current {
+					m.mode = ""
+					return m, nil
+				}
+				return m.moveTargetToGroup(opt.name)
+			}
+		}
+	}
+	if m.busy {
+		return m, nil
+	}
+	before := m.input.Value()
+	var cmd tea.Cmd
+	m.input, cmd = m.input.Update(msg)
+	if m.input.Value() != before {
+		m.groupCursor = 0
+	}
+	return m, cmd
 }
 
 func (m model) moveTargetToGroup(group string) (tea.Model, tea.Cmd) {

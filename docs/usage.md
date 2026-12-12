@@ -38,7 +38,7 @@ Run `tdock` to open the session list.
 | `F5`/`r`, `,`, `F1`/`?` | Refresh, open settings, or show help |
 | `q` / `Ctrl+C` | Exit the TUI without stopping running sessions |
 
-Sessions with recent output or `CPU > 3%` show an animated Braille spinner;
+Sessions with recent output show an animated Braille spinner;
 background sessions that emit a terminal bell (`BEL`) or notification
 (`OSC 9/99/777`) show `★` and forward a desktop/bell alert to the outer terminal.
 When a coding agent sets a dynamic window title (`OSC 0`/`OSC 2`), TaskDock
@@ -47,8 +47,11 @@ group intact. Pressing `n` on a group or session automatically inherits its
 group prefix and live working directory.
 
 The lower preview pane renders live read-only output (scrolling back up to 200
-lines) without resizing the running application. It hides automatically on short
-terminals and can be toggled in Settings (`preview`).
+lines) without resizing the running application. Selecting a group or
+multi-window `tmux` header shows all member sessions side by side in a
+horizontal live grid (click any tile to jump straight to that member). The pane
+hides automatically on narrow or short terminals and can be toggled in Settings
+(`preview`).
 
 ## Native attach and keys
 
@@ -92,9 +95,9 @@ detach. All connections authenticate the same Unix UID.
 
 If `tmux` is running under the same user, its sessions appear in the **Sessions**
 list alongside TaskDock sessions (toggle with `tdock settings set tmux off` or
-in Settings). Multi-window `tmux` sessions render as expandable trees (`Space`
-to toggle); `Enter` attaches natively to the selected session or window, and
-`Ctrl+B d` returns to TaskDock.
+in Settings). Multi-window `tmux` sessions render as expandable trees (`Enter`
+or `Space` to collapse/expand); `Enter` on a single-window `tmux` session or an
+individual window attaches natively, and `Ctrl+B d` returns to TaskDock.
 
 Common `tmux`-style CLI commands and aliases are supported:
 

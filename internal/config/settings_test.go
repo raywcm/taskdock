@@ -130,12 +130,24 @@ func TestBurstLimitSettingsAndDefaults(t *testing.T) {
 	if FormatBurstLimit(64) != "64 KB" || FormatBurstLimit(512) != "512 KB" || FormatBurstLimit(1024) != "1 MB" || FormatBurstLimit(2048) != "2 MB" {
 		t.Fatalf("unexpected formatting: %q / %q / %q", FormatBurstLimit(512), FormatBurstLimit(1024), FormatBurstLimit(2048))
 	}
-	if !Defaults().ShowPreview || !legacy.ShowPreview {
-		t.Fatalf("expected ShowPreview default true for defaults and legacy JSON: %+v / %+v", Defaults(), legacy)
+	if !Defaults().ShowPreview || !legacy.ShowPreview || !Defaults().Mouse || !legacy.Mouse {
+		t.Fatalf("expected ShowPreview and Mouse default true for defaults and legacy JSON: %+v / %+v", Defaults(), legacy)
 	}
 	s, err := With(Defaults(), "preview", "off")
 	if err != nil || s.ShowPreview {
 		t.Fatalf("preview off failed: %+v %v", s, err)
+	}
+	s, err = With(s, "mouse", "off")
+	if err != nil || s.Mouse {
+		t.Fatalf("mouse off failed: %+v %v", s, err)
+	}
+	rawMouseOff, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var roundtrip Settings
+	if err := json.Unmarshal(rawMouseOff, &roundtrip); err != nil || roundtrip.Mouse || roundtrip.ShowPreview {
+		t.Fatalf("mouse/preview false did not survive JSON roundtrip: %+v err=%v", roundtrip, err)
 	}
 	s, err = With(s, "plugin:metra", "off")
 	if err != nil || s.PluginEnabled("metra") {

@@ -30,6 +30,7 @@ type Settings struct {
 	ShowResources   bool     `json:"show_resources"`
 	ShowPreview     bool     `json:"show_preview"`
 	ShowTmux        bool     `json:"show_tmux"`
+	Mouse           bool     `json:"mouse"`
 	DefaultTab      string   `json:"default_tab"`
 	SwitchLimitKB   int      `json:"switch_limit_kb,omitempty"`
 	BurstLimitKB    int      `json:"burst_limit_kb,omitempty"`
@@ -44,6 +45,7 @@ func (s *Settings) UnmarshalJSON(data []byte) error {
 		ColorMode   *string `json:"color_mode"`
 		ShowPreview *bool   `json:"show_preview"`
 		ShowTmux    *bool   `json:"show_tmux"`
+		Mouse       *bool   `json:"mouse"`
 	}{fields: (*fields)(s)}
 	if err := json.Unmarshal(data, &doc); err != nil {
 		return err
@@ -65,6 +67,11 @@ func (s *Settings) UnmarshalJSON(data []byte) error {
 		s.ShowTmux = true
 	} else {
 		s.ShowTmux = *doc.ShowTmux
+	}
+	if doc.Mouse == nil {
+		s.Mouse = true
+	} else {
+		s.Mouse = *doc.Mouse
 	}
 	if s.DefaultTab == "stop" || s.DefaultTab == "tmux" || s.DefaultTab == "browse" {
 		s.DefaultTab = "running"
@@ -112,6 +119,7 @@ func (s Settings) Equal(other Settings) bool {
 		s.ShowResources == other.ShowResources &&
 		s.ShowPreview == other.ShowPreview &&
 		s.ShowTmux == other.ShowTmux &&
+		s.Mouse == other.Mouse &&
 		s.DefaultTab == other.DefaultTab &&
 		s.SwitchLimitKB == other.SwitchLimitKB &&
 		s.BurstLimitKB == other.BurstLimitKB &&
@@ -162,6 +170,9 @@ func (draft Settings) EditsFrom(before Settings) SettingsEdit {
 		if draft.ShowTmux != before.ShowTmux {
 			current.ShowTmux = draft.ShowTmux
 		}
+		if draft.Mouse != before.Mouse {
+			current.Mouse = draft.Mouse
+		}
 		if draft.DefaultTab != before.DefaultTab {
 			current.DefaultTab = draft.DefaultTab
 		}
@@ -200,6 +211,7 @@ func Defaults() Settings {
 		ShowResources:  true,
 		ShowPreview:    true,
 		ShowTmux:       true,
+		Mouse:          true,
 		DefaultTab:     "running",
 		SwitchLimitKB:  DefaultSwitchLimitKB,
 		BurstLimitKB:   DefaultBurstLimitKB,
@@ -362,6 +374,15 @@ func With(s Settings, key, value string) (Settings, error) {
 			s.ShowTmux = false
 		default:
 			return s, errors.New("tmux must be on or off")
+		}
+	case "mouse":
+		switch value {
+		case "on", "true":
+			s.Mouse = true
+		case "off", "false":
+			s.Mouse = false
+		default:
+			return s, errors.New("mouse must be on or off")
 		}
 	case "default-tab":
 		s.DefaultTab = value

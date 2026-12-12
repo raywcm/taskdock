@@ -172,7 +172,8 @@
     "activity_idle": "等待",
     "activity_alert": "提醒",
     "help_scroll_preview": "上下滚动预览",
-    "show_tmux": "Tmux 会话"
+    "show_tmux": "Tmux 会话",
+    "mouse": "鼠标 / 触控"
   },
   "cli": {
     "disconnect existing controllers and take control": "断开现有控制端并接管",

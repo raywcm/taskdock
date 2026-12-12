@@ -168,7 +168,8 @@
     "activity_idle": "待機",
     "activity_alert": "通知",
     "help_scroll_preview": "プレビューを上下スクロール",
-    "show_tmux": "Tmux セッション"
+    "show_tmux": "Tmux セッション",
+    "mouse": "マウス / タッチ"
   },
   "cli": {
     "disconnect existing controllers and take control": "既存の操作接続を切断して引き継ぐ",

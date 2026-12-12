@@ -168,7 +168,8 @@
     "activity_idle": "Idle",
     "activity_alert": "Alert",
     "help_scroll_preview": "Scroll preview up/down",
-    "show_tmux": "Tmux sessions"
+    "show_tmux": "Tmux sessions",
+    "mouse": "Mouse / touch"
   },
   "cli": {
     "disconnect existing controllers and take control": "disconnect existing controllers and take control",

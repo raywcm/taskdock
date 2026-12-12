@@ -1560,9 +1560,10 @@ func TestPluginKeepAliveAndFocusedMouseForwarding(t *testing.T) {
 	next, _ = m.Update(runCmd(waitCmd))
 	m = next.(model)
 
-	// Unfocused plugin view keeps MouseModeNone (native terminal text selection).
+	// When Mouse=false, unfocused plugin view keeps MouseModeNone (native terminal text selection).
+	m.settings.Mouse = false
 	if m.View().MouseMode != tea.MouseModeNone {
-		t.Fatalf("unfocused plugin enabled mouse mode: %v", m.View().MouseMode)
+		t.Fatalf("unfocused plugin enabled mouse mode with Mouse=false: %v", m.View().MouseMode)
 	}
 	// Focus plugin: MouseModeCellMotion is enabled and clicks/wheels forward as SGR.
 	m, _ = press(m, tea.KeyEnter)
@@ -1577,8 +1578,8 @@ func TestPluginKeepAliveAndFocusedMouseForwarding(t *testing.T) {
 	next, wheelCmd := m.Update(tea.MouseWheelMsg{X: 2, Y: 6, Button: tea.MouseWheelDown})
 	m = next.(model)
 	runCmd(wheelCmd)
-	// Click in header/tab bar (Y=2 < 4) must be ignored.
-	next, ignoredCmd := m.Update(tea.MouseClickMsg{X: 5, Y: 2, Button: tea.MouseLeft})
+	// Click in header row (Y=0) is outside plugin viewport and must be ignored.
+	next, ignoredCmd := m.Update(tea.MouseClickMsg{X: 5, Y: 0, Button: tea.MouseLeft})
 	m = next.(model)
 	if ignoredCmd != nil {
 		t.Fatal("click above plugin viewport should be ignored")
@@ -1587,7 +1588,7 @@ func TestPluginKeepAliveAndFocusedMouseForwarding(t *testing.T) {
 		t.Fatalf("unexpected forwarded SGR mouse sequences: %q", sess.written)
 	}
 
-	// Esc exits focus and restores MouseModeNone.
+	// Esc exits focus and restores MouseModeNone when Mouse=false.
 	m, _ = press(m, tea.KeyEscape)
 	if m.View().MouseMode != tea.MouseModeNone {
 		t.Fatalf("Esc did not disable MouseMode: %v", m.View().MouseMode)
@@ -1838,5 +1839,81 @@ func TestGroupPickerMovesToExistingNewAndUngrouped(t *testing.T) {
 	runCmd(cmd)
 	if f.renamedName != "claude" {
 		t.Fatalf("expected ungroup rename to claude, got %q", f.renamedName)
+	}
+}
+
+func TestMouseAndTouchInteractionsAndToggle(t *testing.T) {
+	m := readyModel(t)
+	m.width, m.height = 100, 28
+	if !m.settings.Mouse || m.View().MouseMode != tea.MouseModeCellMotion {
+		t.Fatalf("mouse should default to on with MouseModeCellMotion, got mouse=%v mode=%v", m.settings.Mouse, m.View().MouseMode)
+	}
+
+	// Tapping second session row (Y=6) selects it; tapping it again attaches natively.
+	next, _ := m.Update(tea.MouseClickMsg{X: 8, Y: 6, Button: tea.MouseLeft})
+	m = next.(model)
+	if m.cursors[tabRunning] != 1 || m.selected.Kind != "" {
+		t.Fatalf("first tap should select row 1 without attaching: cursor=%d selected=%+v", m.cursors[tabRunning], m.selected)
+	}
+	next, _ = m.Update(tea.MouseClickMsg{X: 8, Y: 6, Button: tea.MouseLeft})
+	m = next.(model)
+	if m.selected.Kind != "attach" || m.selected.ID != m.tasks[1].Spec.ID {
+		t.Fatalf("second tap on selected row should attach: got %+v", m.selected)
+	}
+
+	// Tapping Settings tab on row 2 switches to Settings; tapping Mouse row toggles it off.
+	m.quitting = false
+	m.selected = Selection{}
+	next, _ = m.Update(tea.MouseClickMsg{X: 16, Y: 2, Button: tea.MouseLeft})
+	m = next.(model)
+	if m.tab != m.settingsTab() || m.mode != "settings" {
+		t.Fatalf("tapping Settings tab failed: tab=%d mode=%q", m.tab, m.mode)
+	}
+	// Mouse row is index 8 -> Y = 6 + 8 = 14.
+	next, _ = m.Update(tea.MouseClickMsg{X: 10, Y: 14, Button: tea.MouseLeft})
+	m = next.(model)
+	if m.draft.Mouse {
+		t.Fatal("tapping Mouse setting row did not toggle draft.Mouse to false")
+	}
+	// Disabling Mouse setting turns off MouseModeCellMotion on normal TUI tabs.
+	m.settings.Mouse = false
+	m.selectTab(tabRunning)
+	if m.View().MouseMode != tea.MouseModeNone {
+		t.Fatalf("expected MouseModeNone when Mouse=false, got %v", m.View().MouseMode)
+	}
+}
+
+func TestPreviewThresholdAndSessionListScrollbar(t *testing.T) {
+	m := readyModel(t)
+	// Preview hides below 20 rows or below 36 columns, and shows at 44x20+ (including portrait Termius).
+	for _, hidden := range [][2]int{{100, 19}, {100, 17}, {35, 30}, {30, 24}} {
+		m.width, m.height = hidden[0], hidden[1]
+		if m.previewVisible() {
+			t.Fatalf("expected preview hidden at %dx%d", hidden[0], hidden[1])
+		}
+	}
+	for _, shown := range [][2]int{{44, 24}, {80, 20}, {80, 24}} {
+		m.width, m.height = shown[0], shown[1]
+		if !m.previewVisible() {
+			t.Fatalf("expected preview visible at %dx%d", shown[0], shown[1])
+		}
+	}
+
+	// Add 15 sessions so len(entries) > listHeight and verify scrollbar renders & scrubs.
+	for i := 0; i < 15; i++ {
+		m.tasks = append(m.tasks, record(t, fmt.Sprintf("job-%02d", i), task.Running))
+	}
+	m.shortIDs = task.ShortIDs(m.tasks)
+	m.width, m.height = 100, 26
+	view := ansi.Strip(m.View().Content)
+	if !strings.Contains(view, "┃") || !strings.Contains(view, "│") {
+		t.Fatalf("expected vertical scrollbar thumb/track when session list overflows:\n%s", view)
+	}
+	// Clicking bottom of list scrollbar scrubs cursor to the last session.
+	listH, _ := m.browseHeights()
+	next, _ := m.Update(tea.MouseClickMsg{X: m.width - 1, Y: 5 + listH - 1, Button: tea.MouseLeft})
+	m = next.(model)
+	if m.cursors[tabRunning] != len(m.sessionEntries())-1 {
+		t.Fatalf("clicking bottom of scrollbar did not jump to last entry: got %d, want %d", m.cursors[tabRunning], len(m.sessionEntries())-1)
 	}
 }

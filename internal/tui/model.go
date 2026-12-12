@@ -31,7 +31,7 @@ const (
 	tabPluginStart
 )
 
-const baseSettingsCount = 8
+const baseSettingsCount = 9
 
 type Backend interface {
 	service.TaskList
@@ -172,6 +172,9 @@ type model struct {
 	previewID                            task.ID
 	previewRows                          int
 	previewOffset                        int
+	previewDragActive                    bool
+	previewDragY                         int
+	listDragActive                       bool
 	previewCancel                        context.CancelFunc
 	previewCh                            <-chan protocol.PreviewMessage
 	previewLines                         map[task.ID][]string
@@ -674,28 +677,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.MouseMsg:
-		if m.pluginFocused && m.pluginSession != nil {
-			if data := encodeMouseMsg(msg, 4, m.pluginBodyHeight(), max(1, m.width)); len(data) > 0 {
-				sess := m.pluginSession
-				return m, func() tea.Msg {
-					_ = sess.Write(data)
-					return nil
-				}
-			}
-			return m, nil
-		}
-		if wheel, ok := msg.(tea.MouseWheelMsg); ok && m.tab == tabRunning && m.mode == "" && m.previewVisible() {
-			if !m.suppressScrollArrowsUntil.IsZero() && time.Now().Before(m.suppressScrollArrowsUntil) {
-				return m, nil
-			}
-			switch wheel.Button {
-			case tea.MouseWheelUp:
-				m.scrollPreview(3)
-			case tea.MouseWheelDown:
-				m.scrollPreview(-3)
-			}
-		}
-		return m, nil
+		return m.handleMouse(msg)
 	case previewInit:
 		m.previewStartedOnce = true
 		return m, nil
@@ -1475,6 +1457,8 @@ func (m *model) adjustSetting(step int) {
 		m.draft.SwitchLimitKB = cycle(m.draft.SwitchLimitKB, config.SwitchLimitOptions(), step)
 	case 7:
 		m.draft.BurstLimitKB = cycle(m.draft.BurstLimitKB, config.BurstLimitOptions(), step)
+	case 8:
+		m.draft.Mouse = !m.draft.Mouse
 	default:
 		idx := m.settingRow - baseSettingsCount
 		if idx >= 0 && idx < len(m.allPlugins) {

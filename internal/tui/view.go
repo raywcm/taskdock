@@ -507,6 +507,7 @@ func (m model) settingsView(width int) []string {
 		[2]string{t("show_tmux"), onOff(m.draft.ShowTmux)},
 		[2]string{t("switch_limit"), config.FormatBurstLimit(m.draft.SwitchLimitKB)},
 		[2]string{t("burst_limit"), config.FormatBurstLimit(m.draft.BurstLimitKB)},
+		[2]string{t("mouse"), onOff(m.draft.Mouse)},
 	)
 	for _, plugin := range m.allPlugins {
 		options = append(options, [2]string{
@@ -608,14 +609,23 @@ func (m model) View() tea.View {
 	} else {
 		compact := m.height < 18
 		lines = []string{m.header(width), "", m.tabs(width), p.rule(width)}
-		c := m.columns(max(1, width-2))
+		entries := m.sessionEntries()
+		footer := m.footer(width)
+		headerExtra := 0
+		if !compact {
+			headerExtra = 1
+		}
+		bodyHeight := max(1, m.height-len(lines)-headerExtra-len(footer))
+		visible := bodyHeight
+		hasScroll := m.ready && len(entries) > visible && width >= 20
+		rowWidth := width
+		if hasScroll {
+			rowWidth = width - 2
+		}
+		c := m.columns(max(1, rowWidth-2))
 		if !compact {
 			lines = append(lines, m.columnHeader(c))
 		}
-		entries := m.sessionEntries()
-		footer := m.footer(width)
-		bodyHeight := max(1, m.height-len(lines)-len(footer))
-		visible := bodyHeight
 		cursor := m.cursors[tabRunning]
 		start := max(0, cursor-visible+1)
 		drawn := 0
@@ -627,7 +637,11 @@ func (m model) View() tea.View {
 			drawn = 1
 		} else {
 			for i := start; i < min(len(entries), start+visible); i++ {
-				lines = append(lines, p.card(m.entryText(entries[i], c), width, i == cursor))
+				rowLine := p.card(m.entryText(entries[i], c), rowWidth, i == cursor)
+				if hasScroll {
+					rowLine = fit(rowLine, rowWidth) + " " + m.scrollbarGlyph(drawn, visible, len(entries), start)
+				}
+				lines = append(lines, rowLine)
 				drawn++
 			}
 		}
@@ -650,7 +664,7 @@ func (m model) View() tea.View {
 	}
 	view := tea.NewView(content)
 	view.AltScreen = true
-	if m.pluginFocused || (m.tab == tabRunning && m.mode == "" && m.previewVisible()) {
+	if m.pluginFocused || (m.settings.Mouse && !m.tooSmall()) {
 		view.MouseMode = tea.MouseModeCellMotion
 	}
 	return view

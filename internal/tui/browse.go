@@ -16,6 +16,8 @@ import (
 const (
 	previewSwitchDebounce = 40 * time.Millisecond
 	previewHistoryLines   = 200
+	minPreviewHeight      = 20
+	minPreviewWidth       = 36
 )
 
 type previewInit struct{}
@@ -41,9 +43,10 @@ type previewFrame struct {
 }
 
 // previewVisible reports whether the Sessions tab should display the lower
-// golden-ratio read-only preview pane. Automatically disables on short windows.
+// golden-ratio read-only preview pane. Automatically disables on short or
+// narrow terminals (such as split panes or portrait mobile SSH screens).
 func (m model) previewVisible() bool {
-	if !m.settings.ShowPreview || m.height < 18 {
+	if !m.settings.ShowPreview || m.height < minPreviewHeight || m.width < minPreviewWidth {
 		return false
 	}
 	_, previewContent := m.browseHeights()
@@ -53,7 +56,7 @@ func (m model) previewVisible() bool {
 // browseHeights splits the available body rows between the upper session list
 // and the lower read-only preview using the golden ratio (~38.2% / ~61.8%).
 func (m model) browseHeights() (listHeight, previewContent int) {
-	if m.height < 18 {
+	if m.height < minPreviewHeight || m.width < minPreviewWidth {
 		return max(1, m.height-5), 0
 	}
 	const topChrome = 5    // header, blank, tabs, rule, column header
@@ -220,23 +223,61 @@ func (m *model) scrollPreview(delta int) {
 	m.previewOffset = next
 }
 
+func (m model) scrollbarGlyph(row, visible, total, start int) string {
+	if total <= visible || visible <= 0 {
+		return ""
+	}
+	p := m.palette()
+	thumbH := max(1, visible*visible/total)
+	if thumbH >= visible {
+		thumbH = max(1, visible-1)
+	}
+	maxStart := max(1, total-visible)
+	maxThumbTop := max(0, visible-thumbH)
+	thumbTop := (start*maxThumbTop + maxStart/2) / maxStart
+	if thumbTop < 0 {
+		thumbTop = 0
+	}
+	if thumbTop > maxThumbTop {
+		thumbTop = maxThumbTop
+	}
+	if row >= thumbTop && row < thumbTop+thumbH {
+		return p.accent.Render("┃")
+	}
+	return p.muted.Render("│")
+}
+
 func (m model) sessionsWithPreview(width int) []string {
 	p := m.palette()
 	lines := []string{m.header(width), "", m.tabs(width), p.rule(width)}
-	c := m.columns(max(1, width-2))
-	lines = append(lines, m.columnHeader(c))
 
 	listHeight, previewContent := m.browseHeights()
 	entries := m.sessionEntries()
+	hasScroll := len(entries) > listHeight && width >= 20
+	rowWidth := width
+	if hasScroll {
+		rowWidth = width - 2
+	}
+	c := m.columns(max(1, rowWidth-2))
+	lines = append(lines, m.columnHeader(c))
+
 	cursor := m.cursors[tabRunning]
 	start := max(0, cursor-listHeight+1)
 	drawn := 0
 	for i := start; i < min(len(entries), start+listHeight); i++ {
-		lines = append(lines, p.card(m.entryText(entries[i], c), width, i == cursor))
+		rowLine := p.card(m.entryText(entries[i], c), rowWidth, i == cursor)
+		if hasScroll {
+			rowLine = fit(rowLine, rowWidth) + " " + m.scrollbarGlyph(drawn, listHeight, len(entries), start)
+		}
+		lines = append(lines, rowLine)
 		drawn++
 	}
 	for drawn < listHeight {
-		lines = append(lines, "")
+		if hasScroll {
+			lines = append(lines, strings.Repeat(" ", rowWidth+1)+m.scrollbarGlyph(drawn, listHeight, len(entries), start))
+		} else {
+			lines = append(lines, "")
+		}
 		drawn++
 	}
 	if previewContent > 0 {

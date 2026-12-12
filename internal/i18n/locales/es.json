@@ -168,7 +168,8 @@
     "activity_idle": "Espera",
     "activity_alert": "Alerta",
     "help_scroll_preview": "Desplazar vista previa",
-    "show_tmux": "Sesiones tmux"
+    "show_tmux": "Sesiones tmux",
+    "mouse": "Ratón / táctil"
   },
   "cli": {
     "disconnect existing controllers and take control": "desconectar a los controladores y tomar el control",

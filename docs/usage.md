@@ -142,6 +142,7 @@ tdock settings set refresh 2              # 1, 2, or 5 seconds
 tdock settings set resources on           # on, off
 tdock settings set preview on             # on, off
 tdock settings set tmux on                # on, off
+tdock settings set mouse on               # on, off (TUI mouse & touch clicks)
 tdock settings set switch-limit 64k       # fast replay limit on switch
 tdock settings set burst-limit 512k       # full history / burst resync limit
 tdock settings set plugin:metra on        # toggle an individual plugin tab

@@ -732,7 +732,7 @@ def check_plugin_tab_live_preview_and_handoff(h):
         # Settings can disable the plugin and remove its tab.
         os.write(fd, b",")
         wait_view(fd, term, lambda s: "Plugin · Monitor" in s, timeout=3)
-        os.write(fd, b"\x1b[B" * 8 + b"\x1b[C\r")
+        os.write(fd, b"\x1b[B" * 9 + b"\x1b[C\r")
         wait_view(fd, term, lambda s: "Settings saved" in s and "Monitor" not in term.display[2], timeout=3)
         os.write(fd, b"q")
         assert h.join(pid) == 0

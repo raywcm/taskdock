@@ -558,7 +558,7 @@ func NewRoot() *cobra.Command {
 			return json.NewEncoder(cmd.OutOrStdout()).Encode(settings)
 		}
 		l := i18n.New(settings.Language)
-		_, err = fmt.Fprintf(cmd.OutOrStdout(), "TaskDock · %s\n%s: %s (%s)\n%s: %s\n%s: %ds\n%s: %t\n%s: %t\n%s: %t\n%s: %s\n%s: %s\n%s: %s\n", l.Text("settings"), l.Text("language"), settings.Language, l.Language, l.Text("color_mode"), settings.ColorMode, l.Text("interval"), settings.RefreshSeconds, l.Text("resources"), settings.ShowResources, l.Text("show_preview"), settings.ShowPreview, l.Text("show_tmux"), settings.ShowTmux, l.Text("switch_limit"), config.FormatBurstLimit(settings.SwitchLimitKB), l.Text("burst_limit"), config.FormatBurstLimit(settings.BurstLimitKB), l.Text("default_tab"), settings.DefaultTab)
+		_, err = fmt.Fprintf(cmd.OutOrStdout(), "TaskDock · %s\n%s: %s (%s)\n%s: %s\n%s: %ds\n%s: %t\n%s: %t\n%s: %t\n%s: %t\n%s: %s\n%s: %s\n%s: %s\n", l.Text("settings"), l.Text("language"), settings.Language, l.Language, l.Text("color_mode"), settings.ColorMode, l.Text("interval"), settings.RefreshSeconds, l.Text("resources"), settings.ShowResources, l.Text("show_preview"), settings.ShowPreview, l.Text("show_tmux"), settings.ShowTmux, l.Text("mouse"), settings.Mouse, l.Text("switch_limit"), config.FormatBurstLimit(settings.SwitchLimitKB), l.Text("burst_limit"), config.FormatBurstLimit(settings.BurstLimitKB), l.Text("default_tab"), settings.DefaultTab)
 		return err
 	}}
 	preferences.Flags().Bool("json", false, "print JSON")

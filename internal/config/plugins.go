@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -78,7 +79,7 @@ func UserPluginsDir() (string, error) {
 	return filepath.Join(filepath.Clean(base), "taskdock", "plugins"), nil
 }
 
-// ValidatePlugin verifies that a plugin manifest has a valid ID and command.
+// ValidatePlugin verifies that a plugin manifest has a valid ID, command, and env.
 func ValidatePlugin(p Plugin) error {
 	id := strings.TrimSpace(p.ID)
 	if !validPluginID(id) {
@@ -87,12 +88,26 @@ func ValidatePlugin(p Plugin) error {
 	if len(p.Command) == 0 || strings.TrimSpace(p.Command[0]) == "" {
 		return errors.New("plugin command is required")
 	}
+	for _, arg := range p.Command {
+		if strings.ContainsRune(arg, 0) {
+			return errors.New("plugin command must not contain NUL bytes")
+		}
+	}
+	for k, v := range p.Env {
+		if k == "" || strings.ContainsAny(k, "=\x00") || strings.ContainsRune(v, 0) {
+			return fmt.Errorf("invalid plugin env entry %q", k)
+		}
+	}
 	return nil
 }
 
 // SavePlugin writes a plugin manifest atomically to <dir>/<id>.json.
 func SavePlugin(dir string, p Plugin) (string, error) {
 	p.ID = strings.TrimSpace(p.ID)
+	if len(p.Command) > 0 {
+		p.Command = append([]string(nil), p.Command...)
+		p.Command[0] = strings.TrimSpace(p.Command[0])
+	}
 	if err := ValidatePlugin(p); err != nil {
 		return "", err
 	}
@@ -134,17 +149,58 @@ func SavePlugin(dir string, p Plugin) (string, error) {
 	return dest, nil
 }
 
-// RemovePlugin deletes <dir>/<id>.json if present.
+func readBoundedManifest(full string) ([]byte, error) {
+	info, err := os.Stat(full)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > 64*1024 {
+		return nil, errors.New("manifest is not a bounded regular file")
+	}
+	f, err := os.Open(full)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, 64*1024+1))
+	if err != nil || len(data) > 64*1024 {
+		return nil, errors.New("manifest exceeds size limit")
+	}
+	return data, nil
+}
+
+// RemovePlugin deletes <dir>/<id>.json, or any *.json manifest in dir with matching ID.
 func RemovePlugin(dir, id string) (string, error) {
 	id = strings.TrimSpace(id)
 	if !validPluginID(id) {
 		return "", fmt.Errorf("invalid plugin id %q", id)
 	}
 	dest := filepath.Join(dir, id+".json")
-	if err := os.Remove(dest); err != nil {
-		return "", err
+	if err := os.Remove(dest); err == nil || !errors.Is(err, os.ErrNotExist) {
+		return dest, err
 	}
-	return dest, nil
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", os.ErrNotExist
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		full := filepath.Join(dir, entry.Name())
+		data, rerr := readBoundedManifest(full)
+		if rerr != nil {
+			continue
+		}
+		var p Plugin
+		if json.Unmarshal(data, &p) == nil && strings.TrimSpace(p.ID) == id {
+			if err := os.Remove(full); err != nil {
+				return "", err
+			}
+			return full, nil
+		}
+	}
+	return "", os.ErrNotExist
 }
 
 // DiscoverPlugins reads all valid plugin manifests from <stateDir>/plugins
@@ -174,8 +230,8 @@ func DiscoverPlugins(stateDir string, includeUserDir bool) []Plugin {
 				continue
 			}
 			full := filepath.Join(dir, entry.Name())
-			data, err := os.ReadFile(full)
-			if err != nil || len(data) > 64*1024 {
+			data, err := readBoundedManifest(full)
+			if err != nil {
 				continue
 			}
 			var p Plugin
@@ -183,11 +239,18 @@ func DiscoverPlugins(stateDir string, includeUserDir bool) []Plugin {
 				continue
 			}
 			p.ID = strings.TrimSpace(p.ID)
-			if !validPluginID(p.ID) || seen[p.ID] || len(p.Command) == 0 || strings.TrimSpace(p.Command[0]) == "" {
+			if len(p.Command) > 0 {
+				p.Command[0] = strings.TrimSpace(p.Command[0])
+			}
+			if ValidatePlugin(p) != nil || seen[p.ID] {
 				continue
 			}
 			if resolved, err := exec.LookPath(p.Command[0]); err == nil {
 				p.Resolved = resolved
+			} else if !strings.ContainsRune(p.Command[0], filepath.Separator) {
+				if resolved := findExecutable(p.Command[0]); resolved != "" {
+					p.Resolved = resolved
+				}
 			}
 			p.Source = full
 			seen[p.ID] = true

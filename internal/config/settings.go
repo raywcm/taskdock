@@ -282,6 +282,9 @@ func parseByteLimitKB(name, value string, minKB, maxKB int) (int, error) {
 	if err != nil || n <= 0 {
 		return 0, fmt.Errorf("%s must be between %s and %s (e.g. 64k, 512k, 2m, 8m)", name, FormatBurstLimit(minKB), FormatBurstLimit(maxKB))
 	}
+	if n > maxKB/mult {
+		return 0, fmt.Errorf("%s must be between %d KB and %d KB", name, minKB, maxKB)
+	}
 	kb := n * mult
 	if kb < minKB || kb > maxKB {
 		return 0, fmt.Errorf("%s must be between %d KB and %d KB", name, minKB, maxKB)

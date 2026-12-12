@@ -615,7 +615,33 @@ func (m model) renderGroupTile(member sessionEntry, width, height int) []string 
 	return out
 }
 
+func (m *model) prunePreviewCache() {
+	if len(m.previewLines) == 0 {
+		return
+	}
+	live := make(map[task.ID]bool, len(m.tasks)+len(m.tmuxSessions)*2)
+	for _, r := range m.tasks {
+		if m.visibleRunning(r) {
+			live[r.Spec.ID] = true
+		}
+	}
+	for _, s := range m.tmuxSessions {
+		live[task.ID(tmuxIDPrefix+s.Name)] = true
+		for _, w := range s.WindowList {
+			live[task.ID(fmt.Sprintf("%s%s:%d", tmuxIDPrefix, s.Name, w.Index))] = true
+		}
+	}
+	for id := range m.previewLines {
+		if !live[id] {
+			delete(m.previewLines, id)
+		}
+	}
+}
+
 func (m model) groupPreviewLines(width, height int, members []sessionEntry) []string {
+	if len(members) > maxGroupPreviewSubs {
+		members = members[:maxGroupPreviewSubs]
+	}
 	if len(members) == 0 || height <= 0 {
 		return nil
 	}
@@ -654,6 +680,9 @@ func (m model) groupPreviewLines(width, height int, members []sessionEntry) []st
 }
 
 func (m model) groupMemberAtPreview(width, height, relX, relY int, members []sessionEntry) (sessionEntry, bool) {
+	if len(members) > maxGroupPreviewSubs {
+		members = members[:maxGroupPreviewSubs]
+	}
 	if len(members) == 0 || relX < 0 || relY < 0 || relY >= height {
 		return sessionEntry{}, false
 	}
@@ -751,7 +780,48 @@ func (m model) previewBody(width, height int) []string {
 	return out
 }
 
+// normalizeOSCBel converts BEL-terminated OSC sequences (\x1b]...\x07) to
+// ST-terminated (\x1b]...\x1b\\) so stripping stray BEL bytes does not leave
+// unterminated OSC sequences that swallow the rest of a preview line.
+func normalizeOSCBel(s string) string {
+	if !strings.Contains(s, "\x1b]") {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s) + 8)
+	inOSC := false
+	for i := 0; i < len(s); i++ {
+		if !inOSC {
+			if s[i] == '\x1b' && i+1 < len(s) && s[i+1] == ']' {
+				inOSC = true
+				b.WriteString("\x1b]")
+				i++
+				continue
+			}
+			b.WriteByte(s[i])
+			continue
+		}
+		if s[i] == '\x07' {
+			inOSC = false
+			b.WriteString("\x1b\\")
+			continue
+		}
+		if s[i] == '\x1b' && i+1 < len(s) && s[i+1] == '\\' {
+			inOSC = false
+			b.WriteString("\x1b\\")
+			i++
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	if inOSC {
+		b.WriteString("\x1b\\")
+	}
+	return b.String()
+}
+
 func sanitizePreviewLine(s string, width int) string {
+	s = normalizeOSCBel(s)
 	clean := strings.Map(func(r rune) rune {
 		switch {
 		case r == '\x1b':

@@ -154,14 +154,26 @@ func pluginCommand(stateDir *string, openStore func() (*service.Manager, error))
 		RunE: func(cmd *cobra.Command, args []string) error {
 			id := strings.TrimSpace(args[0])
 			dirs := make([]string, 0, 2)
-			if m, err := openStore(); err == nil {
+			var dirErr error
+			if m, err := openStore(); err != nil {
+				if !includeUser() {
+					return err
+				}
+				dirErr = err
+			} else {
 				dirs = append(dirs, filepath.Join(m.Store.Root(), "plugins"))
 			}
 			if includeUser() {
-				if userDir, err := config.UserPluginsDir(); err == nil {
-					if len(dirs) == 0 || dirs[0] != userDir {
-						dirs = append(dirs, userDir)
+				userDir, err := config.UserPluginsDir()
+				if err != nil {
+					if len(dirs) == 0 {
+						return err
 					}
+					if dirErr == nil {
+						dirErr = err
+					}
+				} else if len(dirs) == 0 || dirs[0] != userDir {
+					dirs = append(dirs, userDir)
 				}
 			}
 			for _, dir := range dirs {
@@ -173,6 +185,9 @@ func pluginCommand(stateDir *string, openStore func() (*service.Manager, error))
 				if !errors.Is(err, os.ErrNotExist) {
 					return err
 				}
+			}
+			if dirErr != nil {
+				return dirErr
 			}
 			return fmt.Errorf("plugin %q not found", id)
 		},

@@ -233,7 +233,12 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 		}()
 		var pending []Incoming
 		if restore != nil {
-			if err := writeTTY(attachCtx, fd, []byte(identity.start())); err != nil {
+			var legacyPrelude bytes.Buffer
+			legacyPrelude.WriteString(identity.start())
+			if options.SyncHeld {
+				legacyPrelude.WriteString("\x1b[?2026l")
+			}
+			if err := writeTTY(attachCtx, fd, legacyPrelude.Bytes()); err != nil {
 				return err
 			}
 			titleActive = true
@@ -280,7 +285,7 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 					// never flash a blank screen or floating banner while the
 					// snapshot frames stream in. The snapshot itself emits
 					// ?2026l once complete.
-					prelude.WriteString("\x1b[?2026h\x1b[?25l")
+					prelude.WriteString("\x1b[?2026h\x1b[?6l\x1b[?25l")
 					// Clear viewport (2J) BEFORE scrollback (3J) so terminals
 					// that push cleared lines into scrollback also erase them.
 					prelude.WriteString("\x1b[H\x1b[2J\x1b[3J")
@@ -303,7 +308,7 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 			} else {
 				var prelude bytes.Buffer
 				prelude.WriteString(identity.start())
-				if options.SyncHeld && session.Welcome.SnapshotBytes == 0 {
+				if options.SyncHeld && (session.Welcome.Replay != "snapshot" || session.Welcome.SnapshotBytes == 0) {
 					prelude.WriteString("\x1b[?2026l")
 				}
 				if err := writeTTY(attachCtx, fd, prelude.Bytes()); err != nil {
@@ -471,7 +476,7 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 							case <-timer.C:
 							}
 							var backfillPrelude bytes.Buffer
-							backfillPrelude.WriteString("\x1b[?2026h\x1b[?25l\x1b[H\x1b[2J\x1b[3J")
+							backfillPrelude.WriteString("\x1b[?2026h\x1b[?6l\x1b[?25l\x1b[H\x1b[2J\x1b[3J")
 							backfillPrelude.WriteString(identity.banner())
 							if take < n {
 								backfillPrelude.Write(payload[take:])
@@ -620,6 +625,14 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 
 func ResetModes(output io.Writer) error {
 	return resetModes(output, true)
+}
+
+// ResetModesForOutput resets terminal modes while emitting ?1049l only if the
+// provided output stream left the terminal in the alternate screen buffer.
+func ResetModesForOutput(output io.Writer, data []byte) error {
+	tracker := newAltScreenTracker()
+	tracker.Feed(data)
+	return resetModes(output, tracker.Active())
 }
 
 // ResetModesMain resets standard terminal input/display modes without leaving
@@ -811,16 +824,15 @@ func (t *altScreenTracker) Feed(p []byte) {
 	defer t.mu.Unlock()
 	for i := 0; i < len(p); {
 		if t.parser.State() == parser.GroundState {
-			esc := bytes.IndexByte(p[i:], 0x1b)
-			csi := bytes.IndexByte(p[i:], 0x9b)
-			next := esc
-			if csi >= 0 && (next < 0 || csi < next) {
-				next = csi
+			// Fast-skip plain ASCII (< 0x80, != ESC). Never skip bytes >= 0x80 so
+			// UTF-8 lead bytes enter Utf8State and continuation byte 0x9B is not
+			// misparsed as 8-bit C1 CSI.
+			for i < len(p) && p[i] < 0x80 && p[i] != 0x1b {
+				i++
 			}
-			if next < 0 {
+			if i >= len(p) {
 				return
 			}
-			i += next
 		}
 		t.parser.Advance(p[i])
 		i++

@@ -197,6 +197,8 @@ func NewRoot() *cobra.Command {
 						attachTask(r, action.Mode, action.SyncHeld, action.FullHistory)
 					case "attach-tmux":
 						releaseSync(action.SyncHeld)
+						touchedMain = true
+						lastMain = terminal.MainSessionCursor{}
 						if err := pause(func() error {
 							return terminal.AttachTmux(cmd.Context(), action.Name, input, output)
 						}); err != nil {
@@ -235,6 +237,9 @@ func NewRoot() *cobra.Command {
 							lastMain = res.MainCursor
 						}
 						pendingInput = res.UnreadInput
+						if res.RecentScroll {
+							suppressScrollArrowsUntil = time.Now().Add(400 * time.Millisecond)
+						}
 						if res.SwitchPrev && notice == nil && prevAttached != "" && prevAttached != r.Spec.ID {
 							if nextRec, resErr := manager.Resolve(cmd.Context(), string(prevAttached)); resErr == nil && nextRec.Runtime != nil && nextRec.Runtime.State == task.Running {
 								pendingInput = nil
@@ -245,6 +250,7 @@ func NewRoot() *cobra.Command {
 						releaseSync(action.SyncHeld)
 					}
 					if cmd.Context().Err() != nil {
+						cleanupExit(false)
 						return cmd.Context().Err()
 					}
 				}
@@ -612,14 +618,14 @@ func attachCreated(ctx context.Context, m *service.Manager, r task.Record, input
 		if err := terminal.WithRaw(input, func() error { _, err := output.Write(data); return err }); err != nil {
 			return terminal.AttachResult{}, err
 		}
-		if err := terminal.ResetModes(output); err != nil {
+		if err := terminal.ResetModesForOutput(output, data); err != nil {
 			return terminal.AttachResult{}, err
 		}
 		code := 1
 		if r.Runtime != nil && r.Runtime.ExitCode != nil {
 			code = *r.Runtime.ExitCode
 		}
-		return terminal.AttachResult{ExitCode: code}, nil
+		return terminal.AttachResult{ExitCode: code, TouchedMain: true}, nil
 	}
 	if r.Runtime != nil && (r.Runtime.State == task.Exited || r.Runtime.State == task.Failed) {
 		return showFinished(r)

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"io"
 	"slices"
@@ -41,6 +42,8 @@ func sendInputCommand(open func() (*service.Manager, error)) *cobra.Command {
 			return err
 		}
 		defer session.Close()
+		stopCancel := context.AfterFunc(cmd.Context(), func() { _ = session.Close() })
+		defer stopCancel()
 		if !slices.Contains(session.Welcome.Capabilities, protocol.GuardedInputCapability) {
 			return errors.New("this broker requires an update for guarded input")
 		}

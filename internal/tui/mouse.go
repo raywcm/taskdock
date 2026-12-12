@@ -64,6 +64,9 @@ func (m model) tabIndexAt(width, x int) (int, bool) {
 }
 
 func (m model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
+	if m.quitting || m.tooSmall() {
+		return m, nil
+	}
 	// When focused inside a plugin tab, tapping the top tab bar exits focus and
 	// switches tabs (essential for touch clients like Termius); all other mouse
 	// events in the plugin viewport forward directly as SGR 1006 sequences.
@@ -87,7 +90,7 @@ func (m model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	if !m.settings.Mouse || m.tooSmall() {
+	if !m.settings.Mouse {
 		return m, nil
 	}
 
@@ -195,8 +198,8 @@ func (m model) handleMouseClick(click tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 	if _, ok := m.currentPlugin(); ok && m.mode == "" {
 		bodyHeight := m.pluginBodyHeight()
 		if click.Y >= 4 && click.Y < 4+bodyHeight {
-			m.pluginFocused = true
 			if m.pluginSession != nil {
+				m.pluginFocused = true
 				if data := encodeMouseMsg(click, 4, bodyHeight, width); len(data) > 0 {
 					sess := m.pluginSession
 					return m, func() tea.Msg {
@@ -204,6 +207,10 @@ func (m model) handleMouseClick(click tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 						return nil
 					}
 				}
+			} else if m.pluginExited || m.pluginErr != nil {
+				m.pluginExited = false
+				m.pluginErr = nil
+				m.pluginID = ""
 			}
 		}
 		return m, nil
@@ -261,7 +268,7 @@ func (m model) handleMouseClick(click tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 			visible = max(1, listHeight)
 			dividerY = listTop + listHeight
 		} else {
-			visible = max(1, m.height-listTop-3)
+			visible = max(1, m.height-listTop-m.nonPreviewFooterHeight())
 			dividerY = m.height
 		}
 		start := max(0, m.cursors[tabRunning]-visible+1)
@@ -300,27 +307,29 @@ func (m model) handleMouseClick(click tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 		}
-		if m.previewVisible() && click.Y >= dividerY && click.Y < m.height-1 {
-			if cur, ok := m.currentEntry(); ok && isGroupHeader(cur) && click.Y > dividerY {
-				_, previewContent := m.browseHeights()
-				members := m.groupMembers(cur)
-				if member, hit := m.groupMemberAtPreview(width, previewContent, click.X, click.Y-(dividerY+1), members); hit {
-					// Expand group if collapsed and jump cursor directly to the clicked member!
-					if m.collapsed != nil {
-						delete(m.collapsed, cur.id)
-					}
-					for i, ent := range m.sessionEntries() {
-						if ent.id == member.id {
-							m.initial = ""
-							m.cursors[tabRunning] = i
-							m.previewOffset = 0
-							return m, nil
+		if m.previewVisible() {
+			_, previewContent := m.browseHeights()
+			if click.Y >= dividerY && click.Y < dividerY+1+previewContent {
+				if cur, ok := m.currentEntry(); ok && isGroupHeader(cur) && click.Y > dividerY {
+					members := m.groupMembers(cur)
+					if member, hit := m.groupMemberAtPreview(width, previewContent, click.X, click.Y-(dividerY+1), members); hit {
+						// Expand group if collapsed and jump cursor directly to the clicked member!
+						if m.collapsed != nil {
+							delete(m.collapsed, cur.id)
+						}
+						for i, ent := range m.sessionEntries() {
+							if ent.id == member.id {
+								m.initial = ""
+								m.cursors[tabRunning] = i
+								m.previewOffset = 0
+								return m, nil
+							}
 						}
 					}
 				}
+				m.previewDragActive = true
+				m.previewDragY = click.Y
 			}
-			m.previewDragActive = true
-			m.previewDragY = click.Y
 		}
 	}
 	return m, nil
@@ -346,10 +355,10 @@ func (m model) handleDialogClick(click tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 
 	// Clicking outside a modal cancels it cleanly.
 	if click.X < x0 || click.X >= x0+renderedW || click.Y < y0 || click.Y >= y0+renderedH {
-		if m.mode == "group" {
+		if m.mode == "group" || m.mode == "new" || m.mode == "rename" {
 			m.input.Blur()
 		}
-		m.mode = ""
+		m.mode = m.idleMode()
 		m.message = ""
 		return m, nil
 	}
@@ -384,14 +393,40 @@ func (m model) handleDialogClick(click tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	// Confirmation dialogs: [ Cancel ]   [ Action ] sits right above the hint line.
+	// Confirmation dialogs: [ Cancel ]   [ Action ] sits right above the hint line
+	// (or stacked onto two lines when narrow). Match dialogBody's exact button bounds.
 	if m.mode == "stop" || m.mode == "delete" || m.mode == "takeover" || m.mode == "name-conflict" {
-		if bodyRow == len(body)-2 {
-			confirm := click.X >= x0+renderedW/2
-			if confirm {
-				return m.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
+		t := m.locale().Text
+		action := t("stop_action")
+		switch m.mode {
+		case "delete":
+			action = t("delete")
+		case "takeover":
+			action = t("mode_takeover")
+		case "name-conflict":
+			action = t("use_name")
+		}
+		cancelBtn := p.choice("[ "+t("cancel")+" ]", m.confirmChoice == 0)
+		actionBtn := p.choice("[ "+action+" ]", m.confirmChoice == 1)
+		stacked := ansi.StringWidth(cancelBtn+"   "+actionBtn) > textWidth
+		if stacked {
+			if bodyRow == len(body)-3 {
+				return m.update(tea.KeyPressMsg{Code: tea.KeyEscape})
 			}
-			return m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+			if bodyRow == len(body)-2 {
+				return m.update(tea.KeyPressMsg{Code: 'y', Text: "y"})
+			}
+		} else if bodyRow == len(body)-2 {
+			contentX := x0 + 3 // 1 border + 2 horizontal padding
+			cancelW := ansi.StringWidth(cancelBtn)
+			actionW := ansi.StringWidth(actionBtn)
+			if click.X >= contentX && click.X < contentX+cancelW {
+				return m.update(tea.KeyPressMsg{Code: tea.KeyEscape})
+			}
+			actionStart := contentX + cancelW + 3
+			if click.X >= actionStart && click.X < actionStart+actionW {
+				return m.update(tea.KeyPressMsg{Code: 'y', Text: "y"})
+			}
 		}
 	}
 	return m, nil
@@ -412,7 +447,7 @@ func (m *model) scrubSessionScrollbar(y int) {
 		listHeight, _ := m.browseHeights()
 		visible = max(1, listHeight)
 	} else {
-		visible = max(1, m.height-listTop-3)
+		visible = max(1, m.height-listTop-m.nonPreviewFooterHeight())
 	}
 	if len(entries) <= visible {
 		return

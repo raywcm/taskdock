@@ -3,7 +3,9 @@ package metrics
 import (
 	"bufio"
 	"context"
+	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -11,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -68,6 +71,7 @@ type cachedHermesDB struct {
 }
 
 type agentTitleCache struct {
+	mu     sync.Mutex
 	claude map[string]cachedClaudeSession
 	codex  map[string]cachedCodexIndex
 	agy    map[string]cachedAgyDB
@@ -210,9 +214,10 @@ func (s *Sampler) ResolveAgentTitles(ctx context.Context, targets []PIDTarget) m
 		return out
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	snapshot := s.previous
-	if len(snapshot) == 0 || time.Since(s.at) > 500*time.Millisecond {
+	snapAt := s.at
+	s.mu.Unlock()
+	if len(snapshot) == 0 || time.Since(snapAt) > 500*time.Millisecond {
 		var err error
 		snapshot, err = processes(ctx)
 		if err != nil {
@@ -285,10 +290,8 @@ func (s *Sampler) ResolveAgentTitles(ctx context.Context, targets []PIDTarget) m
 	if len(cands) == 0 {
 		return out
 	}
-	if s.titles == nil {
-		s.titles = newAgentTitleCache()
-	}
-	for key, title := range s.titles.resolveAll(ctx, cands) {
+	titles := s.titleCache()
+	for key, title := range titles.resolveAll(ctx, cands) {
 		if rootPID, ok := pidByKey[key]; ok {
 			out[rootPID] = title
 		}
@@ -383,10 +386,15 @@ func (c *agentTitleCache) claudeTitle(pid int) string {
 func (c *agentTitleCache) claudeTitleFromFile(path string) string {
 	stamp, ok := statFileStamp(path, false)
 	if !ok {
+		c.mu.Lock()
 		delete(c.claude, path)
+		c.mu.Unlock()
 		return ""
 	}
-	if prev, ok := c.claude[path]; ok && prev.stamp == stamp {
+	c.mu.Lock()
+	prev, hit := c.claude[path]
+	c.mu.Unlock()
+	if hit && prev.stamp == stamp {
 		return prev.name
 	}
 	data, err := os.ReadFile(path)
@@ -400,7 +408,9 @@ func (c *agentTitleCache) claudeTitleFromFile(path string) string {
 		return ""
 	}
 	name := sanitizeAgentTitle(doc.Name)
+	c.mu.Lock()
 	c.claude[path] = cachedClaudeSession{stamp: stamp, name: name}
+	c.mu.Unlock()
 	return name
 }
 
@@ -432,11 +442,17 @@ func (c *agentTitleCache) agyTitle(ctx context.Context, paths []string) string {
 	if !exists {
 		return ""
 	}
-	if cached, hit := c.agy[dbPath]; hit && cached.stamp == stamp {
+	c.mu.Lock()
+	cached, hit := c.agy[dbPath]
+	c.mu.Unlock()
+	if hit && cached.stamp == stamp {
 		return cached.titles[convID]
 	}
 	rows, err := querySQLiteJSON(ctx, dbPath, "SELECT conversation_id, title FROM conversation_summaries WHERE title IS NOT NULL AND title != '' ORDER BY last_modified_time DESC LIMIT 500")
 	if err != nil {
+		if ctx.Err() != nil {
+			return ""
+		}
 		// Fall back if an older/test schema omits last_modified_time.
 		rows, err = querySQLiteJSON(ctx, dbPath, "SELECT conversation_id, title FROM conversation_summaries WHERE title IS NOT NULL AND title != ''")
 		if err != nil {
@@ -456,7 +472,9 @@ func (c *agentTitleCache) agyTitle(ctx context.Context, paths []string) string {
 			}
 		}
 	}
+	c.mu.Lock()
 	c.agy[dbPath] = cachedAgyDB{stamp: stamp, titles: titles}
+	c.mu.Unlock()
 	return titles[convID]
 }
 
@@ -467,7 +485,7 @@ func extractCodexRollout(paths []string) (codexHome, threadID string, ok bool) {
 			continue
 		}
 		marker := string(filepath.Separator) + "sessions" + string(filepath.Separator)
-		idx := strings.Index(p, marker)
+		idx := strings.LastIndex(p, marker)
 		if idx <= 0 {
 			continue
 		}
@@ -519,10 +537,15 @@ func (c *agentTitleCache) codexTitle(paths []string) string {
 func (c *agentTitleCache) codexTitleFromIndex(indexPath, threadID string) string {
 	stamp, ok := statFileStamp(indexPath, false)
 	if !ok {
+		c.mu.Lock()
 		delete(c.codex, indexPath)
+		c.mu.Unlock()
 		return ""
 	}
-	if cached, hit := c.codex[indexPath]; hit && cached.stamp == stamp {
+	c.mu.Lock()
+	cached, hit := c.codex[indexPath]
+	c.mu.Unlock()
+	if hit && cached.stamp == stamp {
 		return cached.titles[threadID]
 	}
 	f, err := os.Open(indexPath)
@@ -551,7 +574,9 @@ func (c *agentTitleCache) codexTitleFromIndex(indexPath, threadID string) string
 			}
 		}
 	}
+	c.mu.Lock()
 	c.codex[indexPath] = cachedCodexIndex{stamp: stamp, titles: titles}
+	c.mu.Unlock()
 	return titles[threadID]
 }
 
@@ -580,7 +605,10 @@ func (c *agentTitleCache) hermesTitle(ctx context.Context, cand agentCandidate, 
 		return ""
 	}
 	var rows []hermesSessionRow
-	if cached, hit := c.hermes[dbPath]; hit && cached.stamp == stamp {
+	c.mu.Lock()
+	cached, hit := c.hermes[dbPath]
+	c.mu.Unlock()
+	if hit && cached.stamp == stamp {
 		rows = cached.rows
 	} else {
 		rawRows, err := querySQLiteJSON(ctx, dbPath,
@@ -599,16 +627,22 @@ func (c *agentTitleCache) hermesTitle(ctx context.Context, cand agentCandidate, 
 			endedAt := asFloat(r[3])
 			title, _ := r[4].(string)
 			if cleaned := sanitizeAgentTitle(title); cleaned != "" {
+				cleanCWD := ""
+				if strings.TrimSpace(cwd) != "" {
+					cleanCWD = filepath.Clean(cwd)
+				}
 				rows = append(rows, hermesSessionRow{
 					id:        id,
-					cwd:       filepath.Clean(cwd),
+					cwd:       cleanCWD,
 					startedAt: startedAt,
 					endedAt:   endedAt,
 					title:     cleaned,
 				})
 			}
 		}
+		c.mu.Lock()
 		c.hermes[dbPath] = cachedHermesDB{stamp: stamp, rows: rows}
+		c.mu.Unlock()
 	}
 	return matchHermesSession(rows, cand.cwd, cand.record)
 }
@@ -630,16 +664,22 @@ func matchHermesSession(rows []hermesSessionRow, cwd string, r task.Record) stri
 	} else if !r.Spec.CreatedAt.IsZero() {
 		refUnix = float64(r.Spec.CreatedAt.Unix())
 	}
-	// Prefer open (ended_at == 0) sessions; among them, prefer matching cwd and closest start time.
+	// Prefer open (ended_at == 0) sessions; among them, prefer matching cwd and closest start time
+	// (or most recently started when no reference timestamp is available).
 	bestTitle := ""
 	bestScore := math.Inf(1)
 	for _, row := range rows {
 		if row.endedAt > 0 {
 			continue
 		}
-		score := math.Abs(row.startedAt - refUnix)
+		var score float64
+		if refUnix > 0 {
+			score = math.Abs(row.startedAt - refUnix)
+		} else {
+			score = -row.startedAt
+		}
 		if targetDir != "" && row.cwd != "" && row.cwd != targetDir {
-			score += 86400 // heavily prefer matching cwd
+			score += 1e12 // heavily prefer matching cwd
 		}
 		if score < bestScore {
 			bestScore = score
@@ -663,25 +703,31 @@ func querySQLiteJSON(ctx context.Context, dbPath, query string) ([][]any, error)
 			"    conn.close()\n"
 		cmd := exec.CommandContext(qctx, py, "-c", script, dbPath, query)
 		out, err := cmd.Output()
-		if err == nil {
-			var rows [][]any
-			if jerr := json.Unmarshal(out, &rows); jerr == nil {
-				return rows, nil
-			}
-		}
-	}
-	if sq, err := exec.LookPath("sqlite3"); err == nil {
-		cmd := exec.CommandContext(qctx, sq, "-readonly", "-noheader", "-separator", "\x1f", dbPath, query)
-		out, err := cmd.Output()
 		if err != nil {
 			return nil, err
 		}
 		var rows [][]any
-		scanner := bufio.NewScanner(strings.NewReader(string(out)))
-		for scanner.Scan() {
-			parts := strings.Split(scanner.Text(), "\x1f")
-			row := make([]any, len(parts))
-			for i, p := range parts {
+		if jerr := json.Unmarshal(out, &rows); jerr != nil {
+			return nil, jerr
+		}
+		return rows, nil
+	} else if !errors.Is(err, exec.ErrNotFound) {
+		return nil, err
+	}
+	if sq, err := exec.LookPath("sqlite3"); err == nil {
+		cmd := exec.CommandContext(qctx, sq, "-readonly", "-cmd", ".timeout 300", "-noheader", "-csv", dbPath, query)
+		out, err := cmd.Output()
+		if err != nil {
+			return nil, err
+		}
+		records, err := csv.NewReader(strings.NewReader(string(out))).ReadAll()
+		if err != nil {
+			return nil, err
+		}
+		rows := make([][]any, 0, len(records))
+		for _, rec := range records {
+			row := make([]any, len(rec))
+			for i, p := range rec {
 				row[i] = p
 			}
 			rows = append(rows, row)

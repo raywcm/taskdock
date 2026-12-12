@@ -11,11 +11,13 @@ import (
 	"net"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 
+	"github.com/charmbracelet/x/ansi"
 	"github.com/raywcm/taskdock/internal/broker"
 	"github.com/raywcm/taskdock/internal/ipc"
 	"github.com/raywcm/taskdock/internal/protocol"
@@ -53,7 +55,8 @@ type server struct {
 	connsMu      sync.Mutex
 	conns        map[*net.UnixConn]bool
 	slots        chan struct{}
-	attachMu     sync.Mutex // Serializes lease changes with PTY input and resizing.
+	attachMu     sync.Mutex // Serializes lease changes, draft tracking, and resizing.
+	writeMu      sync.Mutex // Serializes blocking PTY writes without stalling attachMu.
 	size         task.Size
 	shadow       *shadowScreen
 	draft        inputDraft
@@ -597,6 +600,9 @@ func (s *server) serve(conn *net.UnixConn) {
 		}
 	}
 	for {
+		if sub == nil {
+			_ = conn.SetReadDeadline(time.Now().Add(30 * time.Second))
+		}
 		frame, err := protocol.Read(conn)
 		if err != nil {
 			return
@@ -611,27 +617,17 @@ func (s *server) serve(conn *net.UnixConn) {
 			}
 			s.attachMu.Lock()
 			allowed := (sub == nil || s.hub.CanInput(sub)) && checker.ForegroundPID(request.PID)
-			if request.Idle && s.draft.pending {
-				s.attachMu.Unlock()
+			pending := request.Idle && s.draft.pending
+			s.attachMu.Unlock()
+			if pending {
 				reject("input_pending", errors.New("input draft is pending; submit or cancel it before delivery"))
 				return
 			}
-			if allowed {
-				for data := request.Data; len(data) > 0; {
-					count, writeErr := s.process.Write(data)
-					if writeErr != nil || count == 0 {
-						err = errors.Join(writeErr, io.ErrShortWrite)
-						break
-					}
-					data = data[count:]
-				}
-			}
-			s.attachMu.Unlock()
 			if !allowed {
 				reject("process_changed", errors.New("native program is no longer in the foreground"))
 				return
 			}
-			if err != nil {
+			if err = s.writeProcessInput(request.Data); err != nil {
 				reject("input_failed", err)
 				return
 			}
@@ -648,21 +644,13 @@ func (s *server) serve(conn *net.UnixConn) {
 			if allowed {
 				s.alertNs.Store(0)
 				s.draft.feed(frame.Payload)
-				for p := frame.Payload; len(p) > 0; {
-					n, writeErr := s.process.Write(p)
-					if writeErr != nil || n == 0 {
-						err = errors.Join(writeErr, io.ErrShortWrite)
-						break
-					}
-					p = p[n:]
-				}
 			}
 			s.attachMu.Unlock()
 			if !allowed {
 				denied("read_only", "connection has no input control")
 				return
 			}
-			if err != nil {
+			if s.writeProcessInput(frame.Payload) != nil {
 				return
 			}
 		case protocol.Resize:
@@ -708,16 +696,17 @@ func (s *server) serve(conn *net.UnixConn) {
 				return
 			}
 			if frame.Kind == protocol.Stop {
-				s.attachMu.Lock()
-				allowed := sub == nil || s.hub.CanInput(sub)
-				if allowed {
-					s.requestStop()
+				allowed := true
+				if sub != nil {
+					s.attachMu.Lock()
+					allowed = s.hub.CanInput(sub)
+					s.attachMu.Unlock()
 				}
-				s.attachMu.Unlock()
 				if !allowed {
 					denied("read_only", "read-only connections cannot stop the task")
 					return
 				}
+				s.requestStop()
 			}
 			if wire.Send(ipc.JSON(protocol.Pong, s.snapshot())) != nil {
 				return
@@ -727,6 +716,22 @@ func (s *server) serve(conn *net.UnixConn) {
 			return
 		}
 	}
+}
+
+func (s *server) writeProcessInput(data []byte) error {
+	if len(data) == 0 {
+		return nil
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	for len(data) > 0 {
+		n, err := s.process.Write(data)
+		if err != nil || n == 0 {
+			return errors.Join(err, io.ErrShortWrite)
+		}
+		data = data[n:]
+	}
+	return nil
 }
 
 // servePreview streams coalesced, read-only shadow screen snapshots whenever
@@ -784,7 +789,36 @@ func (s *server) servePreview(conn *net.UnixConn, wire *ipc.Session, current tas
 
 	var lastPayload []byte
 	sendSnapshot := func() bool {
-		frame := ipc.JSON(protocol.Preview, s.shadow.PreviewSnapshot(maxLines))
+		snap := s.shadow.PreviewSnapshot(maxLines)
+		frame := ipc.JSON(protocol.Preview, snap)
+		// Guarantee the JSON frame never exceeds protocol.MaxPayload even with
+		// heavy ANSI/HTML escaping or an oversized single row.
+		for len(frame.Payload) > protocol.MaxPayload && len(snap.Lines) > 1 {
+			drop := max(1, len(snap.Lines)/4)
+			if drop >= len(snap.Lines) {
+				drop = len(snap.Lines) - 1
+			}
+			snap.Lines = snap.Lines[drop:]
+			frame = ipc.JSON(protocol.Preview, snap)
+		}
+		if len(frame.Payload) > protocol.MaxPayload && len(snap.Lines) == 1 {
+			line := snap.Lines[0]
+			maxCols := ansi.StringWidth(line)
+			for len(frame.Payload) > protocol.MaxPayload && maxCols > 0 {
+				maxCols /= 2
+				truncated := ansi.Truncate(line, maxCols, "")
+				if strings.Contains(truncated, "\x1b]8;") {
+					truncated += "\x1b]8;;\x1b\\"
+				}
+				truncated += "\x1b[0m"
+				snap.Lines[0] = truncated
+				frame = ipc.JSON(protocol.Preview, snap)
+			}
+			if len(frame.Payload) > protocol.MaxPayload {
+				snap.Lines[0] = ""
+				frame = ipc.JSON(protocol.Preview, snap)
+			}
+		}
 		if bytes.Equal(frame.Payload, lastPayload) {
 			return true
 		}

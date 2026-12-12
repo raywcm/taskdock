@@ -33,20 +33,29 @@ type PluginSession interface {
 // PluginEnv prepares a clean terminal environment for a tab plugin process.
 func PluginEnv(base []string, plugin config.Plugin, colorMode string) []string {
 	env := make([]string, 0, len(base)+len(plugin.Env)+4)
-	hasTerm := false
-	hasColorTerm := false
-	hasNoColor := false
+	hasTerm := plugin.Env != nil && plugin.Env["TERM"] != ""
+	hasColorTerm := plugin.Env != nil && plugin.Env["COLORTERM"] != ""
+	hasNoColor := plugin.Env != nil && plugin.Env["NO_COLOR"] != ""
+	_, hasColorFGBG := plugin.Env["COLORFGBG"]
 	for _, entry := range base {
 		key, val, _ := strings.Cut(entry, "=")
 		switch key {
 		case "TDOCK_SESSION", "TDOCK_NAME", "TDOCK_NAME_FILE", "COLUMNS", "LINES", "COLORFGBG":
 			continue
 		case "TERM":
-			hasTerm = val != ""
+			if val == "" {
+				continue
+			}
+			hasTerm = true
 		case "COLORTERM":
-			hasColorTerm = val != ""
+			if val == "" {
+				continue
+			}
+			hasColorTerm = true
 		case "NO_COLOR":
-			hasNoColor = val != ""
+			if val != "" {
+				hasNoColor = true
+			}
 		}
 		if plugin.Env != nil {
 			if _, overridden := plugin.Env[key]; overridden {
@@ -61,11 +70,13 @@ func PluginEnv(base []string, plugin config.Plugin, colorMode string) []string {
 	if !hasColorTerm && !hasNoColor {
 		env = append(env, "COLORTERM=truecolor")
 	}
-	switch colorMode {
-	case "light":
-		env = append(env, "COLORFGBG=0;15")
-	case "dark":
-		env = append(env, "COLORFGBG=15;0")
+	if !hasColorFGBG {
+		switch colorMode {
+		case "light":
+			env = append(env, "COLORFGBG=0;15")
+		case "dark":
+			env = append(env, "COLORFGBG=15;0")
+		}
 	}
 	for k, v := range plugin.Env {
 		if k != "" {
@@ -76,11 +87,28 @@ func PluginEnv(base []string, plugin config.Plugin, colorMode string) []string {
 }
 
 type livePluginSession struct {
-	proc   *ptyprocess.Process
-	cancel context.CancelFunc
-	frames chan protocol.PreviewMessage
-	resize chan task.Size
-	once   sync.Once
+	proc    *ptyprocess.Process
+	cancel  context.CancelFunc
+	frames  chan protocol.PreviewMessage
+	resize  chan task.Size
+	sigMu   sync.Mutex
+	reaping bool
+	once    sync.Once
+}
+
+func (s *livePluginSession) signal(sig syscall.Signal) {
+	s.sigMu.Lock()
+	defer s.sigMu.Unlock()
+	if s.reaping {
+		return
+	}
+	_ = ptyprocess.SignalSession(s.proc.PID(), sig)
+}
+
+func (s *livePluginSession) beginReap() {
+	s.sigMu.Lock()
+	s.reaping = true
+	s.sigMu.Unlock()
 }
 
 func (s *livePluginSession) Frames() <-chan protocol.PreviewMessage { return s.frames }
@@ -118,7 +146,7 @@ func (s *livePluginSession) Resize(cols, rows int) error {
 func (s *livePluginSession) Close() error {
 	s.once.Do(func() {
 		s.cancel()
-		_ = ptyprocess.SignalSession(s.proc.PID(), syscall.SIGTERM)
+		s.signal(syscall.SIGTERM)
 		_ = s.proc.Close()
 	})
 	return nil
@@ -168,26 +196,34 @@ func (m *Manager) OpenPluginSession(ctx context.Context, plugin config.Plugin, c
 	bgReply := osc11Reply(colorMode, bg)
 
 	go func() {
+		defer cancel()
 		defer close(sess.frames)
 
-		waited := make(chan struct{})
-		go func() {
-			defer close(waited)
-			_, _ = proc.Wait()
-		}()
 		defer func() {
-			_ = ptyprocess.SignalSession(proc.PID(), syscall.SIGTERM)
+			// Signal the session before reaping so the leader PID cannot be
+			// recycled yet and any surviving descendants receive SIGTERM.
+			sess.signal(syscall.SIGTERM)
 			_ = proc.Close()
+			sess.beginReap()
+			waited := make(chan struct{})
+			go func() {
+				defer close(waited)
+				_, _ = proc.Wait()
+			}()
 			select {
 			case <-waited:
 			case <-time.After(200 * time.Millisecond):
-				_ = ptyprocess.SignalSession(proc.PID(), syscall.SIGKILL)
-				<-waited
+				select {
+				case <-waited:
+				default:
+					_ = ptyprocess.SignalSession(proc.PID(), syscall.SIGKILL)
+					<-waited
+				}
 			}
 		}()
 
 		stop := context.AfterFunc(sctx, func() {
-			_ = ptyprocess.SignalSession(proc.PID(), syscall.SIGTERM)
+			sess.signal(syscall.SIGTERM)
 			_ = proc.Close()
 		})
 		defer stop()

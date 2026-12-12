@@ -129,36 +129,102 @@ func (r *recovery) parser() *ansi.Parser {
 	return p
 }
 
+func openRecoveryLogFile(path string) (*os.File, os.FileInfo, error) {
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	file := os.NewFile(uintptr(fd), path)
+	info, err := file.Stat()
+	if err != nil {
+		file.Close()
+		return nil, nil, err
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || int(stat.Uid) != os.Getuid() {
+		file.Close()
+		return nil, nil, errors.New("unsafe terminal recovery log")
+	}
+	return file, info, nil
+}
+
 // inspect scans retained logs only at connection boundaries. The normal PTY and
 // socket output path remains an opaque byte stream, with no parser or renderer.
 func (r *recovery) inspect(repository *store.JSON) error {
 	defer func() { r.modes.Rendition = r.rendition() }()
-	parser := r.parser()
-	for _, name := range []string{"output.log.1", "output.log"} {
-		path, err := repository.Path(r.modes.TaskID, name)
+	currentPath, err := repository.Path(r.modes.TaskID, "output.log")
+	if err != nil {
+		return err
+	}
+	olderPath, err := repository.Path(r.modes.TaskID, "output.log.1")
+	if err != nil {
+		return err
+	}
+	var current, older *os.File
+	var currentInfo, olderInfo os.FileInfo
+	for attempt := 0; attempt < 3; attempt++ {
+		if current != nil {
+			current.Close()
+			current = nil
+		}
+		if older != nil {
+			older.Close()
+			older = nil
+		}
+		current, currentInfo, err = openRecoveryLogFile(currentPath)
 		if err != nil {
 			return err
 		}
-		fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
-		if errors.Is(err, os.ErrNotExist) {
+		older, olderInfo, err = openRecoveryLogFile(olderPath)
+		if err != nil {
+			if current != nil {
+				current.Close()
+			}
+			return err
+		}
+		if current == nil && older != nil && attempt < 2 {
+			// Caught mid-rotation between Rename(output.log -> .1) and creating new output.log.
+			time.Sleep(10 * time.Millisecond)
 			continue
 		}
-		if err != nil {
-			return err
+		if current != nil {
+			if latest, statErr := os.Lstat(currentPath); statErr != nil || !os.SameFile(currentInfo, latest) {
+				if attempt < 2 {
+					continue
+				}
+			}
 		}
-		file := os.NewFile(uintptr(fd), path)
-		info, err := file.Stat()
-		if err != nil {
-			file.Close()
-			return err
+		if current != nil && older != nil && os.SameFile(currentInfo, olderInfo) {
+			older.Close()
+			older = nil
+			olderInfo = nil
 		}
-		stat, ok := info.Sys().(*syscall.Stat_t)
-		if !ok || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || int(stat.Uid) != os.Getuid() {
-			file.Close()
-			return errors.New("unsafe terminal recovery log")
+		break
+	}
+	if older != nil {
+		defer older.Close()
+	}
+	if current != nil {
+		defer current.Close()
+	}
+
+	const maxScanBytes = int64(8 * 1024 * 1024)
+	parser := r.parser()
+	buf := make([]byte, 32*1024)
+	for _, pair := range []struct {
+		file *os.File
+		info os.FileInfo
+	}{{older, olderInfo}, {current, currentInfo}} {
+		if pair.file == nil {
+			continue
 		}
-		reader := io.LimitReader(file, 8*1024*1024)
-		buf := make([]byte, 32*1024)
+		if pair.info.Size() > maxScanBytes {
+			_, _ = pair.file.Seek(pair.info.Size()-maxScanBytes, io.SeekStart)
+		}
+		reader := io.LimitReader(pair.file, maxScanBytes)
 		for {
 			n, readErr := reader.Read(buf)
 			for _, b := range buf[:n] {
@@ -166,13 +232,11 @@ func (r *recovery) inspect(repository *store.JSON) error {
 			}
 			if readErr != nil {
 				if !errors.Is(readErr, io.EOF) {
-					file.Close()
 					return readErr
 				}
 				break
 			}
 		}
-		file.Close()
 	}
 	return nil
 }

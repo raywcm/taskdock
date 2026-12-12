@@ -252,16 +252,23 @@ func (t *Terminal) putGrapheme(content string, width int) {
 		} else {
 			s.atPhantom = false
 		}
-	} else if width > 1 && s.curX+width > s.width && t.autoWrap {
-		// Wide grapheme does not fit in the final column: leave padding cell
-		// blank and mark this row wrapped at curX so reflow joins cleanly
-		// without inserting a phantom space.
-		row := &s.lines[s.curY]
-		clearWideOverlap(row.cells, s.curX, 1, s.blankCell())
-		row.cells[s.curX] = s.blankCell()
-		row.wrapCols = s.curX
-		t.index()
-		s.curX = 0
+	}
+	if width > 1 && s.curX+width > s.width {
+		if t.autoWrap {
+			// Wide grapheme does not fit in the final column: leave padding cell
+			// blank and mark this row wrapped at curX so reflow joins cleanly
+			// without inserting a phantom space.
+			row := &s.lines[s.curY]
+			clearWideOverlap(row.cells, s.curX, 1, s.blankCell())
+			row.cells[s.curX] = s.blankCell()
+			row.wrapCols = s.curX
+			t.index()
+			s.curX = 0
+		} else {
+			// With DECAWM off, never store a Width>1 cell overflowing the final
+			// column (which would trigger an unexpected autowrap on snapshot replay).
+			return
+		}
 	}
 
 	row := &s.lines[s.curY]
@@ -733,10 +740,14 @@ func (t *Terminal) handlePrivateMode(set bool, params ansi.Params) {
 			}
 		case 1047:
 			if set {
+				t.alt.pen = uv.Style{}
+				t.alt.originMode = false
 				t.clearScreen(t.alt)
 				t.alt.link = uv.Link{}
 				t.scr = t.alt
 			} else {
+				t.alt.pen = uv.Style{}
+				t.alt.originMode = false
 				t.clearScreen(t.alt)
 				t.alt.link = uv.Link{}
 				t.scr = t.main
@@ -746,6 +757,8 @@ func (t *Terminal) handlePrivateMode(set bool, params ansi.Params) {
 				if t.scr == t.main {
 					t.main.saveCursor()
 				}
+				t.alt.pen = uv.Style{}
+				t.alt.originMode = false
 				t.clearScreen(t.alt)
 				t.alt.link = uv.Link{}
 				t.alt.curX, t.alt.curY = 0, 0
@@ -764,6 +777,16 @@ func (t *Terminal) handlePrivateMode(set bool, params ansi.Params) {
 func (t *Terminal) clearScreen(s *termScreen) {
 	for y := range s.lines {
 		s.lines[y].clear(s.pen)
+	}
+}
+
+// SetAltScreen forces the active screen buffer to match the synchronous mode
+// tracker after lossy shadow-ring drops.
+func (t *Terminal) SetAltScreen(alt bool) {
+	if alt {
+		t.scr = t.alt
+	} else {
+		t.scr = t.main
 	}
 }
 
@@ -865,6 +888,9 @@ func resizeAltScreen(s *termScreen, width, height int) {
 		if n > 0 && next[y].cells[n-1].Width > 1 {
 			next[y].cells[n-1] = uv.EmptyCell
 		}
+		if s.lines[y].wrapCols > 0 && width == s.width {
+			next[y].wrapCols = s.lines[y].wrapCols
+		}
 	}
 	for y := copyRows; y < height; y++ {
 		next[y] = newTermRow(width)
@@ -947,6 +973,11 @@ func (t *Terminal) reflowMain(newCols, newRows int) {
 				step++
 			}
 			w := max(1, c.Width)
+			if w == 1 && newCols > 1 && len(c.Content) > 1 {
+				if measured := ansi.GraphemeWidth.StringWidth(c.Content); measured > 1 {
+					w = measured
+				}
+			}
 			if w > newCols {
 				w = newCols
 			}
@@ -979,7 +1010,7 @@ func (t *Terminal) reflowMain(newCols, newRows int) {
 			if target >= newCols {
 				newCurX = newCols - 1
 				newCurY = len(out)
-				newAtPhantom = extra == 0 && col == newCols && s.atPhantom
+				newAtPhantom = s.atPhantom && ((extra == 0 && col == newCols) || (newCols == s.width && target == newCols))
 			} else {
 				newCurX = target
 				newCurY = len(out)
@@ -1044,11 +1075,11 @@ func (t *Terminal) RenderMainRow(y int) RenderedRow {
 	return renderScreenRow(t.main, y)
 }
 
-// RenderAltRow renders row y of the active screen, preserving trailing spaces
+// RenderAltRow renders row y of the alternate screen, preserving trailing spaces
 // and soft-wrap metadata so long wrapped lines (such as URLs) remain continuous
 // across reconnect snapshots.
 func (t *Terminal) RenderAltRow(y int) RenderedRow {
-	return renderScreenRow(t.scr, y)
+	return renderScreenRow(t.alt, y)
 }
 
 func renderScreenRow(s *termScreen, y int) RenderedRow {
@@ -1075,7 +1106,7 @@ func (t *Terminal) handleOsc(cmd int, data []byte) {
 		return
 	}
 	parts := strings.SplitN(string(data), ";", 3)
-	if len(parts) != 3 || parts[0] != "8" {
+	if len(parts) != 3 {
 		return
 	}
 	url := sanitizeCellContent(parts[2])

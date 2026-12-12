@@ -13,7 +13,11 @@ func ShortIDs(records []Record) map[ID]string {
 	names := make(map[string]ID, len(records))
 	for _, r := range records {
 		ids = append(ids, r.Spec.ID)
-		names[r.Spec.Name] = r.Spec.ID
+		if prev, exists := names[r.Spec.Name]; exists && prev != r.Spec.ID {
+			names[r.Spec.Name] = ""
+		} else {
+			names[r.Spec.Name] = r.Spec.ID
+		}
 	}
 	slices.Sort(ids)
 	refs := make(map[ID]string, len(ids))

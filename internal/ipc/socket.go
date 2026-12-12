@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"syscall"
 	"time"
 
@@ -148,10 +149,17 @@ type Session struct {
 	Conn    *net.UnixConn
 	Encoder *protocol.Encoder
 	Welcome protocol.WelcomeMessage
+	sendMu  sync.Mutex
 }
 
 func (s *Session) Send(frame protocol.Frame) error {
-	_ = s.Conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+	return s.sendWithTimeout(frame, writeTimeout)
+}
+
+func (s *Session) sendWithTimeout(frame protocol.Frame, d time.Duration) error {
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+	_ = s.Conn.SetWriteDeadline(time.Now().Add(d))
 	return s.Encoder.Write(frame)
 }
 func (s *Session) Close() error { return s.Conn.Close() }
@@ -264,7 +272,7 @@ func connectWithOptions(ctx context.Context, state string, r task.Runtime, mode 
 		hello.AttachMode = attachMode
 		hello.Capabilities = []string{protocol.AttachModesCapability, protocol.SnapshotCapability, protocol.DeltaReplayCapability}
 	}
-	if err := s.Send(JSON(protocol.Hello, hello)); err != nil {
+	if err := s.sendWithTimeout(JSON(protocol.Hello, hello), Timeout); err != nil {
 		return fail(err)
 	}
 	frame, err := protocol.Read(u)
@@ -286,6 +294,9 @@ func connectWithOptions(ctx context.Context, state string, r task.Runtime, mode 
 	}
 	s.Welcome = welcome
 	_ = u.SetDeadline(time.Time{})
+	if !cancel() && ctx.Err() != nil {
+		return fail(ctx.Err())
+	}
 	return s, nil
 }
 func FrameError(frame protocol.Frame) error {

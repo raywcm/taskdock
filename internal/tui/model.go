@@ -108,7 +108,7 @@ type saved struct {
 	err      error
 }
 type tick time.Time
-type spinnerTick struct{}
+type spinnerTick struct{ gen uint64 }
 type exitRequested struct{}
 
 type groupOption struct {
@@ -127,6 +127,7 @@ type model struct {
 	collapsed                            map[task.ID]bool
 	includeTmux                          bool
 	spinFrame                            int
+	spinGen                              uint64
 	spinnerActive                        bool
 	cursors                              [1]int
 	tab                                  int
@@ -182,7 +183,6 @@ type model struct {
 	previewGroupCh                       <-chan groupPreviewMsg
 	previewGroupSig                      string
 	previewLines                         map[task.ID][]string
-	previewMeta                          map[task.ID]protocol.PreviewMessage
 	previewStartedOnce                   bool
 	previewPending                       bool
 	previewLoading                       bool
@@ -193,6 +193,8 @@ type model struct {
 	pluginRows                           int
 	pluginMode                           string
 	pluginCancel                         context.CancelFunc
+	pluginReadCtx                        context.Context
+	pluginReadCancel                     context.CancelFunc
 	pluginSession                        service.PluginSession
 	pluginCh                             <-chan protocol.PreviewMessage
 	pluginLines                          map[string][]string
@@ -200,6 +202,7 @@ type model struct {
 	pluginPool                           *PluginPool
 	pluginFocused                        bool
 	pluginLoading                        bool
+	pluginExited                         bool
 	pluginErr                            error
 	seenAlerts                           map[task.ID]time.Time
 	alertsSeeded                         bool
@@ -244,7 +247,6 @@ func newModel(ctx context.Context, catalog Backend, notice error, options Option
 		includeTmux:               options.IncludeTmux,
 		collapsed:                 mapsClone(options.State.Collapsed),
 		previewLines:              make(map[task.ID][]string),
-		previewMeta:               make(map[task.ID]protocol.PreviewMessage),
 		pluginLines:               make(map[string][]string),
 		pluginPool:                options.PluginPool,
 		seenAlerts:                alertsClone(options.State.SeenAlerts),
@@ -497,6 +499,17 @@ func (m model) state() State {
 	return m.stateFor(m.tabStateName(m.tab), selected)
 }
 
+func (m model) dialogInputWidth() int {
+	return max(4, min(68, m.width-6)-9)
+}
+
+func (m model) idleMode() string {
+	if m.tab == m.settingsTab() {
+		return "settings"
+	}
+	return ""
+}
+
 // selectTab cancels unsaved previews and keeps task-list cursors independent.
 func (m *model) selectTab(tab int) {
 	if m.busy {
@@ -505,12 +518,43 @@ func (m *model) selectTab(tab int) {
 	if m.isTaskTab(m.tab) {
 		m.lastTaskTab = m.tab
 	}
-	m.tab = (tab + m.tabTotal()) % m.tabTotal()
+	oldTab := m.tab
+	oldTotal := m.tabTotal()
+	norm := ((tab % oldTotal) + oldTotal) % oldTotal
+	targetState := m.tabStateName(norm)
+	movingLeft := tab < oldTab
+
 	m.mode = ""
 	m.settingsEditing = false
 	m.draft = m.settings
 	m.err = nil
 	m.message = ""
+
+	switch {
+	case targetState == "running":
+		m.tab = tabRunning
+	case targetState == "settings":
+		m.tab = m.settingsTab()
+	case strings.HasPrefix(targetState, "plugin:"):
+		id := strings.TrimPrefix(targetState, "plugin:")
+		found := -1
+		for i, p := range m.activePlugins() {
+			if p.ID == id {
+				found = tabPluginStart + i
+				break
+			}
+		}
+		if found >= 0 {
+			m.tab = found
+		} else if movingLeft {
+			m.tab = max(tabRunning, m.settingsTab()-1)
+		} else {
+			m.tab = tabRunning
+		}
+	default:
+		total := m.tabTotal()
+		m.tab = ((tab % total) + total) % total
+	}
 	if m.tab == m.settingsTab() {
 		m.mode = "settings"
 	}
@@ -577,7 +621,7 @@ func (m *model) swapSelected(direction int) bool {
 		return false
 	}
 	r, ok := m.current()
-	if !ok {
+	if !ok || isTmuxRecord(r) {
 		return false
 	}
 	idx := -1
@@ -590,17 +634,72 @@ func (m *model) swapSelected(direction int) bool {
 	if idx < 0 {
 		return false
 	}
-	next := idx + direction
-	for next >= 0 && next < len(m.tasks) && m.visibleRunning(m.tasks[next]) != m.visibleRunning(m.tasks[idx]) {
-		next += direction
+	// If inside a group, swap only with the adjacent visible task in the same group.
+	if group, _, grouped := splitSessionGroup(r.Spec.Name); grouped {
+		next := idx + direction
+		for next >= 0 && next < len(m.tasks) {
+			if m.visibleRunning(m.tasks[next]) {
+				if g, _, ok := splitSessionGroup(m.tasks[next].Spec.Name); ok && g == group {
+					break
+				}
+			}
+			next += direction
+		}
+		if next < 0 || next >= len(m.tasks) {
+			return false
+		}
+		tasks := slices.Clone(m.tasks)
+		tasks[idx], tasks[next] = tasks[next], tasks[idx]
+		m.tasks = tasks
+		m.cursors[tabRunning] = refreshedEntryCursor(m.sessionEntries(), r.Spec.ID, m.cursors[tabRunning])
+		return true
 	}
-	if next < 0 || next >= len(m.tasks) {
+
+	// Ungrouped task: reorder across visual top-level slots (single tasks and group blocks)
+	// so Shift+Up/Down never leaves the cursor out of bounds or silently no-ops.
+	type slot struct {
+		group   string
+		indices []int
+	}
+	groupSlot := make(map[string]int)
+	var slots []slot
+	mySlot := -1
+	for i := range m.tasks {
+		if !m.visibleRunning(m.tasks[i]) {
+			continue
+		}
+		if g, _, ok := splitSessionGroup(m.tasks[i].Spec.Name); ok {
+			if si, exists := groupSlot[g]; exists {
+				slots[si].indices = append(slots[si].indices, i)
+			} else {
+				groupSlot[g] = len(slots)
+				slots = append(slots, slot{group: g, indices: []int{i}})
+			}
+			continue
+		}
+		if i == idx {
+			mySlot = len(slots)
+		}
+		slots = append(slots, slot{indices: []int{i}})
+	}
+	targetSlot := mySlot + direction
+	if mySlot < 0 || targetSlot < 0 || targetSlot >= len(slots) {
 		return false
 	}
-	tasks := slices.Clone(m.tasks)
-	tasks[idx], tasks[next] = tasks[next], tasks[idx]
-	m.tasks = tasks
-	m.cursors[tabRunning] += direction
+	slots[mySlot], slots[targetSlot] = slots[targetSlot], slots[mySlot]
+	reordered := make([]task.Record, 0, len(m.tasks))
+	for _, sl := range slots {
+		for _, ti := range sl.indices {
+			reordered = append(reordered, m.tasks[ti])
+		}
+	}
+	for i := range m.tasks {
+		if !m.visibleRunning(m.tasks[i]) {
+			reordered = append(reordered, m.tasks[i])
+		}
+	}
+	m.tasks = reordered
+	m.cursors[tabRunning] = refreshedEntryCursor(m.sessionEntries(), r.Spec.ID, m.cursors[tabRunning])
 	return true
 }
 
@@ -643,8 +742,8 @@ func preserveLocalOrder(incoming, local []task.Record) []task.Record {
 	return ordered
 }
 func tickCmd() tea.Cmd { return tea.Tick(time.Second, func(t time.Time) tea.Msg { return tick(t) }) }
-func spinnerTickCmd() tea.Cmd {
-	return tea.Tick(120*time.Millisecond, func(time.Time) tea.Msg { return spinnerTick{} })
+func spinnerTickCmd(gen uint64) tea.Cmd {
+	return tea.Tick(120*time.Millisecond, func(time.Time) tea.Msg { return spinnerTick{gen: gen} })
 }
 func (m model) Init() tea.Cmd {
 	cmds := make([]tea.Cmd, 0, len(m.initCmds)+3)
@@ -671,7 +770,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 	if updated.hasActiveSession() && !updated.spinnerActive {
 		updated.spinnerActive = true
-		cmd = tea.Batch(cmd, spinnerTickCmd())
+		updated.spinGen++
+		cmd = tea.Batch(cmd, spinnerTickCmd(updated.spinGen))
 	} else if !updated.hasActiveSession() {
 		updated.spinnerActive = false
 	}
@@ -712,21 +812,35 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.pluginSession = msg.session
 		m.pluginCh = msg.session.Frames()
-		return m, waitPluginFrame(msg.gen, msg.id, m.pluginCh)
+		readCmd := m.startPluginRead(msg.gen, msg.id, m.pluginCh)
+		if (msg.cols != m.pluginCols || msg.rows != m.pluginRows) && m.pluginCols > 0 && m.pluginRows > 0 {
+			sess := msg.session
+			cols, rows := m.pluginCols, m.pluginRows
+			return m, tea.Batch(readCmd, func() tea.Msg {
+				_ = sess.Resize(cols, rows)
+				return nil
+			})
+		}
+		return m, readCmd
 	case pluginFrame:
 		if msg.gen != m.pluginGen {
 			return m, nil
 		}
 		if !msg.ok {
+			m.cancelPluginReads()
 			if m.pluginSession != nil {
 				_ = m.pluginSession.Close()
 				m.pluginSession = nil
 			}
+			if m.pluginCancel != nil {
+				m.pluginCancel()
+				m.pluginCancel = nil
+			}
 			m.pluginCh = nil
-			m.pluginCancel = nil
-			m.pluginID = ""
+			m.pluginID = msg.id
 			m.pluginFocused = false
 			m.pluginLoading = false
+			m.pluginExited = true
 			return m, nil
 		}
 		if m.pluginLines == nil {
@@ -735,7 +849,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.pluginLines[msg.id] = msg.frame.Lines
 		m.pluginLoading = false
 		m.pluginErr = nil
-		return m, waitPluginFrame(msg.gen, msg.id, m.pluginCh)
+		return m, waitPluginFrame(m.pluginReadCtx, msg.gen, msg.id, m.pluginCh)
 	case previewDebounce:
 		if msg.gen != m.previewGen || m.tab != tabRunning || m.quitting {
 			return m, nil
@@ -769,11 +883,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.previewLines == nil {
 			m.previewLines = make(map[task.ID][]string)
 		}
-		if m.previewMeta == nil {
-			m.previewMeta = make(map[task.ID]protocol.PreviewMessage)
-		}
 		m.previewLines[msg.id] = msg.frame.Lines
-		m.previewMeta[msg.id] = msg.frame
 		m.previewLoading = false
 		m.previewErr = nil
 		return m, waitPreview(msg.gen, msg.id, m.previewCh)
@@ -788,11 +898,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.previewLines == nil {
 			m.previewLines = make(map[task.ID][]string)
 		}
-		if m.previewMeta == nil {
-			m.previewMeta = make(map[task.ID]protocol.PreviewMessage)
-		}
 		m.previewLines[msg.id] = msg.frame.Lines
-		m.previewMeta[msg.id] = msg.frame
 		return m, waitGroupPreview(msg.gen, m.previewGroupCh)
 	case tea.BackgroundColorMsg:
 		if msg.Color != nil {
@@ -806,6 +912,9 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.busy = false
 		if msg.err != nil {
 			m.err = msg.err
+			if m.mode == "group" {
+				return m, m.input.Focus()
+			}
 			return m, nil
 		}
 		if msg.suggested != msg.name {
@@ -840,6 +949,9 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		for id, gen := range m.stoppedGen {
+			if isTmuxID(id) && msg.tmuxErr != nil {
+				continue
+			}
 			if msg.generation > gen {
 				delete(m.stoppedGen, id)
 			}
@@ -865,6 +977,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		m.observeAlerts(tasks)
+		m.prunePreviewCache()
 		if m.mode == "search" {
 			m.searchCursor = refreshedEntryCursor(m.searchRows(), searchID, m.searchCursor)
 		}
@@ -910,6 +1023,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.stoppedGen = make(map[task.ID]uint64)
 			}
 			m.stoppedGen[msg.id] = m.generation
+			delete(m.previewLines, msg.id)
 		}
 		m.cursors[tabRunning] = min(m.cursors[tabRunning], max(0, len(m.rows(tabRunning))-1))
 		return m, m.startLoad()
@@ -927,13 +1041,16 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.message = m.locale().Text("saved")
 		return m, m.startLoad()
 	case spinnerTick:
+		if msg.gen != m.spinGen || !m.spinnerActive {
+			return m, nil
+		}
 		m.now = time.Now()
 		if !m.hasActiveSession() {
 			m.spinnerActive = false
 			return m, nil
 		}
 		m.spinFrame = (m.spinFrame + 1) % len(brailleSpinner)
-		return m, spinnerTickCmd()
+		return m, spinnerTickCmd(m.spinGen)
 	case tick:
 		m.previewStartedOnce = true
 		m.now = time.Time(msg)
@@ -997,7 +1114,13 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			switch k {
 			case "enter":
-				m.pluginFocused = true
+				if m.pluginSession != nil {
+					m.pluginFocused = true
+				} else if m.pluginExited || m.pluginErr != nil {
+					m.pluginExited = false
+					m.pluginErr = nil
+					m.pluginID = ""
+				}
 			case "left", "h", "shift+tab":
 				m.selectTab(m.tab - 1)
 			case "right", "l", "tab":
@@ -1046,7 +1169,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.mode == "connect" {
 			switch k {
 			case "esc", "q":
-				m.mode = ""
+				m.mode = m.idleMode()
 				m.message = ""
 			case "up", "k", "shift+tab":
 				m.connectChoice = (m.connectChoice + 2) % 3
@@ -1068,7 +1191,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if !done {
 				return m, nil
 			}
-			m.mode = ""
+			m.mode = m.idleMode()
 			if yes {
 				m.selected = m.connectionSelection()
 				return m.quit()
@@ -1128,6 +1251,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m.submitName(m.nameKind, m.proposedName)
 			}
 			m.mode = m.nameKind
+			m.input.SetWidth(m.dialogInputWidth())
 			m.input.SetValue(m.conflictName)
 			return m, m.input.Focus()
 		}
@@ -1137,6 +1261,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			if k == "esc" {
 				m.mode = ""
+				m.input.Blur()
 				return m, nil
 			}
 			if k == "enter" {
@@ -1246,6 +1371,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					prefix, dir := m.newSessionDefaults()
 					m.mode = "new"
 					m.newDir = dir
+					m.input.SetWidth(m.dialogInputWidth())
 					m.input.SetValue(prefix)
 					m.input.CursorEnd()
 					return m, m.input.Focus()
@@ -1313,6 +1439,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 				if k == "e" || k == "f2" {
 					m.mode = "rename"
+					m.input.SetWidth(m.dialogInputWidth())
 					if e.tmuxRename != "" {
 						m.input.SetValue(e.tmuxRename)
 					} else {

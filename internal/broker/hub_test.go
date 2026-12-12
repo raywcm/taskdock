@@ -387,7 +387,8 @@ func TestDeltaReplayResumesIncrementallyAndFallsBackCleanly(t *testing.T) {
 	}
 	h.Detach(s2)
 
-	// Zero new output -> modes-only delta with no full snapshot.
+	// Zero new output -> modes-only delta wrapped in Synchronized Output so
+	// ?2026h held by the TUI is always cleanly released with ?2026l.
 	s3, err := h.AttachModeWithOptions(protocol.AttachShared, true, AttachOptions{
 		Snapshot:   true,
 		HasCursor:  true,
@@ -397,10 +398,29 @@ func TestDeltaReplayResumesIncrementallyAndFallsBackCleanly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !s3.Delta || string(s3.TakeOutput()) != "\x1b[?25h" {
-		t.Fatalf("expected modes-only delta, got delta=%v", s3.Delta)
+	if !s3.Delta || string(s3.TakeOutput()) != "\x1b[?2026h\x1b[?25h\x1b[?2026l" {
+		t.Fatalf("expected sync-wrapped modes-only delta, got delta=%v", s3.Delta)
 	}
 	h.Detach(s3)
+
+	// Delta reconnect must respect ReplayLimitBytes (SwitchLimitKB), not fullLimit.
+	big := bytes.Repeat([]byte("a"), 80*1024)
+	h.Publish(big)
+	sQuick, err := h.AttachModeWithOptions(protocol.AttachShared, true, AttachOptions{
+		Snapshot:         true,
+		HasCursor:        true,
+		SinceSeq:         s3.Seq,
+		DeltaEpoch:       s3.DeltaEpoch,
+		BurstLimitBytes:  512 * 1024,
+		ReplayLimitBytes: 64 * 1024,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sQuick.Delta || !sQuick.Snapshot {
+		t.Fatalf("expected delta > ReplayLimitBytes (64 KB) to fall back to replay-capped snapshot, got delta=%v snap=%v", sQuick.Delta, sQuick.Snapshot)
+	}
+	h.Detach(sQuick)
 
 	// Resize invalidation -> falls back to full snapshot.
 	h.InvalidateDelta()

@@ -82,6 +82,9 @@ func (s *JSON) RetireOrphan(ctx context.Context, id task.ID, now time.Time) (tas
 }
 
 func lock(ctx context.Context, name string, wait bool) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	fd, err := unix.Open(name, unix.O_CREAT|unix.O_RDWR|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0600)
 	if err != nil {
 		return nil, err
@@ -100,6 +103,9 @@ func lock(ctx context.Context, name string, wait bool) (func(), error) {
 		err = unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB)
 		if err == nil {
 			return func() { _ = unix.Flock(fd, unix.LOCK_UN); _ = f.Close() }, nil
+		}
+		if errors.Is(err, syscall.EINTR) {
+			continue
 		}
 		if !wait || (!errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN)) {
 			f.Close()
@@ -128,7 +134,17 @@ func (s *JSON) Rename(ctx context.Context, id task.ID, name string) error {
 		return err
 	}
 	if namePath, err := s.Path(id, "name"); err == nil {
-		_ = os.WriteFile(namePath, []byte(name+"\n"), 0600)
+		if tmp, err := os.CreateTemp(filepath.Dir(namePath), ".name-*.tmp"); err == nil {
+			tmpPath := tmp.Name()
+			if _, werr := tmp.WriteString(name + "\n"); werr == nil && tmp.Chmod(0600) == nil && tmp.Close() == nil {
+				if os.Rename(tmpPath, namePath) != nil {
+					_ = os.Remove(tmpPath)
+				}
+			} else {
+				_ = tmp.Close()
+				_ = os.Remove(tmpPath)
+			}
+		}
 	}
 	return nil
 }
@@ -148,6 +164,13 @@ func (s *JSON) Remove(ctx context.Context, id task.ID) error {
 	// that deleting an unknown ID keeps reporting ErrNotExist.
 	if err := checkPrivateDir(dir); err != nil {
 		return err
+	}
+	// Atomically move the task directory out of the live namespace before
+	// recursive removal so concurrent waitRetired/BrokerLock probes cannot
+	// recreate broker.lock inside it mid-RemoveAll.
+	trash := filepath.Join(filepath.Dir(dir), ".removing-"+string(id))
+	if err := os.Rename(dir, trash); err == nil {
+		return os.RemoveAll(trash)
 	}
 	return os.RemoveAll(dir)
 }

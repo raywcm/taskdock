@@ -24,8 +24,9 @@ const (
 )
 
 type outputItem struct {
-	kind protocol.Kind
-	data []byte
+	kind   protocol.Kind
+	data   []byte
+	replay bool
 }
 
 type deltaRing struct {
@@ -119,6 +120,7 @@ type Subscription struct {
 	queue         []outputItem
 	queuedBytes   int
 	replayBytes   int
+	vpBytes       int
 	needsResync   bool
 	resynced      bool
 	resyncPending atomic.Bool
@@ -131,6 +133,7 @@ type Subscription struct {
 	coalescing    bool
 	coalesceStart time.Time
 	coalesceTimer *time.Timer
+	coalesceGen   uint64
 	notices       chan protocol.NoticeMessage
 	size          task.Size
 	done          chan struct{}
@@ -168,7 +171,7 @@ func (s *Subscription) TakeFrame() (protocol.Kind, []byte) {
 	if s.hub != nil && s.resyncPending.Load() {
 		s.hub.mu.Lock()
 		s.outputMu.Lock()
-		if s.needsResync {
+		if s.needsResync && s.vpBytes == 0 {
 			s.needsResync = false
 			s.resynced = true
 			s.resyncPending.Store(false)
@@ -178,13 +181,16 @@ func (s *Subscription) TakeFrame() (protocol.Kind, []byte) {
 			s.replayBytes = 0
 			if s.hub.resyncSnap != nil {
 				if snap := s.hub.resyncSnap(s.fullLimit); len(snap) > 0 {
-					s.queue = appendQueue(s.queue, protocol.Output, snap)
+					s.queue = appendQueue(s.queue, protocol.Output, snap, true)
 					s.queuedBytes = len(snap)
 					s.replayBytes = len(snap)
 				}
 			}
 		}
 		kind, data := s.popLocked()
+		if s.needsResync && s.vpBytes == 0 {
+			s.signalOutput()
+		}
 		s.outputMu.Unlock()
 		s.hub.mu.Unlock()
 		return kind, data
@@ -201,8 +207,11 @@ func (s *Subscription) popLocked() (protocol.Kind, []byte) {
 	item := s.queue[0]
 	s.queue[0] = outputItem{}
 	s.queuedBytes -= len(item.data)
-	if s.replayBytes > 0 {
+	if s.replayBytes > 0 && item.replay {
 		s.replayBytes = max(0, s.replayBytes-len(item.data))
+	}
+	if s.vpBytes > 0 {
+		s.vpBytes = max(0, s.vpBytes-len(item.data))
 	}
 	if len(s.queue) == 1 {
 		s.queue = s.queue[:0]
@@ -213,7 +222,34 @@ func (s *Subscription) popLocked() (protocol.Kind, []byte) {
 	return item.kind, item.data
 }
 
+// clearAfterViewportLocked drops all queued output except any undrained phase-1
+// viewport bytes so the client's ViewportBytes byte counter never desyncs.
+func (s *Subscription) clearAfterViewportLocked() {
+	if s.vpBytes <= 0 {
+		s.queue = nil
+		s.queuedBytes = 0
+		s.replayBytes = 0
+		return
+	}
+	kept := 0
+	keepCount := 0
+	for i, item := range s.queue {
+		if kept >= s.vpBytes {
+			break
+		}
+		kept += len(item.data)
+		keepCount = i + 1
+	}
+	for i := keepCount; i < len(s.queue); i++ {
+		s.queue[i] = outputItem{}
+	}
+	s.queue = s.queue[:keepCount]
+	s.queuedBytes = kept
+	s.replayBytes = kept
+}
+
 func (s *Subscription) stopCoalesceLocked(flushResync bool) {
+	s.coalesceGen++
 	if s.coalesceTimer != nil {
 		s.coalesceTimer.Stop()
 		s.coalesceTimer = nil
@@ -230,16 +266,17 @@ func (s *Subscription) stopCoalesceLocked(flushResync bool) {
 }
 
 func (s *Subscription) armCoalesceLocked(d time.Duration) {
+	s.coalesceGen++
+	gen := s.coalesceGen
 	if s.coalesceTimer != nil {
-		s.coalesceTimer.Reset(d)
-		return
+		s.coalesceTimer.Stop()
 	}
-	s.coalesceTimer = time.AfterFunc(d, s.finishCoalesce)
+	s.coalesceTimer = time.AfterFunc(d, func() { s.finishCoalesce(gen) })
 }
 
-func (s *Subscription) finishCoalesce() {
+func (s *Subscription) finishCoalesce(gen uint64) {
 	s.outputMu.Lock()
-	if !s.coalescing {
+	if !s.coalescing || s.coalesceGen != gen {
 		s.outputMu.Unlock()
 		return
 	}
@@ -267,9 +304,7 @@ func (s *Subscription) enqueue(data []byte, canResync bool) bool {
 	if len(data) > limit-liveQueued || len(data) > hardCap-s.queuedBytes {
 		if canResync && s.resyncEnabled {
 			s.stopCoalesceLocked(false)
-			s.queue = nil
-			s.queuedBytes = 0
-			s.replayBytes = 0
+			s.clearAfterViewportLocked()
 			s.burstBytes = 0
 			s.needsResync = true
 			s.resyncPending.Store(true)
@@ -284,11 +319,16 @@ func (s *Subscription) enqueue(data []byte, canResync bool) bool {
 	// full-history resize redraws) into one clean shadow resync snapshot.
 	if canResync && s.resyncEnabled && s.resyncLimit > 0 && s.resyncLimit < outputQueueBytes {
 		now := time.Now()
-		if !s.burstLastAt.IsZero() {
+		if !s.burstLastAt.IsZero() && s.burstBytes > 0 {
 			if elapsed := now.Sub(s.burstLastAt); elapsed > 0 {
 				drainPerSec := max(64*1024, s.resyncLimit/4)
-				drained := int(int64(drainPerSec) * int64(elapsed) / int64(time.Second))
-				s.burstBytes = max(0, s.burstBytes-drained)
+				// Avoid int64(drainPerSec) * int64(elapsed) overflow after long idle periods.
+				if elapsed >= time.Duration(s.burstBytes)*time.Second/time.Duration(drainPerSec)+time.Second {
+					s.burstBytes = 0
+				} else {
+					drained := int(int64(drainPerSec) * int64(elapsed) / int64(time.Second))
+					s.burstBytes = max(0, s.burstBytes-drained)
+				}
 			}
 		}
 		s.burstLastAt = now
@@ -300,9 +340,17 @@ func (s *Subscription) enqueue(data []byte, canResync bool) bool {
 		}
 		s.burstBytes += len(data)
 		if s.burstBytes > s.resyncLimit {
-			s.queue = nil
-			s.queuedBytes = 0
-			s.replayBytes = 0
+			s.clearAfterViewportLocked()
+			if s.vpBytes > 0 {
+				// Phase-1 viewport is still undrained: schedule an immediate resync
+				// right after phase 1 rather than holding a 100-350ms coalesce timer
+				// while the client sits in ?2026h waiting for phase 2.
+				s.burstBytes = 0
+				s.needsResync = true
+				s.resyncPending.Store(true)
+				s.signalOutput()
+				return true
+			}
 			s.coalescing = true
 			s.coalesceStart = now
 			s.armCoalesceLocked(burstCoalesceSettle)
@@ -310,20 +358,20 @@ func (s *Subscription) enqueue(data []byte, canResync bool) bool {
 		}
 	}
 	s.queuedBytes += len(data)
-	s.queue = appendQueue(s.queue, protocol.Output, data)
+	s.queue = appendQueue(s.queue, protocol.Output, data, false)
 	s.signalOutput()
 	return true
 }
 
-func appendQueue(queue []outputItem, kind protocol.Kind, data []byte) []outputItem {
-	if last := len(queue) - 1; last >= 0 && queue[last].kind == kind && len(queue[last].data) < OutputChunkSize {
+func appendQueue(queue []outputItem, kind protocol.Kind, data []byte, replay bool) []outputItem {
+	if last := len(queue) - 1; last >= 0 && queue[last].kind == kind && queue[last].replay == replay && len(queue[last].data) < OutputChunkSize {
 		count := min(len(data), OutputChunkSize-len(queue[last].data))
 		queue[last].data = append(queue[last].data, data[:count]...)
 		data = data[count:]
 	}
 	for len(data) != 0 {
 		count := min(len(data), OutputChunkSize)
-		queue = append(queue, outputItem{kind: kind, data: append([]byte(nil), data[:count]...)})
+		queue = append(queue, outputItem{kind: kind, data: append([]byte(nil), data[:count]...), replay: replay})
 		data = data[count:]
 	}
 	return queue
@@ -463,7 +511,7 @@ func (h *Hub) AttachModeWithOptions(mode string, modern bool, opts AttachOptions
 	if len(h.pending) > 0 {
 		initialQueue = make([]outputItem, len(h.pending))
 		for i, chunk := range h.pending {
-			initialQueue[i] = outputItem{kind: protocol.Output, data: chunk}
+			initialQueue[i] = outputItem{kind: protocol.Output, data: chunk, replay: true}
 		}
 	}
 	s := &Subscription{
@@ -490,33 +538,30 @@ func (h *Hub) AttachModeWithOptions(mode string, modern bool, opts AttachOptions
 			if h.modesSnap != nil {
 				modes = h.modesSnap()
 			}
-			deltaBudget := max(0, fullLimit-len(modes)-len("\x1b[?2026h")-len("\x1b[?2026l"))
+			deltaBudget := max(0, replayLimit-len(modes)-len("\x1b[?2026h")-len("\x1b[?2026l"))
 			buildRawDelta := func(delta []byte) []byte {
+				if len(delta) == 0 && len(modes) == 0 {
+					return nil
+				}
 				var payload []byte
-				if len(delta) > 0 {
-					payload = append(payload, "\x1b[?2026h"...)
-					payload = append(payload, delta...)
-				}
-				if len(modes) > 0 {
-					payload = append(payload, modes...)
-				}
-				if len(delta) > 0 {
-					payload = append(payload, "\x1b[?2026l"...)
-				}
+				payload = append(payload, "\x1b[?2026h"...)
+				payload = append(payload, delta...)
+				payload = append(payload, modes...)
+				payload = append(payload, "\x1b[?2026l"...)
 				return payload
 			}
 			smallBudget := min(deltaBudget, rawDeltaMaxBytes)
 			if delta, ok := h.delta.sliceSince(opts.SinceSeq, h.totalSeq, smallBudget); ok {
 				s.Delta = true
 				if payload := buildRawDelta(delta); len(payload) > 0 {
-					s.queue = appendQueue(nil, protocol.Output, payload)
+					s.queue = appendQueue(nil, protocol.Output, payload, true)
 					s.queuedBytes = len(payload)
 				}
 			} else if h.deltaSnap != nil {
-				if snap, ok := h.deltaSnap(opts.SinceSeq, fullLimit); ok {
+				if snap, ok := h.deltaSnap(opts.SinceSeq, replayLimit); ok {
 					s.Delta = true
 					if len(snap) > 0 {
-						s.queue = appendQueue(nil, protocol.Output, snap)
+						s.queue = appendQueue(nil, protocol.Output, snap, true)
 						s.queuedBytes = len(snap)
 					}
 				}
@@ -525,7 +570,7 @@ func (h *Hub) AttachModeWithOptions(mode string, modern bool, opts AttachOptions
 				if delta, ok := h.delta.sliceSince(opts.SinceSeq, h.totalSeq, deltaBudget); ok {
 					s.Delta = true
 					if payload := buildRawDelta(delta); len(payload) > 0 {
-						s.queue = appendQueue(nil, protocol.Output, payload)
+						s.queue = appendQueue(nil, protocol.Output, payload, true)
 						s.queuedBytes = len(payload)
 					}
 				}
@@ -537,19 +582,20 @@ func (h *Hub) AttachModeWithOptions(mode string, modern bool, opts AttachOptions
 				if len(vp) > 0 && len(full) > 0 {
 					// Keep phase 1 (viewport) and phase 2 (history) in
 					// distinct chunks so phase 1 flushes to the client immediately.
-					s.queue = appendQueue(nil, protocol.Output, vp)
-					s.queue = append(s.queue, appendQueue(nil, protocol.Output, full)...)
+					s.queue = appendQueue(nil, protocol.Output, vp, true)
+					s.queue = append(s.queue, appendQueue(nil, protocol.Output, full, true)...)
 					s.queuedBytes = len(vp) + len(full)
+					s.vpBytes = len(vp)
 					s.ViewportBytes = uint64(len(vp))
 					s.Snapshot = true
 				} else if len(full) > 0 {
-					s.queue = appendQueue(nil, protocol.Output, full)
+					s.queue = appendQueue(nil, protocol.Output, full, true)
 					s.queuedBytes = len(full)
 					s.Snapshot = true
 				}
 			} else if h.attachSnap != nil {
 				if snap := h.attachSnap(replayLimit); len(snap) > 0 {
-					s.queue = appendQueue(nil, protocol.Output, snap)
+					s.queue = appendQueue(nil, protocol.Output, snap, true)
 					s.queuedBytes = len(snap)
 					s.Snapshot = true
 				}
@@ -713,7 +759,16 @@ func (h *Hub) ExpandHistory(s *Subscription, limitBytes int) bool {
 		return false
 	}
 	s.outputMu.Lock()
-	s.queue = appendQueue(s.queue, protocol.Expand, snap)
+	if s.needsResync || s.coalescing || s.vpBytes > 0 {
+		s.outputMu.Unlock()
+		return false
+	}
+	hardCap := max(outputQueueBytes, s.fullLimit+s.replayBytes)
+	if len(snap) > hardCap-s.queuedBytes {
+		s.outputMu.Unlock()
+		return false
+	}
+	s.queue = appendQueue(s.queue, protocol.Expand, snap, true)
 	s.queuedBytes += len(snap)
 	s.replayBytes += len(snap)
 	s.signalOutput()

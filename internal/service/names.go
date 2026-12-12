@@ -39,7 +39,11 @@ func SuggestedName(records []task.Record, name string, exclude task.ID) string {
 			_, size := utf8.DecodeLastRuneInString(prefix)
 			prefix = prefix[:len(prefix)-size]
 		}
-		candidate := strings.TrimSpace(prefix) + suffix
+		base := strings.TrimLeft(strings.TrimSpace(prefix), "-")
+		if base == "" {
+			base = "task"
+		}
+		candidate := base + suffix
 		if !used[candidate] {
 			return candidate
 		}

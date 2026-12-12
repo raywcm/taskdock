@@ -167,16 +167,19 @@ func (r *shadowRing) write(p []byte) bool {
 		r.full = true
 		return dropped
 	}
-	if !r.full && len(r.buf)+len(p) <= maxShadowPending {
-		r.buf = append(r.buf, p...)
-		r.head = len(r.buf)
+	if !r.full && r.head+len(p) <= maxShadowPending {
+		if len(r.buf) < maxShadowPending {
+			r.buf = append(r.buf[:r.head], p...)
+		} else {
+			copy(r.buf[r.head:], p)
+		}
+		r.head += len(p)
 		return false
 	}
-	dropped := r.full || len(r.buf)+len(p) > maxShadowPending
+	dropped := r.full || r.head+len(p) > maxShadowPending
 	if len(r.buf) < maxShadowPending {
 		next := make([]byte, maxShadowPending)
-		copy(next, r.buf)
-		r.head = len(r.buf)
+		copy(next, r.buf[:r.head])
 		r.buf = next
 	}
 	n := copy(r.buf[r.head:], p)
@@ -238,10 +241,11 @@ var trackedPrivateModes = map[int]bool{
 // Lock ordering: emuMu -> mu (Write acquires only mu so PTY pump throughput is
 // never throttled by VT emulation during multi-megabyte bursts).
 type shadowScreen struct {
-	emuMu       sync.Mutex
-	e           *vtscreen.Terminal
-	scrollback  scrollbackLog
-	checkpoints []detachCheckpoint
+	emuMu        sync.Mutex
+	e            *vtscreen.Terminal
+	scrollback   scrollbackLog
+	checkpoints  []detachCheckpoint
+	needsAltSync bool
 
 	mu             sync.Mutex
 	parser         *ansi.Parser
@@ -261,7 +265,9 @@ type shadowScreen struct {
 	keypadApp      bool
 	insertMode     bool
 	modes          map[int]bool
-	pen            uv.Style
+	mainPen        uv.Style
+	savedMainPen   uv.Style
+	altPen         uv.Style
 
 	notifyMu sync.Mutex
 	watchers map[chan struct{}]struct{}
@@ -312,8 +318,10 @@ func (s *shadowScreen) flushPendingLocked() {
 		return
 	}
 	changed := false
+	anyDropped := chunkDropped
 	for _, op := range ops {
 		if op.dropped {
+			anyDropped = true
 			s.scrollback.epoch++
 		}
 		if len(op.bytes) > 0 {
@@ -334,6 +342,22 @@ func (s *shadowScreen) flushPendingLocked() {
 	if len(chunk) > 0 {
 		s.writeEmulatorLocked(chunk, chunkEndSeq)
 		changed = true
+	}
+	if anyDropped {
+		s.needsAltSync = true
+	}
+	if s.needsAltSync {
+		s.mu.Lock()
+		empty := !s.pending.full && s.pending.head == 0 && len(s.ops) == 0
+		alt := s.altScreen
+		s.mu.Unlock()
+		if empty {
+			s.needsAltSync = false
+			if s.e.IsAltScreen() != alt {
+				s.e.SetAltScreen(alt)
+				changed = true
+			}
+		}
 	}
 	if changed {
 		s.notifyWatchers()
@@ -370,6 +394,20 @@ func (s *shadowScreen) notifyWatchers() {
 
 // PreviewSnapshot returns the bottom maxLines of rendered SGR-styled screen
 // content for read-only browsing without altering PTY size or state.
+// flushAndLockMu drains all pending writes/ops into the emulator while
+// ensuring s.mu stays locked once the queue is completely empty, eliminating
+// any race between concurrent Write() mode updates and snapshot rendering.
+func (s *shadowScreen) flushAndLockMu() {
+	for {
+		s.flushPendingLocked()
+		s.mu.Lock()
+		if !s.pending.full && s.pending.head == 0 && len(s.ops) == 0 {
+			return
+		}
+		s.mu.Unlock()
+	}
+}
+
 func (s *shadowScreen) PreviewSnapshot(maxLines int) protocol.PreviewMessage {
 	if s == nil || s.closing.Load() {
 		return protocol.PreviewMessage{}
@@ -380,8 +418,7 @@ func (s *shadowScreen) PreviewSnapshot(maxLines int) protocol.PreviewMessage {
 	maxLines = min(200, maxLines)
 	s.emuMu.Lock()
 	defer s.emuMu.Unlock()
-	s.flushPendingLocked()
-	s.mu.Lock()
+	s.flushAndLockMu()
 	defer s.mu.Unlock()
 
 	width := s.e.Width()
@@ -443,12 +480,13 @@ func (s *shadowScreen) PreviewSnapshot(maxLines int) protocol.PreviewMessage {
 		}
 	}
 
-	// Keep the serialized JSON frame comfortably inside protocol.MaxPayload.
-	const maxPreviewBytes = 44 * 1024
+	// Keep the serialized JSON frame comfortably inside protocol.MaxPayload (64 KiB)
+	// by accounting for JSON string escaping (\x1b, <, >, &, control chars -> \uXXXX).
+	const maxPreviewBytes = 56 * 1024
 	total := 0
 	start := len(lines)
 	for i := len(lines) - 1; i >= 0; i-- {
-		lineBytes := len(lines[i]) + 8
+		lineBytes := jsonEscapedLen(lines[i]) + 3 // quotes + comma
 		if total+lineBytes > maxPreviewBytes && start < len(lines) {
 			break
 		}
@@ -460,6 +498,19 @@ func (s *shadowScreen) PreviewSnapshot(maxLines int) protocol.PreviewMessage {
 	}
 	msg.Lines = lines
 	return msg
+}
+
+func jsonEscapedLen(s string) int {
+	n := len(s)
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c == '<' || c == '>' || c == '&' {
+			n += 5 // 1 byte -> \uXXXX (6 bytes)
+		} else if c == '\\' || c == '"' {
+			n++
+		}
+	}
+	return n
 }
 
 func (s *shadowScreen) recordCheckpointLocked(byteSeq uint64) {
@@ -519,7 +570,11 @@ func (s *shadowScreen) newModeParser() *ansi.Parser {
 		},
 		HandleCsi: func(cmd ansi.Cmd, params ansi.Params) {
 			if cmd == 'm' {
-				uv.ReadStyle(params, &s.pen)
+				if s.altScreen {
+					uv.ReadStyle(params, &s.altPen)
+				} else {
+					uv.ReadStyle(params, &s.mainPen)
+				}
 				return
 			}
 			if cmd.Intermediate() == ' ' && cmd.Prefix() == 0 && cmd.Final() == 'q' {
@@ -545,8 +600,24 @@ func (s *shadowScreen) newModeParser() *ansi.Parser {
 					return
 				}
 				switch mode {
-				case 47, 1047, 1049:
+				case 47:
 					s.altScreen = set
+					return
+				case 1047:
+					s.altPen = uv.Style{}
+					s.altScreen = set
+					return
+				case 1049:
+					if set {
+						if !s.altScreen {
+							s.savedMainPen = s.mainPen
+						}
+						s.altPen = uv.Style{}
+						s.altScreen = true
+					} else if s.altScreen {
+						s.altScreen = false
+						s.mainPen = s.savedMainPen
+					}
 					return
 				case 25:
 					s.cursorHidden = !set
@@ -573,23 +644,24 @@ func (s *shadowScreen) resetModes() {
 	s.cursorStyle = -1
 	s.keypadApp = false
 	s.insertMode = false
-	s.pen = uv.Style{}
+	s.mainPen = uv.Style{}
+	s.savedMainPen = uv.Style{}
+	s.altPen = uv.Style{}
 	clear(s.modes)
 }
 
 func (s *shadowScreen) scanModesLocked(p []byte) {
 	for i := 0; i < len(p); {
 		if s.parser.State() == parser.GroundState {
-			esc := bytes.IndexByte(p[i:], 0x1b)
-			csi := bytes.IndexByte(p[i:], 0x9b)
-			next := esc
-			if csi >= 0 && (next < 0 || csi < next) {
-				next = csi
+			// Fast-skip plain printable/control ASCII (< 0x80, != ESC). Never skip
+			// bytes >= 0x80 so UTF-8 lead bytes enter Utf8State and continuation
+			// byte 0x9B (e.g. '⠛', '望', '🐛') is not misparsed as 8-bit C1 CSI.
+			for i < len(p) && p[i] < 0x80 && p[i] != 0x1b {
+				i++
 			}
-			if next < 0 {
+			if i >= len(p) {
 				return
 			}
-			i += next
 		}
 		s.parser.Advance(p[i])
 		i++
@@ -619,9 +691,14 @@ func (s *shadowScreen) Write(p []byte) {
 }
 
 func (s *shadowScreen) enqueueOpLocked(op shadowOp) {
+	var preservedResize *task.Size
 	for len(s.ops) > 0 && s.opsBytes+len(op.bytes) > maxShadowPending {
 		if len(s.ops[0].bytes) > 0 {
 			op.dropped = true
+		}
+		if s.ops[0].isResize {
+			sz := s.ops[0].size
+			preservedResize = &sz
 		}
 		s.opsBytes -= len(s.ops[0].bytes)
 		s.ops[0].bytes = nil
@@ -630,6 +707,13 @@ func (s *shadowScreen) enqueueOpLocked(op shadowOp) {
 		} else {
 			s.ops = s.ops[:0]
 		}
+	}
+	if preservedResize != nil && !op.isResize {
+		s.ops = append(s.ops, shadowOp{
+			dropped:  true,
+			isResize: true,
+			size:     *preservedResize,
+		})
 	}
 	s.opsBytes += len(op.bytes)
 	s.ops = append(s.ops, op)
@@ -753,8 +837,7 @@ func (s *shadowScreen) AttachTwoPhaseSnapshotLimit(maxBytes int) (viewport, full
 	}
 	s.emuMu.Lock()
 	defer s.emuMu.Unlock()
-	s.flushPendingLocked()
-	s.mu.Lock()
+	s.flushAndLockMu()
 	defer s.mu.Unlock()
 	if !s.hasOutput {
 		return nil, nil
@@ -788,7 +871,14 @@ func (s *shadowScreen) AttachTwoPhaseSnapshotLimit(maxBytes int) (viewport, full
 	scrollbackBudget := max(0, maxBytes-viewportBytes-modes.Len()-frameOverhead)
 	sbRows := s.scrollback.tail(scrollbackBudget)
 	if len(sbRows) == 0 && lastRow < 0 && curY == 0 && curX == 0 {
-		return nil, modes.Bytes()
+		if modes.Len() == 0 {
+			return nil, nil
+		}
+		var wrapped bytes.Buffer
+		wrapped.WriteString("\x1b[?2026h")
+		wrapped.Write(modes.Bytes())
+		wrapped.WriteString("\x1b[?2026l")
+		return nil, wrapped.Bytes()
 	}
 	full = s.renderMainFrameLocked(false, sbRows, rows, endRow, curX, curY, width, viewportBytes, modes.Bytes())
 	sbBytes := 0
@@ -848,8 +938,7 @@ func (s *shadowScreen) DeltaSnapshotLimit(sinceByteSeq uint64, maxBytes int) ([]
 	}
 	s.emuMu.Lock()
 	defer s.emuMu.Unlock()
-	s.flushPendingLocked()
-	s.mu.Lock()
+	s.flushAndLockMu()
 	defer s.mu.Unlock()
 	if !s.hasOutput || s.altScreen {
 		return nil, false
@@ -915,7 +1004,7 @@ func (s *shadowScreen) renderDeltaLocked(sinceSbSeq uint64, maxBytes int) ([]byt
 	b.Grow(est)
 	// Repaint in place from row 1 col 1 without ED 2 or ED 3 so the client's
 	// existing native scrollback buffer stays completely intact.
-	b.WriteString("\x1b[?2026h\x1b[?25l\x1b[0m\x1b[r\x1b[H")
+	b.WriteString("\x1b[?2026h\x1b]8;;\x1b\\\x1b[?7h\x1b[4l\x1b[?6l\x1b[?25l\x1b[0m\x1b[r\x1b[H")
 	emitEnd := endRow
 	if len(newSbRows) > 0 {
 		// Emit all height viewport rows after newSbRows so the terminal scrolls
@@ -994,8 +1083,7 @@ func (s *shadowScreen) snapshot(fullReset bool, maxBytes int) []byte {
 	}
 	s.emuMu.Lock()
 	defer s.emuMu.Unlock()
-	s.flushPendingLocked()
-	s.mu.Lock()
+	s.flushAndLockMu()
 	defer s.mu.Unlock()
 	if !s.hasOutput {
 		return nil
@@ -1016,7 +1104,7 @@ func (s *shadowScreen) renderLocked(fullReset bool, maxBytes int) []byte {
 		for y := 0; y < height; y++ {
 			rows[y] = s.e.RenderAltRow(y)
 		}
-		b.WriteString("\x1b[?2026h\x1b[?1049h\x1b[?25l\x1b[0m\x1b[r\x1b[H\x1b[2J")
+		b.WriteString("\x1b[?2026h\x1b]8;;\x1b\\\x1b[?7h\x1b[4l\x1b[?6l\x1b[?1049h\x1b[?25l\x1b[0m\x1b[r\x1b[H\x1b[2J")
 		prevJoined := false
 		for y := 0; y < height; y++ {
 			row := rows[y]
@@ -1065,7 +1153,14 @@ func (s *shadowScreen) renderLocked(fullReset bool, maxBytes int) []byte {
 	scrollbackBudget := max(0, maxBytes-viewportBytes-modes.Len()-frameOverhead)
 	sbRows := s.scrollback.tail(scrollbackBudget)
 	if !fullReset && len(sbRows) == 0 && lastRow < 0 && curY == 0 && curX == 0 {
-		return modes.Bytes()
+		if modes.Len() == 0 {
+			return nil
+		}
+		var wrapped bytes.Buffer
+		wrapped.WriteString("\x1b[?2026h")
+		wrapped.Write(modes.Bytes())
+		wrapped.WriteString("\x1b[?2026l")
+		return wrapped.Bytes()
 	}
 	return s.renderMainFrameLocked(fullReset, sbRows, rows, endRow, curX, curY, width, viewportBytes, modes.Bytes())
 }
@@ -1079,9 +1174,11 @@ func (s *shadowScreen) renderMainFrameLocked(fullReset bool, sbRows []vtscreen.S
 	}
 	b.Grow(est)
 	if fullReset {
-		b.WriteString("\x1b[?2026h\x1b[?1049l\x1b[?25l\x1b[0m\x1b[r\x1b[H\x1b[2J\x1b[3J")
+		b.WriteString("\x1b[?2026h\x1b]8;;\x1b\\\x1b[?7h\x1b[4l\x1b[?6l\x1b[?1049l\x1b[?25l\x1b[0m\x1b[r\x1b[H\x1b[2J\x1b[3J")
 	} else {
-		b.WriteString("\x1b[?2026h\x1b[?25l\x1b[0m")
+		// Do NOT emit ?6l here: DECOM reset homes the cursor to (1,1) and would
+		// overwrite the attach banner that the client just wrote above this frame.
+		b.WriteString("\x1b[?2026h\x1b]8;;\x1b\\\x1b[?7h\x1b[4l\x1b[?25l\x1b[0m")
 	}
 	row0RunEnd := 0
 	for row0RunEnd < endRow && rows[row0RunEnd].Wrapped {
@@ -1171,8 +1268,12 @@ func (s *shadowScreen) writeModesLocked(b *bytes.Buffer) {
 	} else {
 		b.WriteString("\x1b[?25h")
 	}
-	if !s.pen.IsZero() {
-		b.WriteString(s.pen.String())
+	pen := s.mainPen
+	if s.altScreen {
+		pen = s.altPen
+	}
+	if !pen.IsZero() {
+		b.WriteString(pen.String())
 	}
 }
 

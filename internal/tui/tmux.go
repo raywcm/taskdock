@@ -409,7 +409,14 @@ func (m model) searchEntries() []sessionEntry {
 			if m.isStopping(sid) || m.isOptimisticallyStopped(sid) {
 				continue
 			}
-			if len(s.WindowList) <= 1 {
+			var visibleWins []service.TmuxWindow
+			for _, w := range s.WindowList {
+				wid := task.ID(fmt.Sprintf("%s%s:%d", tmuxIDPrefix, s.Name, w.Index))
+				if !m.isStopping(wid) && !m.isOptimisticallyStopped(wid) {
+					visibleWins = append(visibleWins, w)
+				}
+			}
+			if len(visibleWins) <= 1 {
 				sRec := tmuxToRecord(s)
 				all = append(all, sessionEntry{
 					kind:       entryTmuxSession,
@@ -421,11 +428,8 @@ func (m model) searchEntries() []sessionEntry {
 				})
 				continue
 			}
-			for _, w := range s.WindowList {
+			for _, w := range visibleWins {
 				wRec := tmuxWindowToRecord(s, w)
-				if m.isStopping(wRec.Spec.ID) || m.isOptimisticallyStopped(wRec.Spec.ID) {
-					continue
-				}
 				all = append(all, sessionEntry{
 					kind:       entryTmuxWindow,
 					id:         wRec.Spec.ID,

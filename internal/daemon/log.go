@@ -28,8 +28,13 @@ func newOutputLog(path string) (*outputLog, error) {
 	return &outputLog{file: f, path: path, size: info.Size()}, nil
 }
 func (l *outputLog) Write(p []byte) (int, error) {
+	if l.file == nil {
+		return 0, os.ErrClosed
+	}
 	if l.size+int64(len(p)) > logLimit {
-		if err := l.file.Close(); err != nil {
+		old := l.file
+		l.file = nil
+		if err := old.Close(); err != nil {
 			return 0, err
 		}
 		if err := os.Rename(l.path, l.path+".1"); err != nil {
@@ -46,4 +51,11 @@ func (l *outputLog) Write(p []byte) (int, error) {
 	l.size += int64(n)
 	return n, err
 }
-func (l *outputLog) Close() error { return l.file.Close() }
+func (l *outputLog) Close() error {
+	if l.file == nil {
+		return nil
+	}
+	f := l.file
+	l.file = nil
+	return f.Close()
+}

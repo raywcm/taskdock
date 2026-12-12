@@ -91,10 +91,10 @@ func (d *EscapeDecoder) Feed(input []byte) (output []byte, detach bool) {
 			}
 			continue
 		}
-		// A control key after bare Esc, or a new Esc inside unfinished CSI/SS3,
-		// begins a separate input event. OSC keeps its own Esc-backslash terminator.
+		// A control key after bare Esc, or any C0 control inside unfinished CSI/SS3,
+		// begins a separate input event. OSC keeps its own BEL / Esc-backslash terminator.
 		if (len(d.escape) == 1 && b < 0x20) ||
-			(b == 0x1b && len(d.escape) >= 2 && (d.escape[1] == '[' || d.escape[1] == 'O')) {
+			(b < 0x20 && len(d.escape) >= 2 && (d.escape[1] == '[' || d.escape[1] == 'O')) {
 			part, done := d.consume(d.escape, 0)
 			d.escape = nil
 			output = append(output, part...)
@@ -122,7 +122,7 @@ func (d *EscapeDecoder) Feed(input []byte) (output []byte, detach bool) {
 			if len(d.escape) == 2 && (b == '[' || b == 'O') {
 				continue
 			}
-			if len(d.escape) > 2 && b < 0x40 && len(d.escape) < inputEscapeLimit {
+			if len(d.escape) > 2 && b >= 0x20 && b < 0x40 && len(d.escape) < inputEscapeLimit {
 				continue
 			}
 			part, done := d.consume(d.escape, escapeKey(d.escape))
@@ -160,6 +160,11 @@ const (
 func (d *EscapeDecoder) consume(raw []byte, key uint16) ([]byte, bool) {
 	if key == keyPasteStart {
 		d.pasteEndRemaining = ansi.BracketedPasteEnd
+		if d.pending != 0 {
+			saved := d.prefix
+			d.pending, d.prefix = 0, nil
+			return append(saved, raw...), false
+		}
 		return raw, false
 	}
 	if d.Report != nil && d.Report(raw) {
@@ -238,9 +243,19 @@ func escapeKey(raw []byte) uint16 {
 		return 0
 	}
 	parts := strings.Split(s[2:len(s)-1], ";")
-	code, err := strconv.Atoi(parts[0])
+	keyFields := strings.Split(parts[0], ":")
+	if len(keyFields) > 3 {
+		return 0
+	}
+	code, err := strconv.Atoi(keyFields[0])
 	if err != nil {
 		return 0
+	}
+	baseCode := 0
+	if len(keyFields) == 3 && keyFields[2] != "" {
+		if bc, berr := strconv.Atoi(keyFields[2]); berr == nil {
+			baseCode = bc
+		}
 	}
 	modifiers := 1
 	if len(parts) > 1 {
@@ -274,38 +289,48 @@ func escapeKey(raw []byte) uint16 {
 		if err != nil {
 			return 0
 		}
+		baseCode = 0
 	} else if final != 'u' || len(parts) > 2 {
 		return 0
 	}
-	if mods == 4 {
-		switch code {
-		case 13:
-			return KeyCtrlEnter
-		case 98:
-			return 0x02
-		case 100:
-			return 0x04
-		case 101:
-			return 0x05
-		case 108:
-			return 0x0c
-		case 113:
-			return 0x11
-		case 102:
-			return 0x06
+	matchCode := func(c int) uint16 {
+		if mods == 4 {
+			switch c {
+			case 13:
+				return KeyCtrlEnter
+			case 98:
+				return 0x02
+			case 100:
+				return 0x04
+			case 101:
+				return 0x05
+			case 108:
+				return 0x0c
+			case 113:
+				return 0x11
+			case 102:
+				return 0x06
+			}
 		}
+		if c == 9 && mods == 0 {
+			return '\t'
+		}
+		if c == 100 && mods == 0 {
+			return 'd'
+		}
+		if (c == 101 || c == 69) && (mods == 0 || mods == 1) {
+			return 'e'
+		}
+		if (c == 108 || c == 76) && (mods == 0 || mods == 1) {
+			return 'l'
+		}
+		return 0
 	}
-	if code == 9 && mods == 0 {
-		return '\t'
+	if k := matchCode(code); k != 0 {
+		return k
 	}
-	if code == 100 && mods == 0 {
-		return 'd'
-	}
-	if (code == 101 || code == 69) && (mods == 0 || mods == 1) {
-		return 'e'
-	}
-	if (code == 108 || code == 76) && (mods == 0 || mods == 1) {
-		return 'l'
+	if baseCode != 0 {
+		return matchCode(baseCode)
 	}
 	return 0
 }

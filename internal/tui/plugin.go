@@ -17,6 +17,8 @@ type pluginInit struct{}
 type pluginOpened struct {
 	gen     uint64
 	id      string
+	cols    int
+	rows    int
 	session service.PluginSession
 	err     error
 }
@@ -161,7 +163,31 @@ func (m model) pluginBodyHeight() int {
 	return max(0, m.height-4-bottom)
 }
 
+func (m *model) cancelPluginReads() {
+	if m.pluginReadCancel != nil {
+		m.pluginReadCancel()
+		m.pluginReadCancel = nil
+	}
+	m.pluginReadCtx = nil
+}
+
+func (m *model) startPluginRead(gen uint64, id string, ch <-chan protocol.PreviewMessage) tea.Cmd {
+	m.cancelPluginReads()
+	if ch == nil {
+		return nil
+	}
+	base := m.ctx
+	if base == nil {
+		base = context.Background()
+	}
+	rctx, rcancel := context.WithCancel(base)
+	m.pluginReadCtx = rctx
+	m.pluginReadCancel = rcancel
+	return waitPluginFrame(rctx, gen, id, ch)
+}
+
 func (m *model) stopPluginSession() {
+	m.cancelPluginReads()
 	if m.pluginSession != nil {
 		_ = m.pluginSession.Close()
 		m.pluginSession = nil
@@ -177,6 +203,7 @@ func (m *model) stopPluginSession() {
 	m.pluginMode = ""
 	m.pluginFocused = false
 	m.pluginLoading = false
+	m.pluginExited = false
 	m.pluginErr = nil
 	m.pluginGen++
 }
@@ -213,6 +240,7 @@ func (m *model) pruneKeptPlugins() {
 }
 
 func (m *model) stashOrStopPluginSession() {
+	m.cancelPluginReads()
 	if m.pluginID != "" && m.pluginSession != nil && m.pluginCancel != nil && !m.quitting {
 		if p, ok := m.pluginByID(m.pluginID); ok && p.KeepAlive && m.settings.PluginEnabled(p.ID) {
 			if m.keptPlugins == nil {
@@ -243,6 +271,7 @@ func (m *model) stashOrStopPluginSession() {
 			m.pluginMode = ""
 			m.pluginFocused = false
 			m.pluginLoading = false
+			m.pluginExited = false
 			m.pluginErr = nil
 			m.pluginGen++
 			return
@@ -270,6 +299,10 @@ func (m *model) reconcilePluginSession() tea.Cmd {
 		if m.pluginSession != nil || m.pluginCancel != nil || m.pluginID != "" {
 			m.stashOrStopPluginSession()
 		}
+		return nil
+	}
+	// Do not tight-loop respawning a plugin that just exited while staying on its tab.
+	if m.pluginID == plugin.ID && m.pluginExited {
 		return nil
 	}
 	// Resize in-place if the same plugin session is already running with matching color mode.
@@ -309,8 +342,9 @@ func (m *model) reconcilePluginSession() tea.Cmd {
 			m.pluginRows = rows
 			m.pluginMode = colorMode
 			m.pluginLoading = false
+			m.pluginExited = false
 			m.pluginErr = nil
-			waitCmd := waitPluginFrame(m.pluginGen, plugin.ID, m.pluginCh)
+			waitCmd := m.startPluginRead(m.pluginGen, plugin.ID, m.pluginCh)
 			if kept.cols != cols || kept.rows != rows {
 				sess := kept.session
 				resizeCmd := func() tea.Msg {
@@ -335,6 +369,7 @@ func (m *model) reconcilePluginSession() tea.Cmd {
 	m.pluginCols = cols
 	m.pluginRows = rows
 	m.pluginMode = colorMode
+	m.pluginExited = false
 	m.pluginErr = nil
 	_, cached := m.pluginLines[plugin.ID]
 	m.pluginLoading = !cached
@@ -350,17 +385,25 @@ func (m *model) reconcilePluginSession() tea.Cmd {
 	bg := m.background
 	return func() tea.Msg {
 		sess, err := catalog.OpenPluginSession(pctx, plugin, cols, rows, colorMode, bg)
-		return pluginOpened{gen: gen, id: plugin.ID, session: sess, err: err}
+		return pluginOpened{gen: gen, id: plugin.ID, cols: cols, rows: rows, session: sess, err: err}
 	}
 }
 
-func waitPluginFrame(gen uint64, id string, ch <-chan protocol.PreviewMessage) tea.Cmd {
+func waitPluginFrame(ctx context.Context, gen uint64, id string, ch <-chan protocol.PreviewMessage) tea.Cmd {
 	if ch == nil {
 		return nil
 	}
 	return func() tea.Msg {
-		frame, ok := <-ch
-		return pluginFrame{gen: gen, id: id, frame: frame, ok: ok}
+		if ctx == nil {
+			frame, ok := <-ch
+			return pluginFrame{gen: gen, id: id, frame: frame, ok: ok}
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case frame, ok := <-ch:
+			return pluginFrame{gen: gen, id: id, frame: frame, ok: ok}
+		}
 	}
 }
 

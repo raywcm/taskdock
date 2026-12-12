@@ -9,12 +9,18 @@ import (
 // SignalSession covers shell job-control groups as well as the session leader.
 // Escaped/daemonized processes are outside the managed terminal session.
 func SignalSession(session int, sig syscall.Signal) error {
+	if session <= 0 {
+		return nil
+	}
 	pids, err := sessionCandidates()
 	if err != nil {
 		return err
 	}
 	var result error
 	for _, pid := range pids {
+		if pid <= 0 {
+			continue
+		}
 		sid, err := unix.Getsid(pid)
 		if err != nil || sid != session {
 			continue
@@ -25,8 +31,23 @@ func SignalSession(session int, sig syscall.Signal) error {
 	}
 	return result
 }
+func (p *Process) tiocgpgrp() (int, error) {
+	sc, err := p.master.SyscallConn()
+	if err != nil {
+		return 0, err
+	}
+	var group int
+	var ioctlErr error
+	if err := sc.Control(func(fd uintptr) {
+		group, ioctlErr = unix.IoctlGetInt(int(fd), unix.TIOCGPGRP)
+	}); err != nil {
+		return 0, err
+	}
+	return group, ioctlErr
+}
+
 func (p *Process) Redraw() error {
-	group, err := unix.IoctlGetInt(int(p.master.Fd()), unix.TIOCGPGRP)
+	group, err := p.tiocgpgrp()
 	if err != nil {
 		return err
 	}
@@ -49,6 +70,6 @@ func (p *Process) ForegroundPID(pid int) bool {
 	if err != nil {
 		return false
 	}
-	foreground, err := unix.IoctlGetInt(int(p.master.Fd()), unix.TIOCGPGRP)
+	foreground, err := p.tiocgpgrp()
 	return err == nil && foreground == group
 }

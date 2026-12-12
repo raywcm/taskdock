@@ -78,7 +78,8 @@ func (m model) tabs(width int) string {
 		occupied += ansi.StringWidth(labels[i])
 	}
 	if width < 3*n+(n-1) {
-		return ansi.Truncate(p.arrow(labels[m.tab], true), width, "")
+		tabIdx := min(max(0, m.tab), n-1)
+		return ansi.Truncate(p.arrow(labels[tabIdx], true), width, "")
 	}
 	gap := " "
 	countSpace := width - occupied - 3*(n-1) - 2
@@ -148,6 +149,15 @@ func (m model) hasActiveSession() bool {
 	for _, e := range m.sessionEntries() {
 		if e.kind != entryGroup && m.sessionActivity(e.record) == "active" {
 			return true
+		}
+	}
+	if m.previewVisible() {
+		if cur, ok := m.currentEntry(); ok && isGroupHeader(cur) && cur.collapsed {
+			for _, member := range m.groupMembers(cur) {
+				if m.sessionActivity(member.record) == "active" {
+					return true
+				}
+			}
 		}
 	}
 	return false
@@ -474,6 +484,12 @@ func (m model) status(width int) string {
 	}
 	return ""
 }
+func (m model) nonPreviewFooterHeight() int {
+	if m.hasStatus() {
+		return 3
+	}
+	return 2
+}
 func (m model) footer(width int) []string {
 	p := m.palette()
 	lines := []string{"", p.muted.Render(m.detail(width))}
@@ -683,7 +699,7 @@ func (m model) View() tea.View {
 	}
 	view := tea.NewView(content)
 	view.AltScreen = true
-	if m.pluginFocused || (m.settings.Mouse && !m.tooSmall()) {
+	if !m.tooSmall() && (m.pluginFocused || m.settings.Mouse) {
 		view.MouseMode = tea.MouseModeCellMotion
 	}
 	return view

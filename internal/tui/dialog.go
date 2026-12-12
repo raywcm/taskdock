@@ -19,7 +19,7 @@ func (m model) dialogBody(textWidth int, p palette) []string {
 		}
 		lines := strings.Split(ansi.Wrap(prompt, textWidth, ""), "\n")
 		if m.mode == "new" && m.newDir != "" {
-			lines = append(lines, p.muted.Render(t("col_dir")+": "+displayPath(m.newDir)))
+			lines = append(lines, p.muted.Render(t("dir_col")+": "+displayPath(m.newDir)))
 		}
 		return append(lines, "", m.input.View(), "", t("edit_hint"), m.status(textWidth))
 	}

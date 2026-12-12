@@ -54,5 +54,12 @@ func configureLocalization(root *cobra.Command, stateDir *string) {
 	}
 	originalHelp := root.HelpFunc()
 	root.SetHelpFunc(func(cmd *cobra.Command, args []string) { localize(); originalHelp(cmd, args) })
-	root.PersistentPreRun = func(cmd *cobra.Command, args []string) { localize() }
+	prevPreRunE := root.PersistentPreRunE
+	root.PersistentPreRunE = func(cmd *cobra.Command, args []string) error {
+		localize()
+		if prevPreRunE != nil {
+			return prevPreRunE(cmd, args)
+		}
+		return nil
+	}
 }

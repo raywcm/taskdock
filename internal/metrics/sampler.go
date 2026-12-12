@@ -26,9 +26,16 @@ type Sampler struct {
 
 func New() *Sampler { return &Sampler{titles: newAgentTitleCache()} }
 
-func (s *Sampler) Sample(ctx context.Context, records []task.Record) map[task.ID]task.Resources {
+func (s *Sampler) titleCache() *agentTitleCache {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.titles == nil {
+		s.titles = newAgentTitleCache()
+	}
+	return s.titles
+}
+
+func (s *Sampler) Sample(ctx context.Context, records []task.Record) map[task.ID]task.Resources {
 	result := make(map[task.ID]task.Resources)
 	active := false
 	for _, r := range records {
@@ -38,8 +45,10 @@ func (s *Sampler) Sample(ctx context.Context, records []task.Record) map[task.ID
 		}
 	}
 	if !active {
+		s.mu.Lock()
 		s.previous = nil
 		s.at = time.Time{}
+		s.mu.Unlock()
 		return result
 	}
 	snapshot, err := processes(ctx)
@@ -47,8 +56,15 @@ func (s *Sampler) Sample(ctx context.Context, records []task.Record) map[task.ID
 		return result
 	}
 	now := time.Now()
-	elapsed := now.Sub(s.at).Seconds()
-	valid := !s.at.IsZero() && elapsed >= .1 && elapsed <= 15
+	s.mu.Lock()
+	previous := s.previous
+	prevAt := s.at
+	s.previous = snapshot
+	s.at = now
+	s.mu.Unlock()
+
+	elapsed := now.Sub(prevAt).Seconds()
+	valid := !prevAt.IsZero() && elapsed >= .1 && elapsed <= 15
 	children := map[int][]int{}
 	for pid, p := range snapshot {
 		children[p.parent] = append(children[p.parent], pid)
@@ -70,7 +86,7 @@ func (s *Sampler) Sample(ctx context.Context, records []task.Record) map[task.ID
 		if !ok || root.parent != r.Runtime.BrokerPID {
 			continue
 		}
-		oldRoot, knownRoot := s.previous[root.pid]
+		oldRoot, knownRoot := previous[root.pid]
 		sample := task.Resources{SampledAt: now, CPUAvailable: valid && knownRoot && oldRoot.identity == root.identity}
 		// The pane's controlling terminal names its foreground process group.
 		// Prefer the group leader; background jobs and their children never name the window.
@@ -106,7 +122,7 @@ func (s *Sampler) Sample(ctx context.Context, records []task.Record) map[task.ID
 			}
 			sample.ProcessCount++
 			sample.MemoryBytes += p.memory
-			if old, ok := s.previous[pid]; valid && ok && old.identity == p.identity && p.cpu >= old.cpu {
+			if old, ok := previous[pid]; valid && ok && old.identity == p.identity && p.cpu >= old.cpu {
 				sample.CPUPercent += (p.cpu - old.cpu) / elapsed * 100
 			}
 			pending = append(pending, children[pid]...)
@@ -138,19 +154,15 @@ func (s *Sampler) Sample(ctx context.Context, records []task.Record) map[task.ID
 		}
 	}
 	if len(agentCands) > 0 {
-		if s.titles == nil {
-			s.titles = newAgentTitleCache()
-		}
+		titles := s.titleCache()
 		for i := range agentCands {
 			agentCands[i].cwd = result[agentCands[i].taskID].CurrentDir
 		}
-		for id, title := range s.titles.resolveAll(ctx, agentCands) {
+		for id, title := range titles.resolveAll(ctx, agentCands) {
 			sample := result[id]
 			sample.AgentTitle = title
 			result[id] = sample
 		}
 	}
-	s.previous = snapshot
-	s.at = now
 	return result
 }

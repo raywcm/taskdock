@@ -188,9 +188,12 @@ func (m *Manager) ListTmuxSessions(ctx context.Context) ([]TmuxSession, error) {
 	}
 	wctx, wcancel := context.WithTimeout(ctx, tmuxQueryTimeout)
 	winFmt := "#{session_name}\t#{window_index}\t#{window_name}\t#{window_active}\t#{pane_current_command}\t#{pane_current_path}\t#{window_activity}\t#{pane_pid}\t#{pane_title}"
-	wout, werr := exec.CommandContext(wctx, "tmux", "list-windows", "-a", "-F", winFmt).Output()
+	wout, werr := exec.CommandContext(wctx, "tmux", "list-windows", "-a", "-F", winFmt).CombinedOutput()
 	wcancel()
 	if werr != nil {
+		if isTmuxEmptyError(wout, werr) {
+			return nil, nil
+		}
 		return nil, werr
 	}
 	bySession := parseTmuxWindows(string(wout))
@@ -242,13 +245,28 @@ func (m *Manager) ListTmuxSessions(ctx context.Context) ([]TmuxSession, error) {
 	return sessions, nil
 }
 
+// exactTmuxTarget anchors a tmux session or session:window target with '=' so
+// tmux never falls back to prefix/glob matching (e.g. "dev" hitting "dev-prod")
+// and rejects empty targets that would hit the active session.
+func exactTmuxTarget(target string) (string, error) {
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return "", errors.New("tmux target is required")
+	}
+	return "=" + target, nil
+}
+
 func captureTmuxPreview(ctx context.Context, target string, maxLines int) ([]string, error) {
+	exact, err := exactTmuxTarget(target)
+	if err != nil {
+		return nil, err
+	}
 	if maxLines <= 0 {
 		maxLines = 200
 	}
 	qctx, cancel := context.WithTimeout(ctx, tmuxQueryTimeout)
 	defer cancel()
-	out, err := exec.CommandContext(qctx, "tmux", "capture-pane", "-e", "-p", "-S", "-200", "-t", target).Output()
+	out, err := exec.CommandContext(qctx, "tmux", "capture-pane", "-e", "-p", "-S", "-200", "-t", exact).Output()
 	if err != nil {
 		return nil, err
 	}
@@ -299,6 +317,10 @@ func (m *Manager) SubscribeTmuxPreview(ctx context.Context, target string, rows 
 }
 
 func (m *Manager) RenameTmuxSession(ctx context.Context, target, newName string) error {
+	exact, err := exactTmuxTarget(target)
+	if err != nil {
+		return err
+	}
 	newName = strings.TrimSpace(newName)
 	if newName == "" {
 		return errors.New("session name cannot be empty")
@@ -309,7 +331,7 @@ func (m *Manager) RenameTmuxSession(ctx context.Context, target, newName string)
 	if strings.Contains(target, ":") {
 		subcmd = "rename-window"
 	}
-	if out, err := exec.CommandContext(qctx, "tmux", subcmd, "-t", target, newName).CombinedOutput(); err != nil {
+	if out, err := exec.CommandContext(qctx, "tmux", subcmd, "-t", exact, "--", newName).CombinedOutput(); err != nil {
 		msg := strings.TrimSpace(string(out))
 		if msg != "" {
 			return errors.New(msg)
@@ -320,13 +342,17 @@ func (m *Manager) RenameTmuxSession(ctx context.Context, target, newName string)
 }
 
 func (m *Manager) KillTmuxSession(ctx context.Context, target string) error {
+	exact, err := exactTmuxTarget(target)
+	if err != nil {
+		return err
+	}
 	qctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	subcmd := "kill-session"
 	if strings.Contains(target, ":") {
 		subcmd = "kill-window"
 	}
-	if out, err := exec.CommandContext(qctx, "tmux", subcmd, "-t", target).CombinedOutput(); err != nil {
+	if out, err := exec.CommandContext(qctx, "tmux", subcmd, "-t", exact).CombinedOutput(); err != nil {
 		msg := strings.TrimSpace(string(out))
 		if msg != "" {
 			return errors.New(msg)

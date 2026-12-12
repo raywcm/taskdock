@@ -81,15 +81,17 @@ func (m *Manager) ListWithWarnings(ctx context.Context) ([]task.Record, []error,
 		return nil, nil, err
 	}
 	if !m.pruned.Swap(true) {
-		m.pruneExited(ctx, records, 24*time.Hour)
+		records = m.pruneExited(ctx, records, 24*time.Hour)
 	}
 	return records, warnings, nil
 }
 
-func (m *Manager) pruneExited(ctx context.Context, records []task.Record, maxAge time.Duration) {
+func (m *Manager) pruneExited(ctx context.Context, records []task.Record, maxAge time.Duration) []task.Record {
 	cutoff := time.Now().Add(-maxAge)
+	kept := make([]task.Record, 0, len(records))
 	for _, r := range records {
 		if r.Runtime == nil || !r.Runtime.State.Finished() {
+			kept = append(kept, r)
 			continue
 		}
 		endedAt := r.Runtime.UpdatedAt
@@ -97,10 +99,14 @@ func (m *Manager) pruneExited(ctx context.Context, records []task.Record, maxAge
 			endedAt = *r.Runtime.FinishedAt
 		}
 		if endedAt.IsZero() || endedAt.After(cutoff) {
+			kept = append(kept, r)
 			continue
 		}
-		_ = m.Delete(ctx, string(r.Spec.ID))
+		if err := m.Delete(ctx, string(r.Spec.ID)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			kept = append(kept, r)
+		}
 	}
+	return kept
 }
 func (m *Manager) Observe(ctx context.Context, r task.Record) task.Record {
 	if r.Runtime == nil {

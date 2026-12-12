@@ -112,12 +112,16 @@ func (m *Manager) subscribeLegacyPreview(ctx context.Context, r task.Record, max
 			err   error
 		}
 		frames := make(chan frameEvent, 16)
+		done := make(chan struct{})
+		defer close(done)
 		go func() {
 			defer close(frames)
 			for {
 				frame, readErr := protocol.Read(session.Conn)
 				select {
 				case frames <- frameEvent{frame: frame, err: readErr}:
+				case <-done:
+					return
 				case <-ctx.Done():
 					return
 				}
@@ -224,14 +228,16 @@ func (m *Manager) subscribeRawLogPreview(ctx context.Context, r task.Record, max
 	go func() {
 		defer close(out)
 		var last []byte
+		hasLast := false
 		emit := func() {
 			data, err := m.Logs(ctx, string(r.Spec.ID), true, 32*1024)
 			if err != nil {
 				return
 			}
-			if bytes.Equal(data, last) && last != nil {
+			if hasLast && bytes.Equal(data, last) {
 				return
 			}
+			hasLast = true
 			last = append(last[:0], data...)
 			var sb []vtscreen.ScrollbackLine
 			maxScroll := max(200, maxLines*2)

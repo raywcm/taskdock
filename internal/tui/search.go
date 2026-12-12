@@ -49,6 +49,7 @@ func (m model) updateSearch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "esc", "ctrl+f":
 			m.mode = ""
 			m.input.Blur()
+			m.input.SetWidth(m.dialogInputWidth())
 			return m, nil
 		case "up", "down", "pgup", "pgdown", "ctrl+home", "ctrl+end":
 			m.searchCursor = scrollRow(strings.TrimPrefix(key.String(), "ctrl+"), m.searchCursor, max(1, m.height-8), last)
@@ -62,6 +63,7 @@ func (m model) updateSearch(msg tea.Msg) (tea.Model, tea.Cmd) {
 			e := rows[m.searchCursor]
 			m.mode = ""
 			m.input.Blur()
+			m.input.SetWidth(m.dialogInputWidth())
 			if !m.isTaskTab(m.tab) {
 				m.tab = m.lastTaskTab
 			}

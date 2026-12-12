@@ -101,12 +101,40 @@ func processCWDs(ctx context.Context, pids []int) map[int]string {
 	qctx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
 	defer cancel()
 	cmd := exec.CommandContext(qctx, "/usr/sbin/lsof", "-a", "-d", "cwd", "-Fn", "-p", strings.Join(list, ","))
-	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	cmd.Env = append(os.Environ(), "LC_CTYPE=UTF-8")
 	data, err := cmd.Output()
-	if err != nil && len(data) == 0 {
+	if qctx.Err() != nil {
 		return out
 	}
+	if err != nil {
+		if len(data) == 0 {
+			return out
+		}
+		if nl := bytes.LastIndexByte(data, '\n'); nl >= 0 {
+			data = data[:nl+1]
+		} else {
+			return out
+		}
+	}
 	return parseLsofCWDs(data)
+}
+
+func unescapeLsofPath(s string) string {
+	if !strings.Contains(s, `\x`) {
+		return s
+	}
+	out := make([]byte, 0, len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+3 < len(s) && s[i+1] == 'x' {
+			if v, err := strconv.ParseUint(s[i+2:i+4], 16, 8); err == nil {
+				out = append(out, byte(v))
+				i += 3
+				continue
+			}
+		}
+		out = append(out, s[i])
+	}
+	return string(out)
 }
 
 func parseLsofCWDs(data []byte) map[int]string {
@@ -123,7 +151,7 @@ func parseLsofCWDs(data []byte) map[int]string {
 			curPID, _ = strconv.Atoi(line[1:])
 		case 'n':
 			if curPID > 0 && strings.HasPrefix(line[1:], "/") {
-				out[curPID] = line[1:]
+				out[curPID] = unescapeLsofPath(line[1:])
 			}
 		}
 	}
@@ -149,10 +177,20 @@ func processOpenFiles(ctx context.Context, pids []int) map[int][]string {
 	qctx, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
 	defer cancel()
 	cmd := exec.CommandContext(qctx, "/usr/sbin/lsof", "-n", "-P", "-Fn", "-p", strings.Join(list, ","))
-	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	cmd.Env = append(os.Environ(), "LC_CTYPE=UTF-8")
 	data, err := cmd.Output()
-	if err != nil && len(data) == 0 {
+	if qctx.Err() != nil {
 		return out
+	}
+	if err != nil {
+		if len(data) == 0 {
+			return out
+		}
+		if nl := bytes.LastIndexByte(data, '\n'); nl >= 0 {
+			data = data[:nl+1]
+		} else {
+			return out
+		}
 	}
 	return parseLsofOpenFiles(data)
 }
@@ -171,7 +209,7 @@ func parseLsofOpenFiles(data []byte) map[int][]string {
 			curPID, _ = strconv.Atoi(line[1:])
 		case 'n':
 			if curPID > 0 && strings.HasPrefix(line[1:], "/") {
-				out[curPID] = append(out[curPID], line[1:])
+				out[curPID] = append(out[curPID], unescapeLsofPath(line[1:]))
 			}
 		}
 	}

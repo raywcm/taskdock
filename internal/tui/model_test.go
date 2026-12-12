@@ -1383,8 +1383,15 @@ func TestWideColumnsActivityAndAlertBadge(t *testing.T) {
 		t.Fatalf("expected braille spinner and alert star icons on narrow screen:\n%s", narrow)
 	}
 
-	// Advancing spinnerTick rotates the braille icon while active.
-	next, spinCmd := m.Update(spinnerTick{})
+	// Advancing spinnerTick rotates the braille icon while active, and ignores stale generations.
+	m.spinnerActive = true
+	m.spinGen = 1
+	next, staleCmd := m.Update(spinnerTick{gen: 0})
+	m = next.(model)
+	if staleCmd != nil || m.spinFrame != 0 {
+		t.Fatalf("stale spinnerTick generation should be ignored: frame=%d", m.spinFrame)
+	}
+	next, spinCmd := m.Update(spinnerTick{gen: 1})
 	m = next.(model)
 	if spinCmd == nil || m.spinFrame != 1 || !strings.Contains(ansi.Strip(m.View().Content), "⠙ "+m.tasks[0].Spec.Name) {
 		t.Fatalf("spinner did not advance to next braille frame: frame=%d", m.spinFrame)

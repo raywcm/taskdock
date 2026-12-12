@@ -85,6 +85,7 @@ func StartCommand(argv []string, dir string, env []string, size task.Size) (*Pro
 	pollMaster, err := pollableMaster(master)
 	if err != nil {
 		_ = SignalSession(cmd.Process.Pid, syscall.SIGKILL)
+		_ = cmd.Process.Kill()
 		_ = master.Close()
 		_ = cmd.Wait()
 		return nil, err
@@ -100,7 +101,7 @@ func sessionEnvironment(env []string, spec task.Spec, nameFile string) []string 
 	for _, entry := range env {
 		key, _, _ := strings.Cut(entry, "=")
 		switch key {
-		case "TDOCK_SESSION", "TDOCK_NAME", "TDOCK_NAME_FILE", "COLUMNS", "LINES":
+		case "TDOCK_SESSION", "TDOCK_NAME", "TDOCK_NAME_FILE", "TDOCK_ORIG_ZDOTDIR", "COLUMNS", "LINES":
 			continue
 		case "TERM":
 			_, value, _ := strings.Cut(entry, "=")
@@ -177,7 +178,14 @@ __tdock_prompt() {
   printf '\033]7;file://%s%s\007' "${HOSTNAME:-localhost}" "$PWD"
 }
 if [ -z "${TDOCK_NO_PROMPT:-}" ]; then
-  PROMPT_COMMAND="${PROMPT_COMMAND:+$PROMPT_COMMAND;}__tdock_prompt"
+  if [ -n "${PROMPT_COMMAND:-}" ]; then
+    __tdock_pc="${PROMPT_COMMAND%"${PROMPT_COMMAND##*[![:space:]]}"}"
+    __tdock_pc="${__tdock_pc%;}"
+    PROMPT_COMMAND="${__tdock_pc:+$__tdock_pc;}__tdock_prompt"
+    unset __tdock_pc
+  else
+    PROMPT_COMMAND="__tdock_prompt"
+  fi
 fi
 `
 		if err := os.WriteFile(rcPath, []byte(bashShim), 0600); err != nil {
@@ -284,7 +292,18 @@ func (p *Process) Resize(size task.Size) error {
 	if err := size.Validate(); err != nil {
 		return err
 	}
-	return pty.Setsize(p.master, &pty.Winsize{Rows: size.Rows, Cols: size.Cols})
+	sc, err := p.master.SyscallConn()
+	if err != nil {
+		return err
+	}
+	ws := &unix.Winsize{Row: size.Rows, Col: size.Cols}
+	var ioctlErr error
+	if err := sc.Control(func(fd uintptr) {
+		ioctlErr = unix.IoctlSetWinsize(int(fd), unix.TIOCSWINSZ, ws)
+	}); err != nil {
+		return err
+	}
+	return ioctlErr
 }
 
 func (p *Process) Wait() (broker.ExitStatus, error) {

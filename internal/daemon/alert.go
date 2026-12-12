@@ -21,9 +21,10 @@ import (
 // Recognized directory updates:
 //   - OSC 7;file://host/path
 type alertScanner struct {
-	state  uint8 // 0=normal, 1=after ESC, 2=in OSC, 3=in OSC after ESC
-	oscLen int
-	oscBuf [1024]byte
+	state       uint8 // 0=normal, 1=after ESC, 2=in OSC, 3=in OSC after ESC, 4=in DCS/APC/PM/SOS, 5=in string after ESC
+	oscLen      int
+	oscOverflow bool
+	oscBuf      [1024]byte
 }
 
 func (a *alertScanner) scan(p []byte) bool {
@@ -36,14 +37,17 @@ func (a *alertScanner) scanEvents(p []byte) (alerted bool, cwd string, title str
 		raw := a.oscBuf[:a.oscLen]
 		if isNotificationOSC(raw) {
 			alerted = true
-		} else if dir := parseOSC7Dir(raw); dir != "" {
-			cwd = dir
-		} else if parsed, ok := parseOSCTitle(raw); ok {
-			title = parsed
-			hasTitle = true
+		} else if !a.oscOverflow {
+			if dir := parseOSC7Dir(raw); dir != "" {
+				cwd = dir
+			} else if parsed, ok := parseOSCTitle(raw); ok {
+				title = parsed
+				hasTitle = true
+			}
 		}
 		a.state = 0
 		a.oscLen = 0
+		a.oscOverflow = false
 	}
 	for _, b := range p {
 		switch a.state {
@@ -59,6 +63,9 @@ func (a *alertScanner) scanEvents(p []byte) (alerted bool, cwd string, title str
 			case ']':
 				a.state = 2
 				a.oscLen = 0
+				a.oscOverflow = false
+			case 'P', '_', '^', 'X': // DCS, APC, PM, SOS strings (ignore embedded BEL until ST)
+				a.state = 4
 			case 0x1b:
 				a.state = 1
 			case 0x07:
@@ -77,6 +84,8 @@ func (a *alertScanner) scanEvents(p []byte) (alerted bool, cwd string, title str
 				if a.oscLen < len(a.oscBuf) {
 					a.oscBuf[a.oscLen] = b
 					a.oscLen++
+				} else {
+					a.oscOverflow = true
 				}
 			}
 		case 3:
@@ -86,15 +95,39 @@ func (a *alertScanner) scanEvents(p []byte) (alerted bool, cwd string, title str
 			case ']':
 				a.state = 2
 				a.oscLen = 0
+				a.oscOverflow = false
+			case 'P', '_', '^', 'X':
+				a.state = 4
+				a.oscLen = 0
+				a.oscOverflow = false
 			case 0x1b:
 				a.state = 3
 			case 0x07:
 				alerted = true
 				a.state = 0
 				a.oscLen = 0
+				a.oscOverflow = false
 			default:
 				a.state = 0
 				a.oscLen = 0
+				a.oscOverflow = false
+			}
+		case 4:
+			if b == 0x1b {
+				a.state = 5
+			}
+		case 5:
+			switch b {
+			case '\\':
+				a.state = 0
+			case ']':
+				a.state = 2
+				a.oscLen = 0
+				a.oscOverflow = false
+			case 0x1b:
+				a.state = 5
+			default:
+				a.state = 4
 			}
 		}
 	}
@@ -186,11 +219,7 @@ func parseOSC7Dir(raw []byte) string {
 	if err != nil || u.Path == "" {
 		return ""
 	}
-	p, err := url.PathUnescape(u.Path)
-	if err != nil {
-		p = u.Path
-	}
-	p = filepath.Clean(p)
+	p := filepath.Clean(u.Path)
 	if !filepath.IsAbs(p) {
 		return ""
 	}

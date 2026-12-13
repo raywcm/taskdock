@@ -180,3 +180,38 @@ func TestNextSessionNameSequenceAndGroups(t *testing.T) {
 		t.Fatalf("fresh group sequence: want ops/session1, got %q", got)
 	}
 }
+
+func TestCreateWindowWithPolicyErrorAndLogsLines(t *testing.T) {
+	m, err := New(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	first := nameRecord("unique-job")
+	if err := m.Store.Create(ctx, first.Spec); err != nil {
+		t.Fatal(err)
+	}
+	// IfExistsError rejects duplicate active name with CodeAlreadyExists.
+	_, _, err = m.CreateWindowWithPolicy(ctx, "unique-job", "", []string{"/bin/sh"}, "/tmp", task.Size{Rows: 24, Cols: 80}, false, IfExistsError)
+	if ErrorCode(err) != CodeAlreadyExists {
+		t.Fatalf("expected already_exists error code, got %v (code=%q)", err, ErrorCode(err))
+	}
+	// Invalid policy fails with CodeInvalidRequest.
+	_, _, err = m.CreateWindowWithPolicy(ctx, "unique-job", "", []string{"/bin/sh"}, "/tmp", task.Size{Rows: 24, Cols: 80}, false, "bogus")
+	if ErrorCode(err) != CodeInvalidRequest {
+		t.Fatalf("expected invalid_request error code, got %v (code=%q)", err, ErrorCode(err))
+	}
+	// Resolve missing fails with CodeNotFound.
+	if _, err := m.Resolve(ctx, "does-not-exist"); ErrorCode(err) != CodeNotFound {
+		t.Fatalf("expected not_found error code, got %v (code=%q)", err, ErrorCode(err))
+	}
+
+	// LogsLines slices exact complete lines without cutting mid-ANSI escape sequence.
+	got := string(tailLinesBytes([]byte("line1\nline2\nline3\nline4\n"), 2))
+	if got != "line3\nline4\n" {
+		t.Fatalf("tailLinesBytes(2) = %q", got)
+	}
+	if got := string(tailLinesBytes([]byte("only"), 3)); got != "only" {
+		t.Fatalf("tailLinesBytes(only) = %q", got)
+	}
+}

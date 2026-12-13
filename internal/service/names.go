@@ -18,6 +18,8 @@ func (e *NameConflictError) Error() string {
 	return fmt.Sprintf("task name %q already exists; suggested name: %q", e.Name, e.Suggestion)
 }
 
+func (e *NameConflictError) ErrorCode() string { return CodeAlreadyExists }
+
 func activeRecord(r task.Record) bool {
 	return r.Runtime == nil || r.Runtime.State == task.Running || r.Runtime.State == task.Starting || r.Runtime.State == task.Stopping
 }

@@ -50,6 +50,43 @@ func (m *Manager) Logs(ctx context.Context, ref string, raw bool, tail int) ([]b
 	return filter.clean(data), nil
 }
 
+// LogsLines returns the last N complete lines of retained task output.
+// Reading from the start of the bounded log ensures neither ANSI escape
+// sequences nor UTF-8 runes are split across the tail cut.
+func (m *Manager) LogsLines(ctx context.Context, ref string, raw bool, lines int) ([]byte, error) {
+	if lines < 0 {
+		return nil, &Error{Code: CodeInvalidRequest, Message: "lines must be non-negative"}
+	}
+	if lines == 0 {
+		return nil, nil
+	}
+	data, err := m.Logs(ctx, ref, raw, 0)
+	if err != nil {
+		return nil, err
+	}
+	return tailLinesBytes(data, lines), nil
+}
+
+func tailLinesBytes(data []byte, n int) []byte {
+	if n <= 0 || len(data) == 0 {
+		return nil
+	}
+	end := len(data)
+	if data[end-1] == '\n' {
+		end--
+	}
+	count := 0
+	for i := end - 1; i >= 0; i-- {
+		if data[i] == '\n' {
+			count++
+			if count == n {
+				return data[i+1:]
+			}
+		}
+	}
+	return data
+}
+
 func readLogSnapshot(path string, tail int64) ([]byte, bool, error) {
 	current, currentInfo, err := openLogSnapshot(path)
 	if err != nil {

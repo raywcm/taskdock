@@ -485,6 +485,9 @@ func TestShadowPreviewSnapshotAndWatch(t *testing.T) {
 	if !strings.Contains(strings.Join(altFull.Lines, "\n"), "ALT-TOP") {
 		t.Fatalf("full-height alt preview missing top header: %+v", altFull.Lines)
 	}
+	if !altFull.HasCursor || altFull.CursorY != 5 || altFull.CursorX != len("ALT-STATUS") {
+		t.Fatalf("expected alt-screen cursor at (10,5), got (%d,%d) has=%v", altFull.CursorX, altFull.CursorY, altFull.HasCursor)
+	}
 }
 
 func TestAltScreenSnapshotPreservesWrappedURLAndOSC8(t *testing.T) {

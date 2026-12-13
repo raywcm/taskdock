@@ -10,8 +10,15 @@ import (
 )
 
 func (m *Manager) FollowLogs(ctx context.Context, ref string, raw bool, tail int, w io.Writer) error {
+	return m.FollowLogsLines(ctx, ref, raw, tail, 0, w)
+}
+
+func (m *Manager) FollowLogsLines(ctx context.Context, ref string, raw bool, tail, lines int, w io.Writer) error {
 	if tail < 0 {
-		return errors.New("tail must be non-negative")
+		return &Error{Code: CodeInvalidRequest, Message: "tail must be non-negative"}
+	}
+	if lines < 0 {
+		return &Error{Code: CodeInvalidRequest, Message: "lines must be non-negative"}
 	}
 	r, err := m.Resolve(ctx, ref)
 	if err != nil {
@@ -73,7 +80,11 @@ func (m *Manager) FollowLogs(ctx context.Context, ref string, raw bool, tail int
 				return err
 			}
 			if first {
-				data, cut, err := readOpenedLogTail(path, int64(tail), file, info)
+				readTail := int64(tail)
+				if lines > 0 {
+					readTail = 0
+				}
+				data, cut, err := readOpenedLogTail(path, readTail, file, info)
 				if errors.Is(err, errLogRotated) {
 					file.Close()
 					file = nil
@@ -87,7 +98,21 @@ func (m *Manager) FollowLogs(ctx context.Context, ref string, raw bool, tail int
 						data = data[1:]
 					}
 				}
-				if err := write(data); err != nil {
+				if lines > 0 {
+					if !raw {
+						data = filter.clean(data)
+					}
+					data = tailLinesBytes(data, lines)
+					if len(data) > 0 {
+						n, err := w.Write(data)
+						if err != nil {
+							return err
+						}
+						if n != len(data) {
+							return io.ErrShortWrite
+						}
+					}
+				} else if err := write(data); err != nil {
 					return err
 				}
 				if file != nil {

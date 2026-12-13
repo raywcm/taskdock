@@ -16,8 +16,8 @@ func sendInputCommand(open func() (*service.Manager, error)) *cobra.Command {
 	var pid int
 	var paste, enter, idle bool
 	command := &cobra.Command{Use: "send-input SESSION", Short: "Send input to a verified foreground program", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
-		if pid <= 0 {
-			return errors.New("--pid is required")
+		if pid < 0 {
+			return &service.Error{Code: service.CodeInvalidRequest, Message: "--pid must be non-negative (0 for current foreground)"}
 		}
 		manager, err := open()
 		if err != nil {
@@ -27,19 +27,20 @@ func sendInputCommand(open func() (*service.Manager, error)) *cobra.Command {
 		if err != nil {
 			return err
 		}
-		if record.Runtime == nil {
-			return errors.New("session is not running")
+		record = manager.Observe(cmd.Context(), record)
+		if record.Runtime == nil || record.Runtime.State.Finished() || record.Health != "online" {
+			return &service.Error{Code: service.CodeNotRunning, Message: "session is not running"}
 		}
 		data, err := io.ReadAll(io.LimitReader(cmd.InOrStdin(), 4<<20+1))
 		if err != nil {
 			return err
 		}
 		if len(data) > 4<<20 {
-			return errors.New("input exceeds 4 MiB")
+			return &service.Error{Code: service.CodeInvalidRequest, Message: "input exceeds 4 MiB"}
 		}
 		session, err := ipc.Connect(cmd.Context(), manager.Store.Root(), *record.Runtime, "control", nil)
 		if err != nil {
-			return err
+			return wrapBrokerConnectError(err)
 		}
 		defer session.Close()
 		stopCancel := context.AfterFunc(cmd.Context(), func() { _ = session.Close() })
@@ -47,17 +48,25 @@ func sendInputCommand(open func() (*service.Manager, error)) *cobra.Command {
 		if !slices.Contains(session.Welcome.Capabilities, protocol.GuardedInputCapability) {
 			return errors.New("this broker requires an update for guarded input")
 		}
+		targetPID := pid
+		if targetPID == 0 && !slices.Contains(session.Welcome.Capabilities, protocol.AutoPIDInputCapability) {
+			if record.Runtime.ChildPID > 0 {
+				targetPID = record.Runtime.ChildPID
+			} else {
+				return &service.Error{Code: service.CodeInvalidRequest, Message: "this broker requires an explicit --pid"}
+			}
+		}
 		if idle && !slices.Contains(session.Welcome.Capabilities, protocol.IdleInputCapability) {
 			return errors.New("this broker requires an update for idle input")
 		}
 		write := func(data []byte) error {
-			if err := session.Send(ipc.JSON(protocol.GuardedInput, protocol.GuardedInputMessage{PID: pid, Data: data, Idle: idle})); err != nil {
+			if err := session.Send(ipc.JSON(protocol.GuardedInput, protocol.GuardedInputMessage{PID: targetPID, Data: data, Idle: idle})); err != nil {
 				return err
 			}
 			for {
 				frame, err := protocol.Read(session.Conn)
 				if err != nil {
-					return err
+					return wrapBrokerConnectError(err)
 				}
 				switch frame.Kind {
 				case protocol.Pong:
@@ -65,7 +74,7 @@ func sendInputCommand(open func() (*service.Manager, error)) *cobra.Command {
 				case protocol.Error:
 					return ipc.FrameError(frame)
 				case protocol.Exit:
-					return errors.New("native program exited")
+					return &service.Error{Code: service.CodeNotRunning, Message: "native program exited"}
 				}
 			}
 		}
@@ -93,7 +102,7 @@ func sendInputCommand(open func() (*service.Manager, error)) *cobra.Command {
 		}
 		return nil
 	}}
-	command.Flags().IntVar(&pid, "pid", 0, "Expected foreground program PID")
+	command.Flags().IntVar(&pid, "pid", 0, "Expected foreground program PID (0 sends to current foreground)")
 	command.Flags().BoolVar(&paste, "paste", false, "Use bracketed paste")
 	command.Flags().BoolVar(&enter, "enter", false, "Submit after pasting")
 	command.Flags().BoolVar(&idle, "idle", false, "Submit atomically only when no input draft is pending")

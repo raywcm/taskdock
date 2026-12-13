@@ -11,6 +11,7 @@ import select
 import shutil
 import signal
 import struct
+import subprocess
 import sys
 import tempfile
 import termios
@@ -820,6 +821,124 @@ def check_auto_name_alert_preview_scroll_and_plugin_cli(h):
     print("PASS sessionN auto-names, bell alert badge, preview scroll '['/']', and plugin CLI", flush=True)
 
 
+def check_agent_cli_screen_wait_and_contract(h):
+    """Issues #6, #7, #8: tdock screen, logs --lines, send-input auto-pid, wait --exit/--idle,
+    ls --state/--running/--resources, has-session --json, --if-exists, and bracketed error codes."""
+    # 1. TUI / alt-screen app: tdock screen returns clean rendered screen (no redraw noise) + JSON metadata.
+    tui_app = (
+        "import sys, time\n"
+        "sys.stdout.write('\\x1b[?1049h\\x1b[2J\\x1b[1;1H\\x1b[32mAGENT-HEADER\\x1b[0m')\n"
+        "for i in range(6):\n"
+        "    sys.stdout.write(f'\\x1b[2;1HWorking {i}\\r')\n"
+        "    sys.stdout.flush()\n"
+        "    time.sleep(0.03)\n"
+        "sys.stdout.write('\\x1b[2;1HREADY-FOR-INPUT\\x1b[K\\x1b[4;1HSTATUS:OK')\n"
+        "sys.stdout.flush()\n"
+        "line = sys.stdin.readline().strip()\n"
+        "sys.stdout.write(f'\\x1b[3;1HGOT:{line}\\x1b[K')\n"
+        "sys.stdout.flush()\n"
+        "time.sleep(0.2)\n"
+        "sys.exit(7)\n"
+    )
+    tui_id = h.create("agent-tui", sys.executable, "-c", tui_app)
+    try:
+        # wait --idle waits until the spinner settles on READY-FOR-INPUT.
+        idle_res = h.cli("wait", "agent-tui", "--idle", "0.4s", "--timeout", "10s", "--json")
+        idle_doc = json.loads(idle_res.stdout)
+        assert idle_doc["reason"] == "idle" and idle_doc["state"] == "running", idle_doc
+
+        # tdock screen plain text vs --ansi vs --json.
+        plain = h.cli("screen", "agent-tui").stdout.decode()
+        assert "AGENT-HEADER" in plain and "READY-FOR-INPUT" in plain and "STATUS:OK" in plain, plain
+        assert "\x1b[" not in plain, f"plain screen leaked ANSI: {plain!r}"
+        styled = h.cli("screen", "agent-tui", "--ansi").stdout.decode()
+        assert "\x1b[32m" in styled, f"styled screen dropped SGR: {styled!r}"
+        sdoc = json.loads(h.cli("screen", "agent-tui", "--json").stdout)
+        assert sdoc["alt_screen"] is True and sdoc["cols"] > 0 and sdoc["rows"] > 0 and sdoc.get("updated_at"), sdoc
+        assert sdoc["cursor_y"] == 3 and sdoc["cursor_x"] == len("STATUS:OK"), sdoc
+
+        # ls --json --resources --running includes foreground_command & foreground_pid > 0.
+        ls_running = json.loads(h.cli("ls", "--json", "--running", "--resources").stdout)
+        rec = next((r for r in ls_running if r["spec"]["id"] == tui_id), None)
+        assert rec is not None and rec.get("resources"), ls_running
+        assert rec["resources"].get("foreground_pid", 0) > 0 and rec["resources"].get("foreground_command"), rec["resources"]
+
+        # has-session --json on live session returns exit 0 and running=True.
+        has_live = h.cli("has-session", "agent-tui", "--json")
+        assert json.loads(has_live.stdout)["running"] is True
+
+        # wait --exit --timeout 0.2s times out with exit code 124 and [timeout].
+        to_res = h.cli("wait", "agent-tui", "--exit", "--timeout", "0.2s", check=False)
+        assert to_res.returncode == 124 and b"[timeout]" in to_res.stderr, (to_res.returncode, to_res.stderr)
+
+        # send-input with wrong explicit --pid still rejects with [process_changed].
+        bad_pid = subprocess.run(
+            [str(h.binary), "--state-dir", str(h.state), "send-input", "agent-tui", "--pid", "999999", "--enter"],
+            input=b"nope", env=ENV, capture_output=True, timeout=10,
+        )
+        assert bad_pid.returncode != 0 and b"[process_changed]" in bad_pid.stderr, (bad_pid.returncode, bad_pid.stderr)
+
+        # send-input WITHOUT --pid delivers to current foreground, then wait --exit returns exit code 7.
+        send_ok = subprocess.run(
+            [str(h.binary), "--state-dir", str(h.state), "send-input", "agent-tui", "--enter"],
+            input=b"hello-auto", env=ENV, capture_output=True, timeout=10,
+        )
+        assert send_ok.returncode == 0, send_ok.stderr
+        wait_res = h.cli("wait", "agent-tui", "--exit", "--timeout", "10s", check=False)
+        assert wait_res.returncode == 7, (wait_res.returncode, wait_res.stderr)
+
+        # After exit: send-input and screen return clean [not_running], never raw dial unix error.
+        ended_send = subprocess.run(
+            [str(h.binary), "--state-dir", str(h.state), "send-input", "agent-tui", "--enter"],
+            input=b"late", env=ENV, capture_output=True, timeout=10,
+        )
+        assert ended_send.returncode != 0 and b"[not_running]" in ended_send.stderr and b"dial unix" not in ended_send.stderr, ended_send.stderr
+        ended_screen = h.cli("screen", "agent-tui", check=False)
+        assert ended_screen.returncode != 0 and b"[not_running]" in ended_screen.stderr and b"dial unix" not in ended_screen.stderr, ended_screen.stderr
+
+        # has-session --json distinguishes exited (with exit_code=7) vs missing (not_found).
+        has_exited = h.cli("has-session", "agent-tui", "--json", check=False)
+        exited_doc = json.loads(has_exited.stdout)
+        assert has_exited.returncode == 1 and exited_doc["exists"] is True and exited_doc["state"] == "exited" and exited_doc["exit_code"] == 7, exited_doc
+        has_missing = h.cli("has-session", "no-such-session", "--json", check=False)
+        missing_doc = json.loads(has_missing.stdout)
+        assert has_missing.returncode == 1 and missing_doc["exists"] is False and missing_doc["reason"] == "not_found", missing_doc
+
+        # ls --state running vs --state exited filters cleanly.
+        assert not any(r["spec"]["id"] == tui_id for r in json.loads(h.cli("ls", "--json", "--state", "running").stdout))
+        assert any(r["spec"]["id"] == tui_id for r in json.loads(h.cli("ls", "--json", "--state", "exited").stdout))
+    finally:
+        h.cli("delete", tui_id, check=False)
+
+    # 2. logs --lines N slices exact complete lines without breaking ANSI sequences.
+    lines_id = h.create(
+        "line-tail",
+        sys.executable, "-c",
+        "for i in range(1, 11): print(f'\\x1b[36mROW-{i:02d}\\x1b[0m', flush=True)",
+    )
+    try:
+        assert h.cli("wait", lines_id, "--exit", "--timeout", "10s").returncode == 0
+        tail3 = h.cli("logs", lines_id, "--lines", "3").stdout.decode().splitlines()
+        assert tail3 == ["ROW-08", "ROW-09", "ROW-10"], tail3
+        raw2 = h.cli("logs", lines_id, "--raw", "--lines", "2").stdout.decode()
+        assert "\x1b[36mROW-09\x1b[0m" in raw2 and "\x1b[36mROW-10\x1b[0m" in raw2 and "ROW-08" not in raw2, raw2
+    finally:
+        h.cli("delete", lines_id, check=False)
+
+    # 3. new --if-exists error vs reuse.
+    u1 = h.cli("new", "-d", "-s", "idemp", "--if-exists", "error", "--", "/bin/sh", "-c", "sleep 20").stdout.decode().strip()
+    try:
+        dup_err = h.cli("new", "-d", "-s", "idemp", "--if-exists", "error", "--", "/bin/sh", "-c", "sleep 20", check=False)
+        assert dup_err.returncode != 0 and b"[already_exists]" in dup_err.stderr, (dup_err.returncode, dup_err.stderr)
+        u2 = h.cli("new", "-d", "-s", "idemp", "--if-exists", "reuse", "--", "/bin/sh", "-c", "sleep 20").stdout.decode().strip()
+        assert u2 == u1, (u1, u2)
+    finally:
+        h.cli("stop", u1, check=False)
+        h.cli("delete", u1, check=False)
+
+    print("PASS agent CLI: screen, logs --lines, auto-pid send-input, wait --exit/--idle, ls filters/resources, has-session --json, --if-exists, error codes", flush=True)
+
+
 def main():
     binary = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "bin/tdock").resolve()
     with tempfile.TemporaryDirectory(prefix="tdock-native-") as root:
@@ -840,6 +959,7 @@ def main():
             check_browse_live_preview_without_resize(h)
             check_plugin_tab_live_preview_and_handoff(h)
             check_auto_name_alert_preview_scroll_and_plugin_cli(h)
+            check_agent_cli_screen_wait_and_contract(h)
         finally:
             h.cleanup()
 

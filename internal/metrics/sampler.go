@@ -131,6 +131,7 @@ func (s *Sampler) Sample(ctx context.Context, records []task.Record) map[task.ID
 			sample.CPUAvailable = false
 			sample.CPUPercent = 0
 		}
+		sample.ForegroundPID = fgPID
 		result[r.Spec.ID] = sample
 		fgPIDs[r.Spec.ID] = [2]int{fgPID, root.pid}
 		pidList = append(pidList, fgPID)

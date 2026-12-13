@@ -28,7 +28,8 @@ const (
 
 type RemoteError struct{ Code, Message string }
 
-func (e *RemoteError) Error() string { return e.Code + ": " + e.Message }
+func (e *RemoteError) Error() string     { return e.Code + ": " + e.Message }
+func (e *RemoteError) ErrorCode() string { return e.Code }
 
 func PrivateDir(dir string) error {
 	if err := os.MkdirAll(dir, 0700); err != nil {
@@ -171,9 +172,12 @@ func Connect(ctx context.Context, state string, r task.Runtime, mode string, siz
 // ConnectPreview opens a lightweight, read-only shadow preview stream that
 // never changes PTY size or acquires a writer lease.
 func ConnectPreview(ctx context.Context, state string, r task.Runtime, rows int) (*Session, error) {
-	rows = min(200, max(1, rows))
-	size := task.Size{Rows: uint16(rows), Cols: 80}
-	return connectWithOptions(ctx, state, r, "preview", &size, "", false, AttachRequest{})
+	var size *task.Size
+	if rows > 0 {
+		clamped := min(200, rows)
+		size = &task.Size{Rows: uint16(clamped), Cols: 80}
+	}
+	return connectWithOptions(ctx, state, r, "preview", size, "", false, AttachRequest{})
 }
 
 type ResumeCursor struct {

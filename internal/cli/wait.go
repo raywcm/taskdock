@@ -1,0 +1,327 @@
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/charmbracelet/x/ansi"
+	"github.com/raywcm/taskdock/internal/ipc"
+	"github.com/raywcm/taskdock/internal/protocol"
+	"github.com/raywcm/taskdock/internal/service"
+	"github.com/raywcm/taskdock/internal/task"
+	"github.com/spf13/cobra"
+)
+
+type waitResult struct {
+	TaskID   task.ID    `json:"task_id"`
+	Name     string     `json:"name"`
+	State    task.State `json:"state"`
+	Reason   string     `json:"reason"` // "exited", "idle", or "timeout"
+	ExitCode *int       `json:"exit_code,omitempty"`
+	Signal   string     `json:"signal,omitempty"`
+	TimedOut bool       `json:"timed_out,omitempty"`
+}
+
+func parseWaitDuration(raw string) (time.Duration, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, nil
+	}
+	if d, err := time.ParseDuration(s); err == nil {
+		if d <= 0 {
+			return 0, &service.Error{Code: service.CodeInvalidRequest, Message: fmt.Sprintf("duration %q must be positive", raw)}
+		}
+		return d, nil
+	}
+	secs, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(secs) || math.IsInf(secs, 0) || secs <= 0 {
+		return 0, &service.Error{Code: service.CodeInvalidRequest, Message: fmt.Sprintf("invalid duration %q (use e.g. 5s, 2m, or seconds)", raw)}
+	}
+	return time.Duration(secs * float64(time.Second)), nil
+}
+
+func normalizeScreenText(lines []string) string {
+	end := len(lines)
+	stripped := make([]string, len(lines))
+	for i, line := range lines {
+		stripped[i] = strings.TrimRight(ansi.Strip(line), " \t")
+	}
+	for end > 0 && stripped[end-1] == "" {
+		end--
+	}
+	return strings.Join(stripped[:end], "\n")
+}
+
+func waitCommand(open func() (*service.Manager, error)) *cobra.Command {
+	var waitExit, asJSON bool
+	var idleRaw, timeoutRaw string
+	command := &cobra.Command{
+		Use:   "wait SESSION",
+		Short: "Block until a session exits or its rendered screen stays idle",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			idleDur, err := parseWaitDuration(idleRaw)
+			if err != nil {
+				return err
+			}
+			timeoutDur, err := parseWaitDuration(timeoutRaw)
+			if err != nil {
+				return err
+			}
+			waitIdle := idleDur > 0
+			if !waitExit && !waitIdle {
+				waitExit = true
+			}
+
+			manager, err := open()
+			if err != nil {
+				return err
+			}
+			record, err := manager.Resolve(cmd.Context(), args[0])
+			if err != nil {
+				return err
+			}
+			record = manager.Observe(cmd.Context(), record)
+
+			emit := func(res waitResult) error {
+				if asJSON {
+					return json.NewEncoder(cmd.OutOrStdout()).Encode(res)
+				}
+				return nil
+			}
+			finishExited := func(r task.Record, exitCode *int, sig string) error {
+				state := task.Exited
+				if r.Runtime != nil {
+					if r.Runtime.State != "" {
+						state = r.Runtime.State
+					}
+					if exitCode == nil && r.Runtime.ExitCode != nil {
+						c := *r.Runtime.ExitCode
+						exitCode = &c
+					}
+					if sig == "" {
+						sig = r.Runtime.Signal
+					}
+				}
+				res := waitResult{
+					TaskID:   r.Spec.ID,
+					Name:     r.Spec.Name,
+					State:    state,
+					Reason:   "exited",
+					ExitCode: exitCode,
+					Signal:   sig,
+				}
+				if err := emit(res); err != nil {
+					return err
+				}
+				if waitExit && exitCode != nil && *exitCode != 0 {
+					return &ExitError{Code: *exitCode}
+				}
+				if waitExit && exitCode == nil && state == task.Failed {
+					return &ExitError{Code: 1}
+				}
+				return nil
+			}
+
+			if record.Runtime != nil && record.Runtime.State.Finished() {
+				return finishExited(record, record.Runtime.ExitCode, record.Runtime.Signal)
+			}
+			if record.Runtime == nil || record.Health != "online" {
+				return &service.Error{Code: service.CodeNotRunning, Message: "session is not running"}
+			}
+
+			ctx := cmd.Context()
+			var cancel context.CancelFunc
+			if timeoutDur > 0 {
+				ctx, cancel = context.WithTimeout(ctx, timeoutDur)
+				defer cancel()
+			}
+
+			session, err := ipc.ConnectPreview(ctx, manager.Store.Root(), *record.Runtime, 0)
+			if err != nil {
+				var remote *ipc.RemoteError
+				if errors.As(err, &remote) && remote.Code == "invalid_request" && !waitIdle {
+					return waitExitByPolling(ctx, manager, record, finishExited, emit)
+				}
+				if latest := manager.Observe(context.Background(), record); latest.Runtime != nil && latest.Runtime.State.Finished() {
+					return finishExited(latest, latest.Runtime.ExitCode, latest.Runtime.Signal)
+				}
+				return wrapBrokerConnectError(err)
+			}
+			defer session.Close()
+			stopCancel := context.AfterFunc(ctx, func() { _ = session.Close() })
+			defer stopCancel()
+
+			type event struct {
+				preview *protocol.PreviewMessage
+				exit    *protocol.ExitMessage
+				err     error
+			}
+			events := make(chan event, 8)
+			go func() {
+				defer close(events)
+				for {
+					frame, readErr := protocol.Read(session.Conn)
+					if readErr != nil {
+						events <- event{err: readErr}
+						return
+					}
+					switch frame.Kind {
+					case protocol.Preview:
+						var msg protocol.PreviewMessage
+						if ipc.Decode(frame.Payload, &msg) == nil {
+							events <- event{preview: &msg}
+						}
+					case protocol.Exit:
+						var msg protocol.ExitMessage
+						if ipc.Decode(frame.Payload, &msg) == nil {
+							events <- event{exit: &msg}
+						} else {
+							events <- event{exit: &protocol.ExitMessage{Code: 1}}
+						}
+						return
+					case protocol.Error:
+						events <- event{err: ipc.FrameError(frame)}
+						return
+					}
+				}
+			}()
+
+			var idleTimer *time.Timer
+			var idleCh <-chan time.Time
+			if waitIdle {
+				idleTimer = time.NewTimer(idleDur)
+				defer idleTimer.Stop()
+				idleCh = idleTimer.C
+			}
+			hasBaseline := false
+			lastScreen := ""
+
+			for {
+				select {
+				case <-ctx.Done():
+					if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+						latest := manager.Observe(context.Background(), record)
+						state := task.Running
+						if latest.Runtime != nil && latest.Runtime.State != "" {
+							state = latest.Runtime.State
+						}
+						_ = emit(waitResult{
+							TaskID:   record.Spec.ID,
+							Name:     record.Spec.Name,
+							State:    state,
+							Reason:   "timeout",
+							TimedOut: true,
+						})
+						return &ExitError{
+							Code: 124,
+							Err:  &service.Error{Code: service.CodeTimeout, Message: "timed out waiting for session"},
+						}
+					}
+					return ctx.Err()
+				case <-idleCh:
+					res := waitResult{
+						TaskID: record.Spec.ID,
+						Name:   record.Spec.Name,
+						State:  task.Running,
+						Reason: "idle",
+					}
+					return emit(res)
+				case ev, ok := <-events:
+					if !ok || ev.err != nil {
+						if ctx.Err() != nil {
+							continue
+						}
+						// Wait briefly for broker to persist its final exit state.
+						settled := settleFinished(manager, record)
+						if settled.Runtime != nil && settled.Runtime.State.Finished() {
+							return finishExited(settled, settled.Runtime.ExitCode, settled.Runtime.Signal)
+						}
+						if ev.err != nil {
+							return ev.err
+						}
+						return &service.Error{Code: service.CodeNotRunning, Message: "session disconnected"}
+					}
+					if ev.exit != nil {
+						code := ev.exit.Code
+						settled := settleFinished(manager, record)
+						return finishExited(settled, &code, ev.exit.Signal)
+					}
+					if ev.preview != nil && waitIdle {
+						text := normalizeScreenText(ev.preview.Lines)
+						if !hasBaseline {
+							hasBaseline = true
+							lastScreen = text
+						} else if text != lastScreen {
+							lastScreen = text
+							if !idleTimer.Stop() {
+								select {
+								case <-idleTimer.C:
+								default:
+								}
+							}
+							idleTimer.Reset(idleDur)
+						}
+					}
+				}
+			}
+		},
+	}
+	command.Flags().BoolVar(&waitExit, "exit", false, "wait for the session to exit and return its exit code")
+	command.Flags().StringVar(&idleRaw, "idle", "", "wait until the rendered screen stays unchanged for DURATION (e.g. 5s)")
+	command.Flags().StringVar(&timeoutRaw, "timeout", "", "maximum time to wait (e.g. 600s, 10m, or seconds)")
+	command.Flags().BoolVar(&asJSON, "json", false, "print wait outcome as JSON")
+	return command
+}
+
+func settleFinished(manager *service.Manager, record task.Record) task.Record {
+	for range 10 {
+		latest := manager.Observe(context.Background(), record)
+		if latest.Runtime != nil && latest.Runtime.State.Finished() {
+			return latest
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return manager.Observe(context.Background(), record)
+}
+
+func waitExitByPolling(
+	ctx context.Context,
+	manager *service.Manager,
+	record task.Record,
+	finishExited func(task.Record, *int, string) error,
+	emit func(waitResult) error,
+) error {
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				_ = emit(waitResult{
+					TaskID:   record.Spec.ID,
+					Name:     record.Spec.Name,
+					State:    task.Running,
+					Reason:   "timeout",
+					TimedOut: true,
+				})
+				return &ExitError{
+					Code: 124,
+					Err:  &service.Error{Code: service.CodeTimeout, Message: "timed out waiting for session"},
+				}
+			}
+			return ctx.Err()
+		case <-ticker.C:
+			latest := manager.Observe(ctx, record)
+			if latest.Runtime != nil && latest.Runtime.State.Finished() {
+				return finishExited(latest, latest.Runtime.ExitCode, latest.Runtime.Signal)
+			}
+		}
+	}
+}

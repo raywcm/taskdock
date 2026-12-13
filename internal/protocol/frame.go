@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"time"
 
 	"github.com/raywcm/taskdock/internal/task"
 )
@@ -154,6 +155,7 @@ const (
 	AttachModesCapability     = "attach-modes-v1"
 	OutputByteQueueCapability = "output-byte-queue-v1"
 	GuardedInputCapability    = "guarded-input-v1"
+	AutoPIDInputCapability    = "auto-pid-input-v1"
 	IdleInputCapability       = "idle-input-v1"
 	SnapshotCapability        = "snapshot-v1"
 	AltScreenStateCapability  = "alt-screen-state-v1"
@@ -199,8 +201,12 @@ type ExpandMessage struct {
 }
 
 type PreviewMessage struct {
-	Lines     []string `json:"lines"`
-	AltScreen bool     `json:"alt_screen,omitempty"`
-	Cols      int      `json:"cols,omitempty"`
-	Rows      int      `json:"rows,omitempty"`
+	Lines     []string   `json:"lines"`
+	AltScreen bool       `json:"alt_screen,omitempty"`
+	Cols      int        `json:"cols,omitempty"`
+	Rows      int        `json:"rows,omitempty"`
+	CursorX   int        `json:"cursor_x,omitempty"`
+	CursorY   int        `json:"cursor_y,omitempty"`
+	HasCursor bool       `json:"has_cursor,omitempty"`
+	UpdatedAt *time.Time `json:"updated_at,omitempty"`
 }

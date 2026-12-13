@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/raywcm/taskdock/internal/config"
@@ -27,9 +28,31 @@ import (
 
 var Version = "0.8.5-dev"
 
-type ExitError struct{ Code int }
+type ExitError struct {
+	Code int
+	Err  error
+}
 
-func (e *ExitError) Error() string { return fmt.Sprintf("task exited with code %d", e.Code) }
+func (e *ExitError) Error() string {
+	if e.Err != nil {
+		return e.Err.Error()
+	}
+	return fmt.Sprintf("task exited with code %d", e.Code)
+}
+
+func (e *ExitError) Unwrap() error { return e.Err }
+
+// FormatError prefixes errors that carry a stable machine-readable code as "[code] message".
+func FormatError(err error) string {
+	if err == nil {
+		return ""
+	}
+	if code := service.ErrorCode(err); code != "" {
+		msg := strings.TrimPrefix(err.Error(), code+": ")
+		return fmt.Sprintf("[%s] %s", code, msg)
+	}
+	return err.Error()
+}
 
 func NewRoot() *cobra.Command {
 	var stateDir string
@@ -288,8 +311,13 @@ func NewRoot() *cobra.Command {
 	root.CompletionOptions.DisableDefaultCmd = true
 	root.PersistentFlags().BoolVar(&noStatus, "no-status", false, "use native terminal forwarding without a status row")
 	root.PersistentFlags().StringVar(&stateDir, "state-dir", "", "absolute state directory (or TDOCK_STATE_DIR)")
-	var listJSON bool
+	var listJSON, listRunning, listResources bool
+	var listState string
 	list := &cobra.Command{Use: "list-sessions", Aliases: []string{"ls"}, Short: "List tasks and live broker health", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, args []string) error {
+		stateFilter, err := parseStateFilter(listState, listRunning)
+		if err != nil {
+			return err
+		}
 		m, err := open()
 		if err != nil {
 			return err
@@ -301,7 +329,28 @@ func NewRoot() *cobra.Command {
 		for _, warning := range warnings {
 			fmt.Fprintln(cmd.ErrOrStderr(), "TaskDock:", warning)
 		}
+		if len(stateFilter) > 0 {
+			filtered := make([]task.Record, 0, len(records))
+			for _, r := range records {
+				if matchesStateFilter(r, stateFilter) {
+					filtered = append(filtered, r)
+				}
+			}
+			records = filtered
+		}
+		if listResources && len(records) > 0 {
+			res := m.Resources(cmd.Context(), records)
+			for i := range records {
+				if sample, ok := res[records[i].Spec.ID]; ok {
+					s := sample
+					records[i].Resources = &s
+				}
+			}
+		}
 		if listJSON {
+			if records == nil {
+				records = []task.Record{}
+			}
 			return json.NewEncoder(cmd.OutOrStdout()).Encode(records)
 		}
 		preferences, settingsErr := m.Settings()
@@ -318,16 +367,35 @@ func NewRoot() *cobra.Command {
 		return nil
 	}}
 	list.Flags().BoolVar(&listJSON, "json", false, "print JSON")
+	list.Flags().StringVar(&listState, "state", "", "filter by state (running, exited, failed, starting, stopping, active, finished; comma-separated)")
+	list.Flags().BoolVar(&listRunning, "running", false, "only show running sessions")
+	list.Flags().BoolVar(&listResources, "resources", false, "include live foreground command, foreground PID, cwd, CPU, and memory")
 	root.AddCommand(list)
-	var name, windowName, dir string
+	var name, windowName, dir, ifExists string
 	var detached, newJSON, reuse bool
 	create := &cobra.Command{Use: "new-session [flags] [command [args...]]", Aliases: []string{"new"}, Short: "Start a persistent task (default: your shell)", Args: cobra.ArbitraryArgs, RunE: func(cmd *cobra.Command, args []string) error {
 		m, err := open()
 		if err != nil {
 			return err
 		}
-		if reuse && name == "" {
-			return errors.New("-A requires -s or --name")
+		policy := strings.TrimSpace(ifExists)
+		if reuse {
+			if policy != "" && policy != service.IfExistsReuse {
+				return &service.Error{Code: service.CodeInvalidRequest, Message: fmt.Sprintf("-A conflicts with --if-exists=%s", policy)}
+			}
+			policy = service.IfExistsReuse
+		}
+		if policy == "" {
+			policy = service.IfExistsCreate
+		}
+		if policy != service.IfExistsCreate && policy != service.IfExistsReuse && policy != service.IfExistsError {
+			return &service.Error{Code: service.CodeInvalidRequest, Message: fmt.Sprintf("invalid --if-exists policy %q (expected create, reuse, or error)", policy)}
+		}
+		if (policy == service.IfExistsReuse || policy == service.IfExistsError) && name == "" {
+			if reuse {
+				return &service.Error{Code: service.CodeInvalidRequest, Message: "-A requires -s or --name"}
+			}
+			return &service.Error{Code: service.CodeInvalidRequest, Message: fmt.Sprintf("--if-exists=%s requires -s or --name", policy)}
 		}
 		if len(args) == 0 {
 			args = []string{defaultShell()}
@@ -349,22 +417,14 @@ func NewRoot() *cobra.Command {
 		if interactive {
 			size = terminal.CurrentSize(input)
 		}
-		var (
-			r      task.Record
-			reused bool
-		)
-		if reuse {
-			r, reused, err = m.CreateOrReuseWindow(cmd.Context(), name, windowName, args, cwd, size, interactive && !detached && !newJSON)
-		} else {
-			r, err = m.CreateWindow(cmd.Context(), name, windowName, args, cwd, size, interactive && !detached && !newJSON)
-		}
+		r, reused, err := m.CreateWindowWithPolicy(cmd.Context(), name, windowName, args, cwd, size, interactive && !detached && !newJSON, policy)
 		if err != nil {
 			return err
 		}
 		if reused {
 			r = m.Observe(cmd.Context(), r)
 			if r.Health != "online" || r.Runtime == nil || r.Runtime.State != task.Running {
-				return errors.New("session is not running; use another name or inspect its logs")
+				return &service.Error{Code: service.CodeNotRunning, Message: "session is not running; use another name or inspect its logs"}
 			}
 		}
 		if newJSON {
@@ -379,16 +439,17 @@ func NewRoot() *cobra.Command {
 		}
 		result, err := attachCreated(cmd.Context(), m, r, input, output, noStatus, false, false, false)
 		if err == nil && result.ExitCode != 0 {
-			return &ExitError{result.ExitCode}
+			return &ExitError{Code: result.ExitCode}
 		}
 		return err
 	}}
-	create.Flags().StringVarP(&name, "name", "s", "", "unique task name")
+	create.Flags().StringVarP(&name, "name", "s", "", "session name (duplicates allowed unless --if-exists is set)")
 	create.Flags().StringVarP(&windowName, "window-name", "n", "", "initial window name (default: follow the foreground command)")
 	create.Flags().StringVarP(&dir, "cwd", "c", "", "working directory")
 	create.Flags().BoolVarP(&detached, "detach", "d", false, "start in background")
 	create.Flags().BoolVar(&newJSON, "json", false, "start in background and print JSON")
 	create.Flags().BoolVarP(&reuse, "attach", "A", false, "attach to the named session if it already exists")
+	create.Flags().StringVar(&ifExists, "if-exists", "", "when -s matches an active session: create (default), reuse, or error")
 	create.Flags().SetInterspersed(false)
 	root.AddCommand(create)
 	var noEscape, takeover, readOnly, shared, fullHistory bool
@@ -403,10 +464,10 @@ func NewRoot() *cobra.Command {
 			return err
 		}
 		if r.Runtime == nil {
-			return errors.New("task never started")
+			return &service.Error{Code: service.CodeNotRunning, Message: "task never started"}
 		}
 		if r.Runtime.State == task.Exited || r.Runtime.State == task.Failed {
-			return errors.New("task has ended; use tdock logs")
+			return &service.Error{Code: service.CodeNotRunning, Message: "task has ended; use tdock logs"}
 		}
 		input, ok := cmd.InOrStdin().(*os.File)
 		if !ok {
@@ -426,7 +487,7 @@ func NewRoot() *cobra.Command {
 		}
 		result, err := terminal.AttachWithOptions(cmd.Context(), m.Store.Root(), r, input, output, terminal.AttachOptions{NoEscape: noEscape, Mode: mode, NoStatus: noStatus, FullHistory: fullHistory})
 		if err == nil && result.ExitCode != 0 {
-			return &ExitError{result.ExitCode}
+			return &ExitError{Code: result.ExitCode}
 		}
 		return err
 	}}
@@ -438,6 +499,7 @@ func NewRoot() *cobra.Command {
 	attach.MarkFlagsMutuallyExclusive("takeover", "read-only", "shared")
 	attach.Flags().StringVarP(&attachTarget, "target", "t", "", "target session name or ID")
 	root.AddCommand(attach)
+	var showResources bool
 	show := &cobra.Command{Use: "show TASK", Short: "Inspect task, process identity, exit status and health", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		m, err := open()
 		if err != nil {
@@ -447,10 +509,18 @@ func NewRoot() *cobra.Command {
 		if err != nil {
 			return err
 		}
+		r = m.Observe(cmd.Context(), r)
+		if showResources {
+			if sample, ok := m.Resources(cmd.Context(), []task.Record{r})[r.Spec.ID]; ok {
+				s := sample
+				r.Resources = &s
+			}
+		}
 		enc := json.NewEncoder(cmd.OutOrStdout())
 		enc.SetIndent("", "  ")
-		return enc.Encode(m.Observe(cmd.Context(), r))
+		return enc.Encode(r)
 	}}
+	show.Flags().BoolVar(&showResources, "resources", false, "include live foreground command, foreground PID, cwd, CPU, and memory")
 	root.AddCommand(show)
 	stop := &cobra.Command{Use: "stop TASK", Short: "Stop the task session and wait for its exit", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		m, err := open()
@@ -479,6 +549,7 @@ func NewRoot() *cobra.Command {
 	}}
 	root.AddCommand(remove)
 	var hasTarget string
+	var hasJSON bool
 	has := &cobra.Command{Use: "has-session [SESSION]", Aliases: []string{"has"}, Short: "Check whether a session is running", Args: targetArgs(&hasTarget, 0), RunE: func(cmd *cobra.Command, args []string) error {
 		m, err := openStore()
 		if err != nil {
@@ -486,15 +557,55 @@ func NewRoot() *cobra.Command {
 		}
 		r, err := m.Resolve(cmd.Context(), targetValue(hasTarget, args))
 		if err != nil {
+			if hasJSON {
+				code := service.ErrorCode(err)
+				if code == service.CodeNotFound {
+					_ = json.NewEncoder(cmd.OutOrStdout()).Encode(hasSessionOutput{
+						Exists:  false,
+						Running: false,
+						State:   "missing",
+						Reason:  service.CodeNotFound,
+					})
+					return &ExitError{Code: 1}
+				}
+				if code == service.CodeAmbiguous {
+					_ = json.NewEncoder(cmd.OutOrStdout()).Encode(hasSessionOutput{
+						Exists:  true,
+						Running: true,
+						State:   "ambiguous",
+						Reason:  service.CodeAmbiguous,
+					})
+					return &ExitError{Code: 1}
+				}
+			}
 			return err
 		}
 		r = m.Observe(cmd.Context(), r)
-		if r.Health != "online" || r.Runtime == nil || r.Runtime.State != task.Running {
+		running := r.Health == "online" && r.Runtime != nil && r.Runtime.State == task.Running
+		if hasJSON {
+			out := hasSessionOutput{
+				Exists:  true,
+				Running: running,
+				TaskID:  r.Spec.ID,
+				Name:    r.Spec.Name,
+				State:   string(effectiveState(r)),
+				Reason:  hasSessionReason(r, running),
+			}
+			if r.Runtime != nil {
+				out.ExitCode = r.Runtime.ExitCode
+				out.Signal = r.Runtime.Signal
+			}
+			if encErr := json.NewEncoder(cmd.OutOrStdout()).Encode(out); encErr != nil {
+				return encErr
+			}
+		}
+		if !running {
 			return &ExitError{Code: 1}
 		}
 		return nil
 	}}
 	has.Flags().StringVarP(&hasTarget, "target", "t", "", "target session name or ID")
+	has.Flags().BoolVar(&hasJSON, "json", false, "print session state and reason as JSON")
 	root.AddCommand(has)
 	var killTarget string
 	kill := &cobra.Command{Use: "kill-session [SESSION]", Short: "Stop and delete a session", Args: targetArgs(&killTarget, 0), RunE: func(cmd *cobra.Command, args []string) error {
@@ -523,14 +634,23 @@ func NewRoot() *cobra.Command {
 	}}
 	root.AddCommand(recoverCmd)
 	var raw, follow bool
-	var tail int
+	var tail, logLines int
 	logs := &cobra.Command{Use: "logs TASK", Short: "Read bounded task output logs (terminal controls stripped by default)", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		m, err := open()
 		if err != nil {
 			return err
 		}
+		useLines := cmd.Flags().Changed("lines")
+		if useLines && logLines < 0 {
+			return &service.Error{Code: service.CodeInvalidRequest, Message: "lines must be non-negative"}
+		}
 		if !follow {
-			data, err := m.Logs(cmd.Context(), args[0], raw, tail)
+			var data []byte
+			if useLines {
+				data, err = m.LogsLines(cmd.Context(), args[0], raw, logLines)
+			} else {
+				data, err = m.Logs(cmd.Context(), args[0], raw, tail)
+			}
 			if err != nil {
 				return err
 			}
@@ -538,11 +658,15 @@ func NewRoot() *cobra.Command {
 			return err
 		}
 		// Follow uses stable byte offsets per generation; no duplicate output when rotated.
+		if useLines {
+			return m.FollowLogsLines(cmd.Context(), args[0], raw, tail, logLines, cmd.OutOrStdout())
+		}
 		return m.FollowLogs(cmd.Context(), args[0], raw, tail, cmd.OutOrStdout())
 	}}
 	logs.Flags().BoolVar(&raw, "raw", false, "include original terminal control bytes")
 	logs.Flags().BoolVarP(&follow, "follow", "f", false, "follow output until task exit")
 	logs.Flags().IntVar(&tail, "tail", 64*1024, "last N bytes (0 means all retained output)")
+	logs.Flags().IntVarP(&logLines, "lines", "n", 0, "last N complete lines (avoids cutting mid-escape sequence)")
 	root.AddCommand(logs)
 	internal := &cobra.Command{Use: "__broker ID", Hidden: true, Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		state, err := config.StateDir(stateDir)
@@ -595,8 +719,97 @@ func NewRoot() *cobra.Command {
 	root.AddCommand(preferences)
 	root.AddCommand(pluginCommand(&stateDir, openStore))
 	root.AddCommand(sendInputCommand(openStore))
+	root.AddCommand(screenCommand(openStore))
+	root.AddCommand(waitCommand(openStore))
 	configureLocalization(root, &stateDir)
 	return root
+}
+
+type hasSessionOutput struct {
+	Exists   bool    `json:"exists"`
+	Running  bool    `json:"running"`
+	TaskID   task.ID `json:"task_id,omitempty"`
+	Name     string  `json:"name,omitempty"`
+	State    string  `json:"state"`
+	ExitCode *int    `json:"exit_code,omitempty"`
+	Signal   string  `json:"signal,omitempty"`
+	Reason   string  `json:"reason"`
+}
+
+func effectiveState(r task.Record) task.State {
+	if r.Runtime == nil {
+		return task.Starting
+	}
+	if r.Runtime.State == "" {
+		return task.Starting
+	}
+	return r.Runtime.State
+}
+
+func hasSessionReason(r task.Record, running bool) string {
+	if running {
+		return "running"
+	}
+	if r.Runtime == nil {
+		return "not_started"
+	}
+	if r.Runtime.State.Finished() {
+		return string(r.Runtime.State)
+	}
+	if r.Health != "" && r.Health != "online" {
+		return r.Health
+	}
+	return string(r.Runtime.State)
+}
+
+func parseStateFilter(raw string, runningOnly bool) (map[task.State]bool, error) {
+	if raw == "" && !runningOnly {
+		return nil, nil
+	}
+	allowed := make(map[task.State]bool)
+	if runningOnly {
+		allowed[task.Running] = true
+	}
+	if strings.TrimSpace(raw) == "" {
+		return allowed, nil
+	}
+	for _, part := range strings.Split(raw, ",") {
+		token := strings.ToLower(strings.TrimSpace(part))
+		switch token {
+		case "":
+			continue
+		case "running":
+			allowed[task.Running] = true
+		case "starting":
+			allowed[task.Starting] = true
+		case "stopping":
+			allowed[task.Stopping] = true
+		case "exited":
+			allowed[task.Exited] = true
+		case "failed":
+			allowed[task.Failed] = true
+		case "active":
+			allowed[task.Starting] = true
+			allowed[task.Running] = true
+			allowed[task.Stopping] = true
+		case "finished":
+			allowed[task.Exited] = true
+			allowed[task.Failed] = true
+		default:
+			return nil, &service.Error{Code: service.CodeInvalidRequest, Message: fmt.Sprintf("unknown state filter %q (expected running, exited, failed, starting, stopping, active, or finished)", part)}
+		}
+	}
+	if len(allowed) == 0 {
+		return nil, &service.Error{Code: service.CodeInvalidRequest, Message: "empty --state filter"}
+	}
+	return allowed, nil
+}
+
+func matchesStateFilter(r task.Record, filter map[task.State]bool) bool {
+	if len(filter) == 0 {
+		return true
+	}
+	return filter[effectiveState(r)]
 }
 func defaultShell() string {
 	shell := os.Getenv("SHELL")

@@ -417,7 +417,7 @@ func (s *server) serve(conn *net.UnixConn) {
 		return
 	}
 	if hello.Mode == "preview" {
-		rows := 40
+		rows := 0
 		if hello.Size != nil && hello.Size.Rows > 0 {
 			rows = int(hello.Size.Rows)
 		}
@@ -508,7 +508,7 @@ func (s *server) serve(conn *net.UnixConn) {
 	size := s.size
 	welcome := protocol.WelcomeMessage{
 		TaskID: current.TaskID, InstanceID: current.InstanceID, Replay: replay, Size: &size,
-		Capabilities: []string{protocol.AttachModesCapability, protocol.OutputByteQueueCapability, protocol.GuardedInputCapability, protocol.IdleInputCapability, protocol.SnapshotCapability, protocol.AltScreenStateCapability, protocol.DeltaReplayCapability, protocol.ExpandHistoryCapability, protocol.PreviewStreamCapability},
+		Capabilities: []string{protocol.AttachModesCapability, protocol.OutputByteQueueCapability, protocol.GuardedInputCapability, protocol.AutoPIDInputCapability, protocol.IdleInputCapability, protocol.SnapshotCapability, protocol.AltScreenStateCapability, protocol.DeltaReplayCapability, protocol.ExpandHistoryCapability, protocol.PreviewStreamCapability},
 	}
 	if sub != nil {
 		welcome.AttachMode = mode
@@ -611,12 +611,13 @@ func (s *server) serve(conn *net.UnixConn) {
 		case protocol.GuardedInput:
 			var request protocol.GuardedInputMessage
 			checker, ok := s.process.(interface{ ForegroundPID(int) bool })
-			if !ok || ipc.Decode(frame.Payload, &request) != nil {
+			if !ok || ipc.Decode(frame.Payload, &request) != nil || request.PID < 0 {
 				reject("invalid_request", errors.New("invalid guarded input"))
 				return
 			}
 			s.attachMu.Lock()
-			allowed := (sub == nil || s.hub.CanInput(sub)) && checker.ForegroundPID(request.PID)
+			pidOK := request.PID == 0 || checker.ForegroundPID(request.PID)
+			allowed := (sub == nil || s.hub.CanInput(sub)) && pidOK
 			pending := request.Idle && s.draft.pending
 			s.attachMu.Unlock()
 			if pending {
@@ -740,6 +741,13 @@ func (s *server) servePreview(conn *net.UnixConn, wire *ipc.Session, current tas
 	s.attachMu.Lock()
 	size := s.size
 	s.attachMu.Unlock()
+	if maxLines <= 0 {
+		if size.Rows > 0 {
+			maxLines = int(size.Rows)
+		} else {
+			maxLines = 40
+		}
+	}
 	welcome := protocol.WelcomeMessage{
 		TaskID:       current.TaskID,
 		InstanceID:   current.InstanceID,
@@ -787,13 +795,15 @@ func (s *server) servePreview(conn *net.UnixConn, wire *ipc.Session, current tas
 		}
 	}()
 
-	var lastPayload []byte
+	var lastContent []byte
 	sendSnapshot := func() bool {
 		snap := s.shadow.PreviewSnapshot(maxLines)
+		// Reserve a little headroom for updated_at JSON field (~40 bytes).
+		const previewBudget = protocol.MaxPayload - 64
 		frame := ipc.JSON(protocol.Preview, snap)
 		// Guarantee the JSON frame never exceeds protocol.MaxPayload even with
 		// heavy ANSI/HTML escaping or an oversized single row.
-		for len(frame.Payload) > protocol.MaxPayload && len(snap.Lines) > 1 {
+		for len(frame.Payload) > previewBudget && len(snap.Lines) > 1 {
 			drop := max(1, len(snap.Lines)/4)
 			if drop >= len(snap.Lines) {
 				drop = len(snap.Lines) - 1
@@ -801,10 +811,10 @@ func (s *server) servePreview(conn *net.UnixConn, wire *ipc.Session, current tas
 			snap.Lines = snap.Lines[drop:]
 			frame = ipc.JSON(protocol.Preview, snap)
 		}
-		if len(frame.Payload) > protocol.MaxPayload && len(snap.Lines) == 1 {
+		if len(frame.Payload) > previewBudget && len(snap.Lines) == 1 {
 			line := snap.Lines[0]
 			maxCols := ansi.StringWidth(line)
-			for len(frame.Payload) > protocol.MaxPayload && maxCols > 0 {
+			for len(frame.Payload) > previewBudget && maxCols > 0 {
 				maxCols /= 2
 				truncated := ansi.Truncate(line, maxCols, "")
 				if strings.Contains(truncated, "\x1b]8;") {
@@ -814,18 +824,24 @@ func (s *server) servePreview(conn *net.UnixConn, wire *ipc.Session, current tas
 				snap.Lines[0] = truncated
 				frame = ipc.JSON(protocol.Preview, snap)
 			}
-			if len(frame.Payload) > protocol.MaxPayload {
+			if len(frame.Payload) > previewBudget {
 				snap.Lines[0] = ""
 				frame = ipc.JSON(protocol.Preview, snap)
 			}
 		}
-		if bytes.Equal(frame.Payload, lastPayload) {
+		if bytes.Equal(frame.Payload, lastContent) {
 			return true
+		}
+		contentPayload := frame.Payload
+		if ns := s.lastOutputNs.Load(); ns > 0 {
+			t := time.Unix(0, ns).UTC()
+			snap.UpdatedAt = &t
+			frame = ipc.JSON(protocol.Preview, snap)
 		}
 		if wire.Send(frame) != nil {
 			return false
 		}
-		lastPayload = frame.Payload
+		lastContent = contentPayload
 		return true
 	}
 

@@ -195,7 +195,7 @@ func (m *Manager) Resolve(ctx context.Context, ref string) (task.Record, error) 
 			prefixMatches = activePrefix
 		}
 		if len(prefixMatches) > 1 || len(prefixMatches) == 1 && prefixMatches[0].Spec.ID != byName.Spec.ID {
-			return task.Record{}, fmt.Errorf("reference %q matches a task name and another task's ID prefix; use the full ID", ref)
+			return task.Record{}, &Error{Code: CodeAmbiguous, Message: fmt.Sprintf("reference %q matches a task name and another task's ID prefix; use the full ID", ref)}
 		}
 		return *byName, nil
 	}
@@ -206,9 +206,9 @@ func (m *Manager) Resolve(ctx context.Context, ref string) (task.Record, error) 
 		return activePrefix[0], nil
 	}
 	if len(byPrefix) > 1 {
-		return task.Record{}, errors.New("ambiguous task ID prefix")
+		return task.Record{}, &Error{Code: CodeAmbiguous, Message: "ambiguous task ID prefix"}
 	}
-	return task.Record{}, fmt.Errorf("task %q not found", ref)
+	return task.Record{}, &Error{Code: CodeNotFound, Message: fmt.Sprintf("task %q not found", ref)}
 }
 
 func ambiguousActiveNameError(name string, matches, all []task.Record) error {
@@ -221,23 +221,36 @@ func ambiguousActiveNameError(name string, matches, all []task.Record) error {
 		}
 		shortList = append(shortList, id)
 	}
-	return fmt.Errorf("multiple active sessions named %q (%s); use the task ID", name, strings.Join(shortList, ", "))
+	return &Error{Code: CodeAmbiguous, Message: fmt.Sprintf("multiple active sessions named %q (%s); use the task ID", name, strings.Join(shortList, ", "))}
 }
+
+// IfExists policies for session creation.
+const (
+	IfExistsCreate = "create"
+	IfExistsReuse  = "reuse"
+	IfExistsError  = "error"
+)
 
 func (m *Manager) Create(ctx context.Context, name string, argv []string, dir string, size task.Size, capture bool) (task.Record, error) {
 	return m.CreateWindow(ctx, name, "", argv, dir, size, capture)
 }
 
 func (m *Manager) CreateWindow(ctx context.Context, name, windowName string, argv []string, dir string, size task.Size, capture bool) (task.Record, error) {
-	r, _, err := m.createWindow(ctx, name, windowName, argv, dir, size, capture, false)
+	r, _, err := m.CreateWindowWithPolicy(ctx, name, windowName, argv, dir, size, capture, IfExistsCreate)
 	return r, err
 }
 
 func (m *Manager) CreateOrReuseWindow(ctx context.Context, name, windowName string, argv []string, dir string, size task.Size, capture bool) (task.Record, bool, error) {
-	return m.createWindow(ctx, name, windowName, argv, dir, size, capture, true)
+	return m.CreateWindowWithPolicy(ctx, name, windowName, argv, dir, size, capture, IfExistsReuse)
 }
 
-func (m *Manager) createWindow(ctx context.Context, name, windowName string, argv []string, dir string, size task.Size, capture, reuse bool) (task.Record, bool, error) {
+func (m *Manager) CreateWindowWithPolicy(ctx context.Context, name, windowName string, argv []string, dir string, size task.Size, capture bool, ifExists string) (task.Record, bool, error) {
+	if ifExists == "" {
+		ifExists = IfExistsCreate
+	}
+	if ifExists != IfExistsCreate && ifExists != IfExistsReuse && ifExists != IfExistsError {
+		return task.Record{}, false, &Error{Code: CodeInvalidRequest, Message: fmt.Sprintf("invalid --if-exists policy %q (expected create, reuse, or error)", ifExists)}
+	}
 	id, err := task.NewID()
 	if err != nil {
 		return task.Record{}, false, err
@@ -277,17 +290,20 @@ func (m *Manager) createWindow(ctx context.Context, name, windowName string, arg
 		if err := spec.Validate(); err != nil {
 			return task.Record{}, false, err
 		}
-	} else if reuse {
+	} else if ifExists == IfExistsReuse || ifExists == IfExistsError {
 		var matches []task.Record
 		for _, r := range records {
 			if activeRecord(r) && r.Spec.Name == name {
 				matches = append(matches, r)
 			}
 		}
-		if len(matches) == 1 {
-			return matches[0], true, nil
-		}
-		if len(matches) > 1 {
+		if len(matches) > 0 {
+			if ifExists == IfExistsError {
+				return matches[0], false, &NameConflictError{Name: name, Suggestion: SuggestedName(records, name, "")}
+			}
+			if len(matches) == 1 {
+				return matches[0], true, nil
+			}
 			return task.Record{}, false, ambiguousActiveNameError(name, matches, records)
 		}
 	}

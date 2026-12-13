@@ -423,10 +423,24 @@ func (s *shadowScreen) PreviewSnapshot(maxLines int) protocol.PreviewMessage {
 
 	width := s.e.Width()
 	height := s.e.Height()
+	curX, curY := s.e.CursorPosition()
+	if width > 0 {
+		curX = min(max(0, curX), width-1)
+	} else {
+		curX = 0
+	}
+	if height > 0 {
+		curY = min(max(0, curY), height-1)
+	} else {
+		curY = 0
+	}
 	msg := protocol.PreviewMessage{
 		AltScreen: s.altScreen,
 		Cols:      width,
 		Rows:      height,
+		CursorX:   curX,
+		CursorY:   curY,
+		HasCursor: true,
 	}
 	if !s.hasOutput {
 		return msg

@@ -191,6 +191,7 @@ type Resources struct {
 	CPUAvailable      bool      `json:"cpu_available"`
 	MemoryBytes       uint64    `json:"memory_bytes"`
 	ForegroundCommand string    `json:"foreground_command,omitempty"`
+	ForegroundPID     int       `json:"foreground_pid,omitempty"`
 	CurrentDir        string    `json:"current_dir,omitempty"`
 	AgentTitle        string    `json:"agent_title,omitempty"`
 	ProcessCount      int       `json:"process_count"`

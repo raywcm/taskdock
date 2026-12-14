@@ -620,10 +620,17 @@ func (m *model) swapSelected(direction int) bool {
 	if !m.isTaskTab(m.tab) || (direction != -1 && direction != 1) {
 		return false
 	}
-	r, ok := m.current()
-	if !ok || isTmuxRecord(r) {
+	e, ok := m.currentEntry()
+	if !ok {
 		return false
 	}
+	if e.kind == entryGroup {
+		return m.swapTopLevelSlot(direction, e.label, -1, e.id)
+	}
+	if e.kind != entryTask || isTmuxRecord(e.record) {
+		return false
+	}
+	r := e.record
 	idx := -1
 	for i := range m.tasks {
 		if m.tasks[i].Spec.ID == r.Spec.ID {
@@ -657,6 +664,10 @@ func (m *model) swapSelected(direction int) bool {
 
 	// Ungrouped task: reorder across visual top-level slots (single tasks and group blocks)
 	// so Shift+Up/Down never leaves the cursor out of bounds or silently no-ops.
+	return m.swapTopLevelSlot(direction, "", idx, r.Spec.ID)
+}
+
+func (m *model) swapTopLevelSlot(direction int, groupName string, taskIdx int, selectedID task.ID) bool {
 	type slot struct {
 		group   string
 		indices []int
@@ -672,12 +683,16 @@ func (m *model) swapSelected(direction int) bool {
 			if si, exists := groupSlot[g]; exists {
 				slots[si].indices = append(slots[si].indices, i)
 			} else {
-				groupSlot[g] = len(slots)
+				si = len(slots)
+				groupSlot[g] = si
+				if groupName != "" && g == groupName {
+					mySlot = si
+				}
 				slots = append(slots, slot{group: g, indices: []int{i}})
 			}
 			continue
 		}
-		if i == idx {
+		if groupName == "" && i == taskIdx {
 			mySlot = len(slots)
 		}
 		slots = append(slots, slot{indices: []int{i}})
@@ -699,7 +714,7 @@ func (m *model) swapSelected(direction int) bool {
 		}
 	}
 	m.tasks = reordered
-	m.cursors[tabRunning] = refreshedEntryCursor(m.sessionEntries(), r.Spec.ID, m.cursors[tabRunning])
+	m.cursors[tabRunning] = refreshedEntryCursor(m.sessionEntries(), selectedID, m.cursors[tabRunning])
 	return true
 }
 
@@ -855,8 +870,19 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.previewPending = false
-		r, ok := m.current()
-		if !ok || r.Spec.ID != msg.id || !active(r) || r.Runtime == nil {
+		e, ok := m.currentEntry()
+		if !ok || e.id != msg.id {
+			return m, nil
+		}
+		if isGroupHeader(e) {
+			members := m.groupMembers(e)
+			if len(members) == 0 {
+				return m, nil
+			}
+			return m, m.beginGroupPreviewStream(members, msg.rows)
+		}
+		r := e.record
+		if !active(r) || r.Runtime == nil {
 			return m, nil
 		}
 		return m, m.beginPreviewStream(r, msg.rows)
@@ -865,6 +891,10 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if msg.err != nil {
+			if m.previewCancel != nil {
+				m.previewCancel()
+				m.previewCancel = nil
+			}
 			m.previewLoading = false
 			m.previewErr = msg.err
 			return m, nil
@@ -876,6 +906,10 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if !msg.ok {
+			if m.previewCancel != nil {
+				m.previewCancel()
+				m.previewCancel = nil
+			}
 			m.previewCh = nil
 			m.previewLoading = false
 			return m, nil
@@ -892,13 +926,19 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if !msg.ok {
+			if m.previewCancel != nil {
+				m.previewCancel()
+				m.previewCancel = nil
+			}
 			m.previewGroupCh = nil
 			return m, nil
 		}
 		if m.previewLines == nil {
 			m.previewLines = make(map[task.ID][]string)
 		}
-		m.previewLines[msg.id] = msg.frame.Lines
+		for id, frame := range msg.frames {
+			m.previewLines[id] = frame.Lines
+		}
 		return m, waitGroupPreview(msg.gen, m.previewGroupCh)
 	case tea.BackgroundColorMsg:
 		if msg.Color != nil {
@@ -1402,7 +1442,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					return m, nil
 				}
 				return m.openGroupPicker(e.record)
-			case "e", "f2", "x", "delete", "backspace", "s", "c":
+			case "e", "f2", "x", "delete", "s", "c":
 				e, ok := m.currentEntry()
 				if !ok || m.busy || e.kind == entryGroup {
 					return m, nil
@@ -1437,7 +1477,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					}
 					return m, m.input.Focus()
 				}
-				if k == "x" || k == "delete" || k == "backspace" {
+				if k == "x" || k == "delete" {
 					if active(r) {
 						m.message = m.locale().Text("stop_before_delete")
 						return m, nil

@@ -4,14 +4,18 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"syscall"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/charmbracelet/x/ansi"
 )
+
+const logMaxArchived = 3
 
 var errLogRotated = errors.New("output logs rotated during read")
 
@@ -29,13 +33,20 @@ func (m *Manager) Logs(ctx context.Context, ref string, raw bool, tail int) ([]b
 	}
 	var data []byte
 	var cut bool
-	for range 3 {
+	for attempt := range 10 {
 		if err = ctx.Err(); err != nil {
 			return nil, err
 		}
 		data, cut, err = readLogSnapshot(path, int64(tail))
 		if !errors.Is(err, errLogRotated) {
 			break
+		}
+		if attempt >= 2 {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(5 * time.Millisecond):
+			}
 		}
 	}
 	if err != nil || raw {
@@ -108,35 +119,86 @@ func readOpenedLogTail(path string, tail int64, current *os.File, currentInfo os
 		}
 	}
 
-	older, olderInfo, err := openLogSnapshot(path + ".1")
-	if err != nil {
-		return nil, false, err
+	type archivedGen struct {
+		file *os.File
+		info os.FileInfo
 	}
+	var archived []archivedGen // newest (.1) to oldest (.logMaxArchived)
+	defer func() {
+		for _, g := range archived {
+			g.file.Close()
+		}
+	}()
+	needed := tail - currentSize
+	for i := 1; i <= logMaxArchived; i++ {
+		if tail > 0 && needed <= 0 {
+			break
+		}
+		f, info, err := openLogSnapshot(fmt.Sprintf("%s.%d", path, i))
+		if err != nil {
+			return nil, false, err
+		}
+		if f == nil {
+			break
+		}
+		// Detect rotation between opens (duplicate inode with current or an earlier archive).
+		if current != nil && os.SameFile(info, currentInfo) {
+			f.Close()
+			return nil, false, errLogRotated
+		}
+		for _, prev := range archived {
+			if os.SameFile(info, prev.info) {
+				f.Close()
+				return nil, false, errLogRotated
+			}
+		}
+		archived = append(archived, archivedGen{file: f, info: info})
+		if tail > 0 {
+			needed -= info.Size()
+		}
+	}
+	if len(archived) > 0 {
+		now, err := os.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			// Mid-rotation rename window: retry once active log path is restored.
+			return nil, false, errLogRotated
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		if current == nil || !os.SameFile(now, currentInfo) {
+			return nil, false, errLogRotated
+		}
+	}
+
 	var output bytes.Buffer
 	var cut bool
-	if older != nil {
-		defer older.Close()
-		if current != nil {
-			// Rotation between the opens can make .1 refer to the same file
-			// (or a newer file after another rotation). Retry that snapshot.
-			now, err := os.Lstat(path)
-			if errors.Is(err, os.ErrNotExist) {
-				return nil, false, errLogRotated
-			}
-			if err != nil {
-				return nil, false, err
-			}
-			if os.SameFile(olderInfo, currentInfo) || !os.SameFile(now, currentInfo) {
-				return nil, false, errLogRotated
+	remaining := tail - currentSize
+	// Compute how many bytes to read from each archived generation (oldest -> newest).
+	starts := make([]int64, len(archived))
+	if tail > 0 {
+		rem := remaining
+		for i := 0; i < len(archived); i++ {
+			sz := archived[i].info.Size()
+			if rem >= sz {
+				starts[i] = 0
+				rem -= sz
+			} else {
+				starts[i] = sz - rem
+				rem = 0
+				if starts[i] > 0 || i+1 < len(archived) {
+					cut = true
+				}
 			}
 		}
-		size := olderInfo.Size()
-		start := int64(0)
-		if tail > 0 {
-			start = max(0, size-(tail-currentSize))
+	}
+	for i := len(archived) - 1; i >= 0; i-- {
+		sz := archived[i].info.Size()
+		start := starts[i]
+		if start >= sz {
+			continue
 		}
-		cut = start > 0
-		if _, err := io.Copy(&output, io.NewSectionReader(older, start, size-start)); err != nil {
+		if _, err := io.Copy(&output, io.NewSectionReader(archived[i].file, start, sz-start)); err != nil {
 			return nil, false, err
 		}
 	}

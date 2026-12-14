@@ -157,4 +157,26 @@ func TestBurstLimitSettingsAndDefaults(t *testing.T) {
 	if err != nil || !s.PluginEnabled("metra") {
 		t.Fatalf("plugin re-enable failed: %+v %v", s, err)
 	}
+	// JSON snake_case keys from `settings --json` must also be accepted by `settings set`.
+	snakeCases := [][2]string{
+		{"refresh_seconds", "5"},
+		{"show_resources", "false"},
+		{"show_preview", "false"},
+		{"show_tmux", "false"},
+		{"color_mode", "dark"},
+		{"default_tab", "running"},
+		{"switch_limit_kb", "32"},
+		{"burst_limit_kb", "1024"},
+	}
+	cur := Defaults()
+	for _, kv := range snakeCases {
+		next, err := With(cur, kv[0], kv[1])
+		if err != nil {
+			t.Fatalf("With(%q, %q) failed: %v", kv[0], kv[1], err)
+		}
+		cur = next
+	}
+	if cur.RefreshSeconds != 5 || cur.ShowResources || cur.ShowPreview || cur.ShowTmux || cur.ColorMode != "dark" || cur.SwitchLimitKB != 32 || cur.BurstLimitKB != 1024 {
+		t.Fatalf("snake_case settings not applied: %+v", cur)
+	}
 }

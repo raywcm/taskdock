@@ -154,7 +154,21 @@ type Session struct {
 }
 
 func (s *Session) Send(frame protocol.Frame) error {
-	return s.sendWithTimeout(frame, writeTimeout)
+	return s.SendWithTimeout(frame, writeTimeout)
+}
+
+func (s *Session) SendWithTimeout(frame protocol.Frame, d time.Duration) error {
+	return s.sendWithTimeout(frame, d)
+}
+
+// SendStream writes an ongoing output or preview frame without a short deadline
+// so paused/XOFF/mobile SSH clients are absorbed by broker resync rather than
+// disconnected after 10s. Connection close or shutdown still interrupts writes.
+func (s *Session) SendStream(frame protocol.Frame) error {
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+	_ = s.Conn.SetWriteDeadline(time.Time{})
+	return s.Encoder.Write(frame)
 }
 
 func (s *Session) sendWithTimeout(frame protocol.Frame, d time.Duration) error {
@@ -190,6 +204,7 @@ type AttachRequest struct {
 	BurstLimitBytes  int
 	ReplayLimitBytes int
 	TwoPhaseSnapshot bool
+	Preview          bool
 }
 
 // ConnectAttachment probes capabilities before requesting a non-default mode.
@@ -251,7 +266,7 @@ func connectWithOptions(ctx context.Context, state string, r task.Runtime, mode 
 		return nil, err
 	}
 	u := conn.(*net.UnixConn)
-	if req.BurstLimitBytes > 0 && req.BurstLimitBytes <= 1024*1024 {
+	if req.BurstLimitBytes > 0 {
 		_ = u.SetReadBuffer(64 * 1024)
 	}
 	fail := func(err error) (*Session, error) { u.Close(); return nil, err }
@@ -265,6 +280,7 @@ func connectWithOptions(ctx context.Context, state string, r task.Runtime, mode 
 	hello := protocol.HelloMessage{TaskID: r.TaskID, InstanceID: r.InstanceID, Mode: mode, Size: size}
 	hello.Snapshot = snapshot
 	hello.TwoPhaseSnapshot = req.TwoPhaseSnapshot
+	hello.Preview = req.Preview
 	hello.BurstLimitBytes = req.BurstLimitBytes
 	hello.ReplayLimitBytes = req.ReplayLimitBytes
 	if req.Resume != nil {

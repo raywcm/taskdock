@@ -259,8 +259,11 @@ func (m *Manager) CreateWindowWithPolicy(ctx context.Context, name, windowName s
 	autoName := name == ""
 	autoGroup := ""
 	if !autoName && strings.HasSuffix(name, "/") {
+		autoGroup = strings.TrimSuffix(name, "/")
+		if autoGroup == "" || strings.HasPrefix(autoGroup, "/") || strings.HasSuffix(autoGroup, "/") || strings.Contains(autoGroup, "//") {
+			return task.Record{}, false, &Error{Code: CodeInvalidRequest, Message: fmt.Sprintf("invalid group prefix %q", name)}
+		}
 		autoName = true
-		autoGroup = strings.TrimRight(name, "/")
 	}
 	if autoName {
 		if autoGroup != "" {
@@ -271,10 +274,15 @@ func (m *Manager) CreateWindowWithPolicy(ctx context.Context, name, windowName s
 	}
 	spec := task.Spec{SchemaVersion: 1, ID: id, Name: name, WindowName: windowName, Command: argv, Dir: dir, Size: size, CaptureInitial: capture, CreatedAt: now.UTC()}
 	if err := spec.Validate(); err != nil {
-		return task.Record{}, false, err
+		return task.Record{}, false, &Error{Code: CodeInvalidRequest, Message: err.Error()}
 	}
 	if err := size.Validate(); err != nil {
-		return task.Record{}, false, err
+		return task.Record{}, false, &Error{Code: CodeInvalidRequest, Message: err.Error()}
+	}
+	if info, statErr := os.Stat(dir); statErr != nil {
+		return task.Record{}, false, &Error{Code: CodeInvalidRequest, Message: fmt.Sprintf("working directory %q: %v", dir, statErr)}
+	} else if !info.IsDir() {
+		return task.Record{}, false, &Error{Code: CodeInvalidRequest, Message: fmt.Sprintf("working directory %q is not a directory", dir)}
 	}
 	unlock, err := m.Store.Lock(ctx)
 	if err != nil {

@@ -83,6 +83,15 @@ func NewRoot() *cobra.Command {
 			size := terminal.CurrentSize(input)
 			var notice error
 			viewState := tui.State{Width: int(size.Cols), Height: int(size.Rows)}
+			if uiState, uiErr := manager.Store.LoadUIState(); uiErr == nil {
+				viewState.Collapsed = uiState.CollapsedMap()
+			}
+			saveCollapsed := func(st tui.State) {
+				pruned := pruneCollapsedState(st)
+				saveCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				_ = manager.Store.SaveUIState(saveCtx, pruned)
+			}
 			var conflict *task.Spec
 			var nameConflict *service.NameConflictError
 			var lastMain terminal.MainSessionCursor
@@ -199,10 +208,12 @@ func NewRoot() *cobra.Command {
 						return err
 					}
 					if action.Kind == "" {
+						saveCollapsed(action.State)
 						cleanupExit(action.SyncHeld)
 						return nil
 					}
 					viewState = action.State
+					saveCollapsed(viewState)
 					switch action.Kind {
 
 					case "attach":
@@ -699,16 +710,22 @@ func NewRoot() *cobra.Command {
 		return err
 	}}
 	preferences.Flags().Bool("json", false, "print JSON")
-	preferences.AddCommand(&cobra.Command{Use: "set KEY VALUE", Short: "Save one interface preference", Args: cobra.ExactArgs(2), RunE: func(cmd *cobra.Command, args []string) error {
-		m, err := openStore()
-		if err != nil {
+	preferences.AddCommand(&cobra.Command{
+		Use:   "set KEY VALUE",
+		Short: "Save one interface preference",
+		Long:  "Save one interface preference.\n\nAccepted keys (both kebab-case and settings --json snake_case names work):\n  language\n  refresh / refresh_seconds (1, 2, 5)\n  resources / show_resources (on|off|true|false)\n  preview / show_preview (on|off|true|false)\n  tmux / show_tmux (on|off|true|false)\n  mouse (on|off|true|false)\n  switch-limit / switch_limit_kb (16k..8m or KB integer)\n  burst-limit / burst_limit_kb (64k..8m or KB integer)\n  color-mode / color_mode (auto|dark|light)\n  default-tab / default_tab (running)\n  plugin:<id> (on|off|true|false)",
+		Args:  cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			m, err := openStore()
+			if err != nil {
+				return err
+			}
+			_, err = m.UpdateSettings(cmd.Context(), func(current config.Settings) (config.Settings, error) {
+				return config.With(current, args[0], args[1])
+			})
 			return err
-		}
-		_, err = m.UpdateSettings(cmd.Context(), func(current config.Settings) (config.Settings, error) {
-			return config.With(current, args[0], args[1])
-		})
-		return err
-	}})
+		},
+	})
 	preferences.AddCommand(&cobra.Command{Use: "reset", Short: "Reset interface preferences", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, args []string) error {
 		m, err := openStore()
 		if err != nil {
@@ -858,4 +875,44 @@ func attachCreated(ctx context.Context, m *service.Manager, r task.Record, input
 		}
 	}
 	return result, err
+}
+
+func pruneCollapsedState(st tui.State) map[task.ID]bool {
+	if len(st.Collapsed) == 0 {
+		return nil
+	}
+	if len(st.Tasks) == 0 && len(st.TmuxSessions) == 0 {
+		return st.Collapsed
+	}
+	validGroups := make(map[task.ID]bool)
+	for _, r := range st.Tasks {
+		if r.Runtime == nil || r.Runtime.State.Finished() {
+			continue
+		}
+		if g, after, ok := strings.Cut(r.Spec.Name, "/"); ok && strings.TrimSpace(g) != "" && strings.TrimSpace(after) != "" {
+			validGroups[task.ID("group:"+g)] = true
+		}
+	}
+	validTmux := make(map[task.ID]bool)
+	for _, s := range st.TmuxSessions {
+		validTmux[task.ID("tmux:"+s.Name)] = true
+	}
+	out := make(map[task.ID]bool, len(st.Collapsed))
+	for id, v := range st.Collapsed {
+		if !v {
+			continue
+		}
+		raw := string(id)
+		switch {
+		case strings.HasPrefix(raw, "group:"):
+			if len(st.Tasks) == 0 || validGroups[id] {
+				out[id] = true
+			}
+		case strings.HasPrefix(raw, "tmux:"):
+			if len(st.TmuxSessions) == 0 || validTmux[id] {
+				out[id] = true
+			}
+		}
+	}
+	return out
 }

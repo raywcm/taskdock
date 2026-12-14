@@ -18,6 +18,7 @@ type ScrollbackLine struct {
 	Wrapped    bool
 	Width      int
 	FirstWidth int
+	WrapWidth  int
 }
 
 // RenderedRow is a rendered viewport row from the main screen.
@@ -177,16 +178,48 @@ func (t *Terminal) Width() int        { return t.scr.width }
 func (t *Terminal) Height() int       { return t.scr.height }
 func (t *Terminal) IsAltScreen() bool { return t.scr == t.alt }
 func (t *Terminal) CursorPosition() (int, int) {
+	t.flushGrapheme()
 	return t.scr.curX, t.scr.curY
+}
+func (t *Terminal) ScrollRegion() (top, bottom int) {
+	return t.scr.scrollTop, t.scr.scrollBottom
+}
+
+// ResetParser returns the ANSI state machine to GroundState and discards any
+// partial grapheme buffer. Used after lossy pending-ring drops so a cut inside
+// an OSC/DCS/CSI sequence never swallows subsequent valid output.
+func (t *Terminal) ResetParser() {
+	t.parser.Reset()
+	t.grapheme = t.grapheme[:0]
 }
 
 // Write advances the terminal state with raw PTY output bytes.
 func (t *Terminal) Write(p []byte) {
-	for i := range p {
+	for i := 0; i < len(p); {
+		if t.parser.State() == parser.GroundState && p[i] >= 0x20 && p[i] < 0x7f {
+			start := i
+			for i < len(p) && p[i] >= 0x20 && p[i] < 0x7f {
+				i++
+			}
+			if len(t.grapheme) > 0 {
+				t.flushGrapheme()
+			}
+			end := i
+			// Keep the last ASCII byte in t.grapheme if a non-ASCII combining mark
+			// could follow immediately (either next in p or at the start of the next chunk).
+			if (i == len(p) || p[i] >= 0x80) && end > start {
+				end--
+			}
+			for j := start; j < end; j++ {
+				t.putGrapheme(asciiStrings[p[j]], 1)
+			}
+			if end < i {
+				t.grapheme = append(t.grapheme[:0], p[end])
+			}
+			continue
+		}
 		t.parser.Advance(p[i])
-	}
-	if len(t.grapheme) > 0 {
-		t.flushGrapheme()
+		i++
 	}
 }
 
@@ -206,6 +239,9 @@ func (t *Terminal) handlePrint(r rune) {
 		}
 		t.grapheme = append(t.grapheme[:0], byte(r))
 		return
+	}
+	if len(t.grapheme) >= 64 {
+		t.flushGrapheme()
 	}
 	t.grapheme = utf8.AppendRune(t.grapheme, r)
 }
@@ -432,7 +468,7 @@ func (t *Terminal) fullReset() {
 func (t *Terminal) index() {
 	s := t.scr
 	if s.curY == s.scrollBottom {
-		t.scrollUp(s.scrollTop, s.scrollBottom, 1)
+		t.scrollUp(s.scrollTop, s.scrollBottom, 1, true)
 	} else if s.curY < s.height-1 {
 		s.curY++
 	}
@@ -449,14 +485,14 @@ func (t *Terminal) reverseIndex() {
 	s.atPhantom = false
 }
 
-func (t *Terminal) scrollUp(top, bottom, n int) {
+func (t *Terminal) scrollUp(top, bottom, n int, saveScrollback bool) {
 	s := t.scr
 	if n <= 0 || top < 0 || bottom >= s.height || top > bottom {
 		return
 	}
 	regionLen := bottom - top + 1
 	n = min(n, regionLen)
-	if s == t.main && top == 0 && bottom == s.height-1 {
+	if saveScrollback && s == t.main && top == 0 {
 		for i := 0; i < n; i++ {
 			t.emitScrollbackRow(s.lines[i])
 		}
@@ -505,6 +541,7 @@ func (t *Terminal) emitScrollbackRow(r termRow) {
 		Wrapped:    r.wrapCols > 0,
 		Width:      width,
 		FirstWidth: firstWidth,
+		WrapWidth:  len(r.cells),
 	})
 }
 
@@ -654,13 +691,16 @@ func (t *Terminal) handleCsi(cmd ansi.Cmd, params ansi.Params) {
 	case 'M': // DL
 		n, _, _ := params.Param(0, 1)
 		if s.curY >= s.scrollTop && s.curY <= s.scrollBottom {
-			t.scrollUp(s.curY, s.scrollBottom, max(1, n))
+			if s == t.main && s.curY == 0 && t.onBreakScrollbackWrap != nil {
+				t.onBreakScrollbackWrap()
+			}
+			t.scrollUp(s.curY, s.scrollBottom, max(1, n), false)
 			s.curX = 0
 		}
 		s.atPhantom = false
 	case 'S': // SU
 		n, _, _ := params.Param(0, 1)
-		t.scrollUp(s.scrollTop, s.scrollBottom, max(1, n))
+		t.scrollUp(s.scrollTop, s.scrollBottom, max(1, n), true)
 	case 'T': // SD
 		n, _, _ := params.Param(0, 1)
 		t.scrollDown(s.scrollTop, s.scrollBottom, max(1, n))
@@ -679,10 +719,10 @@ func (t *Terminal) handleCsi(cmd ansi.Cmd, params ansi.Params) {
 		if top < 1 {
 			top = 1
 		}
-		if bottom < 1 {
+		if bottom < 1 || bottom > s.height {
 			bottom = s.height
 		}
-		if top <= s.height && bottom <= s.height && top < bottom {
+		if top < bottom {
 			s.scrollTop = top - 1
 			s.scrollBottom = bottom - 1
 			s.curX = 0
@@ -733,9 +773,15 @@ func (t *Terminal) handlePrivateMode(set bool, params ansi.Params) {
 		case 7: // DECAWM
 			t.autoWrap = set
 		case 47:
-			if set {
+			if set && t.scr != t.alt {
+				t.alt.curX = clamp(t.main.curX, 0, t.alt.width-1)
+				t.alt.curY = clamp(t.main.curY, 0, t.alt.height-1)
+				t.alt.atPhantom = false
 				t.scr = t.alt
-			} else {
+			} else if !set && t.scr != t.main {
+				t.main.curX = clamp(t.alt.curX, 0, t.main.width-1)
+				t.main.curY = clamp(t.alt.curY, 0, t.main.height-1)
+				t.main.atPhantom = false
 				t.scr = t.main
 			}
 		case 1047:
@@ -744,12 +790,22 @@ func (t *Terminal) handlePrivateMode(set bool, params ansi.Params) {
 				t.alt.originMode = false
 				t.clearScreen(t.alt)
 				t.alt.link = uv.Link{}
+				t.alt.scrollTop = 0
+				t.alt.scrollBottom = t.alt.height - 1
+				t.alt.curX = clamp(t.main.curX, 0, t.alt.width-1)
+				t.alt.curY = clamp(t.main.curY, 0, t.alt.height-1)
+				t.alt.atPhantom = false
 				t.scr = t.alt
 			} else {
 				t.alt.pen = uv.Style{}
 				t.alt.originMode = false
 				t.clearScreen(t.alt)
 				t.alt.link = uv.Link{}
+				t.alt.scrollTop = 0
+				t.alt.scrollBottom = t.alt.height - 1
+				t.main.curX = clamp(t.alt.curX, 0, t.main.width-1)
+				t.main.curY = clamp(t.alt.curY, 0, t.main.height-1)
+				t.main.atPhantom = false
 				t.scr = t.main
 			}
 		case 1049:
@@ -816,6 +872,9 @@ func (t *Terminal) eraseDisplay(n int) {
 		for x := 0; x <= s.curX && x < s.width; x++ {
 			row.cells[x] = blank
 		}
+		if s.curX >= s.width-1 {
+			row.wrapCols = 0
+		}
 		if s == t.main && t.onBreakScrollbackWrap != nil {
 			t.onBreakScrollbackWrap()
 		}
@@ -848,6 +907,9 @@ func (t *Terminal) eraseLine(n int) {
 		clearWideOverlap(row.cells, 0, s.curX+1, blank)
 		for x := 0; x <= s.curX && x < s.width; x++ {
 			row.cells[x] = blank
+		}
+		if s.curX >= s.width-1 {
+			row.wrapCols = 0
 		}
 		if s == t.main && s.curY == 0 && t.onBreakScrollbackWrap != nil {
 			t.onBreakScrollbackWrap()
@@ -1058,6 +1120,7 @@ func (t *Terminal) reflowMain(newCols, newRows int) {
 // RenderRowTrimmed renders row y of the active screen with trailing default
 // blank cells trimmed.
 func (t *Terminal) RenderRowTrimmed(y int) (string, bool) {
+	t.flushGrapheme()
 	if y < 0 || y >= len(t.scr.lines) {
 		return "", false
 	}
@@ -1072,6 +1135,7 @@ func (t *Terminal) RenderRowTrimmed(y int) (string, bool) {
 // RenderMainRow renders row y of the main screen, preserving trailing spaces
 // on soft-wrapped rows so replayed output reflows accurately.
 func (t *Terminal) RenderMainRow(y int) RenderedRow {
+	t.flushGrapheme()
 	return renderScreenRow(t.main, y)
 }
 
@@ -1079,6 +1143,7 @@ func (t *Terminal) RenderMainRow(y int) RenderedRow {
 // and soft-wrap metadata so long wrapped lines (such as URLs) remain continuous
 // across reconnect snapshots.
 func (t *Terminal) RenderAltRow(y int) RenderedRow {
+	t.flushGrapheme()
 	return renderScreenRow(t.alt, y)
 }
 

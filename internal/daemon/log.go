@@ -1,14 +1,20 @@
 package daemon
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"syscall"
 )
 
-const logLimit = 8 * 1024 * 1024
+const (
+	logLimit       = 8 * 1024 * 1024
+	logMaxArchived = 3 // output.log + .1, .2, .3 => ~32 MiB bounded retention
+)
 
-// Two generations bound disk usage per task to approximately 16 MiB.
+// Four generations (active + 3 archived) bound disk usage per task to ~32 MiB
+// while keeping multi-MiB bursts readable for logs and logs --follow.
 type outputLog struct {
 	file *os.File
 	path string
@@ -32,19 +38,40 @@ func (l *outputLog) Write(p []byte) (int, error) {
 		return 0, os.ErrClosed
 	}
 	if l.size+int64(len(p)) > logLimit {
-		old := l.file
-		l.file = nil
-		if err := old.Close(); err != nil {
-			return 0, err
-		}
-		if err := os.Rename(l.path, l.path+".1"); err != nil {
-			return 0, err
-		}
-		f, err := os.OpenFile(filepath.Clean(l.path), os.O_CREATE|os.O_EXCL|os.O_WRONLY|syscall.O_NOFOLLOW, 0600)
+		cleanPath := filepath.Clean(l.path)
+		nextPath := cleanPath + ".next"
+		_ = os.Remove(nextPath)
+		nextFile, err := os.OpenFile(nextPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY|syscall.O_NOFOLLOW, 0600)
 		if err != nil {
 			return 0, err
 		}
-		l.file = f
+		old := l.file
+		l.file = nil
+		if err := old.Close(); err != nil {
+			nextFile.Close()
+			_ = os.Remove(nextPath)
+			return 0, err
+		}
+		for i := logMaxArchived; i >= 2; i-- {
+			src := fmt.Sprintf("%s.%d", cleanPath, i-1)
+			dst := fmt.Sprintf("%s.%d", cleanPath, i)
+			if err := os.Rename(src, dst); err != nil && !errors.Is(err, os.ErrNotExist) {
+				nextFile.Close()
+				_ = os.Remove(nextPath)
+				return 0, err
+			}
+		}
+		if err := os.Rename(cleanPath, cleanPath+".1"); err != nil {
+			nextFile.Close()
+			_ = os.Remove(nextPath)
+			return 0, err
+		}
+		if err := os.Rename(nextPath, cleanPath); err != nil {
+			nextFile.Close()
+			_ = os.Remove(nextPath)
+			return 0, err
+		}
+		l.file = nextFile
 		l.size = 0
 	}
 	n, err := l.file.Write(p)

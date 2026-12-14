@@ -24,9 +24,10 @@ const (
 )
 
 type outputItem struct {
-	kind   protocol.Kind
-	data   []byte
-	replay bool
+	kind    protocol.Kind
+	data    []byte
+	replay  bool
+	frameID uint64
 }
 
 type deltaRing struct {
@@ -118,36 +119,43 @@ type Subscription struct {
 	outputMu      sync.Mutex
 	ready         chan struct{}
 	queue         []outputItem
-	queuedBytes   int
-	replayBytes   int
-	vpBytes       int
-	needsResync   bool
-	resynced      bool
-	resyncPending atomic.Bool
-	resyncEnabled bool
-	resyncLimit   int
-	fullLimit     int
-	replayLimit   int
-	burstBytes    int
-	burstLastAt   time.Time
-	coalescing    bool
-	coalesceStart time.Time
-	coalesceTimer *time.Timer
-	coalesceGen   uint64
-	notices       chan protocol.NoticeMessage
-	size          task.Size
-	done          chan struct{}
-	reason        protocol.ErrorMessage // Published before Done closes.
-	Mode          string
-	Initial       bool
-	Snapshot      bool
-	Delta         bool
-	Seq           uint64
-	DeltaEpoch    uint64
-	SnapshotBytes uint64
-	ViewportBytes uint64
-	serial        uint64
-	modern        bool
+	queuedBytes     int
+	replayBytes     int
+	vpBytes         int
+	nextFrameID     uint64
+	activeFrameID   uint64
+	needsResync     bool
+	resyncCompact   bool
+	resynced        bool
+	resyncPending   atomic.Bool
+	resyncEnabled   bool
+	burstCapEnabled bool
+	preview         bool
+	resyncLimit     int
+	fullLimit       int
+	replayLimit     int
+	burstBytes      int
+	burstLastAt     time.Time
+	coalescing      bool
+	coalesceStart   time.Time
+	coalesceMaxCap  bool
+	coalesceTimer   *time.Timer
+	coalesceGen     uint64
+	notices         chan protocol.NoticeMessage
+	size            task.Size
+	done            chan struct{}
+	reason          protocol.ErrorMessage // Published before Done closes.
+	Mode            string
+	Initial         bool
+	Snapshot        bool
+	Delta           bool
+	AltScreen       bool
+	Seq             uint64
+	DeltaEpoch      uint64
+	SnapshotBytes   uint64
+	ViewportBytes   uint64
+	serial          uint64
+	modern          bool
 }
 
 func (s *Subscription) Reason() protocol.ErrorMessage { <-s.Done; return s.reason }
@@ -171,27 +179,44 @@ func (s *Subscription) TakeFrame() (protocol.Kind, []byte) {
 	if s.hub != nil && s.resyncPending.Load() {
 		s.hub.mu.Lock()
 		s.outputMu.Lock()
-		if s.needsResync && s.vpBytes == 0 {
+		notifyPeers := false
+		if s.needsResync && s.vpBytes == 0 && s.activeFrameID == 0 {
+			limit := s.replayLimit
+			if s.resyncCompact {
+				limit = min(limit, minReplayLimitBytes)
+			}
 			s.needsResync = false
+			s.resyncCompact = false
 			s.resynced = true
 			s.resyncPending.Store(false)
-			s.hub.deltaEpoch++
+			if !s.preview {
+				s.hub.deltaEpoch++
+				notifyPeers = true
+			}
 			s.queue = nil
 			s.queuedBytes = 0
 			s.replayBytes = 0
 			if s.hub.resyncSnap != nil {
-				if snap := s.hub.resyncSnap(s.fullLimit); len(snap) > 0 {
-					s.queue = appendQueue(s.queue, protocol.Output, snap, true)
+				if snap := s.hub.resyncSnap(limit); len(snap) > 0 {
+					s.nextFrameID++
+					s.queue = appendQueue(s.queue, protocol.Output, snap, true, s.nextFrameID)
 					s.queuedBytes = len(snap)
 					s.replayBytes = len(snap)
+					if s.burstCapEnabled && !s.coalescing {
+						s.burstBytes = min(s.resyncLimit, s.burstBytes+len(snap))
+						s.burstLastAt = time.Now()
+					}
 				}
 			}
 		}
 		kind, data := s.popLocked()
-		if s.needsResync && s.vpBytes == 0 {
+		if s.needsResync && s.vpBytes == 0 && s.activeFrameID == 0 {
 			s.signalOutput()
 		}
 		s.outputMu.Unlock()
+		if notifyPeers {
+			s.hub.notifyRoles()
+		}
 		s.hub.mu.Unlock()
 		return kind, data
 	}
@@ -202,6 +227,7 @@ func (s *Subscription) TakeFrame() (protocol.Kind, []byte) {
 
 func (s *Subscription) popLocked() (protocol.Kind, []byte) {
 	if len(s.queue) == 0 {
+		s.activeFrameID = 0
 		return 0, nil
 	}
 	item := s.queue[0]
@@ -215,29 +241,46 @@ func (s *Subscription) popLocked() (protocol.Kind, []byte) {
 	}
 	if len(s.queue) == 1 {
 		s.queue = s.queue[:0]
+		s.activeFrameID = 0
 	} else {
 		s.queue = s.queue[1:]
+		if item.frameID != 0 && s.queue[0].frameID == item.frameID {
+			s.activeFrameID = item.frameID
+		} else {
+			s.activeFrameID = 0
+		}
 		s.signalOutput()
 	}
 	return item.kind, item.data
 }
 
 // clearAfterViewportLocked drops all queued output except any undrained phase-1
-// viewport bytes so the client's ViewportBytes byte counter never desyncs.
+// viewport bytes or remaining chunks of an already-started atomic snapshot/expand
+// frame so client counters and ?2026h..?2026l pairs never tear mid-frame.
 func (s *Subscription) clearAfterViewportLocked() {
-	if s.vpBytes <= 0 {
+	if s.vpBytes <= 0 && s.activeFrameID == 0 {
 		s.queue = nil
 		s.queuedBytes = 0
 		s.replayBytes = 0
 		return
 	}
 	kept := 0
+	keptReplay := 0
 	keepCount := 0
 	for i, item := range s.queue {
-		if kept >= s.vpBytes {
+		keep := false
+		if kept < s.vpBytes {
+			keep = true
+		} else if s.activeFrameID != 0 && item.frameID == s.activeFrameID {
+			keep = true
+		}
+		if !keep {
 			break
 		}
 		kept += len(item.data)
+		if item.replay {
+			keptReplay += len(item.data)
+		}
 		keepCount = i + 1
 	}
 	for i := keepCount; i < len(s.queue); i++ {
@@ -245,11 +288,12 @@ func (s *Subscription) clearAfterViewportLocked() {
 	}
 	s.queue = s.queue[:keepCount]
 	s.queuedBytes = kept
-	s.replayBytes = kept
+	s.replayBytes = keptReplay
 }
 
 func (s *Subscription) stopCoalesceLocked(flushResync bool) {
 	s.coalesceGen++
+	s.coalesceMaxCap = false
 	if s.coalesceTimer != nil {
 		s.coalesceTimer.Stop()
 		s.coalesceTimer = nil
@@ -258,6 +302,7 @@ func (s *Subscription) stopCoalesceLocked(flushResync bool) {
 		s.coalescing = false
 		s.burstBytes = 0
 		if flushResync {
+			s.resyncCompact = false
 			s.needsResync = true
 			s.resyncPending.Store(true)
 			s.signalOutput()
@@ -265,9 +310,10 @@ func (s *Subscription) stopCoalesceLocked(flushResync bool) {
 	}
 }
 
-func (s *Subscription) armCoalesceLocked(d time.Duration) {
+func (s *Subscription) armCoalesceLocked(d time.Duration, maxCap bool) {
 	s.coalesceGen++
 	gen := s.coalesceGen
+	s.coalesceMaxCap = maxCap
 	if s.coalesceTimer != nil {
 		s.coalesceTimer.Stop()
 	}
@@ -280,9 +326,25 @@ func (s *Subscription) finishCoalesce(gen uint64) {
 		s.outputMu.Unlock()
 		return
 	}
+	now := time.Now()
+	if s.coalesceMaxCap && !s.burstLastAt.IsZero() && now.Sub(s.burstLastAt) < burstCoalesceSettle {
+		// Sustained burst is still active: keep coalescing so zero raw flood bytes
+		// leak between progress ticks, and emit a compact progress snapshot only.
+		s.coalesceStart = now
+		s.burstBytes = s.resyncLimit
+		s.resyncCompact = true
+		s.needsResync = true
+		s.resyncPending.Store(true)
+		s.armCoalesceLocked(burstCoalesceSettle, false)
+		s.signalOutput()
+		s.outputMu.Unlock()
+		return
+	}
 	s.coalescing = false
+	s.coalesceMaxCap = false
 	s.coalesceTimer = nil
 	s.burstBytes = 0
+	s.resyncCompact = false
 	s.needsResync = true
 	s.resyncPending.Store(true)
 	s.signalOutput()
@@ -292,6 +354,20 @@ func (s *Subscription) finishCoalesce(gen uint64) {
 func (s *Subscription) enqueue(data []byte, canResync bool) bool {
 	s.outputMu.Lock()
 	defer s.outputMu.Unlock()
+	if s.coalescing {
+		now := time.Now()
+		s.burstLastAt = now
+		if remaining := burstCoalesceMax - now.Sub(s.coalesceStart); remaining > 0 {
+			d := burstCoalesceSettle
+			maxCap := false
+			if remaining <= burstCoalesceSettle {
+				d = remaining
+				maxCap = true
+			}
+			s.armCoalesceLocked(d, maxCap)
+		}
+		return true
+	}
 	if s.needsResync {
 		return true
 	}
@@ -300,12 +376,18 @@ func (s *Subscription) enqueue(data []byte, canResync bool) bool {
 		limit = s.resyncLimit
 	}
 	liveQueued := s.queuedBytes - s.replayBytes
-	hardCap := max(outputQueueBytes, limit+s.replayBytes)
+	hardCap := max(outputQueueBytes, limit+s.replayLimit)
 	if len(data) > limit-liveQueued || len(data) > hardCap-s.queuedBytes {
 		if canResync && s.resyncEnabled {
 			s.stopCoalesceLocked(false)
 			s.clearAfterViewportLocked()
-			s.burstBytes = 0
+			if s.burstCapEnabled {
+				s.burstBytes = s.resyncLimit
+				s.burstLastAt = time.Now()
+			} else {
+				s.burstBytes = 0
+			}
+			s.resyncCompact = false
 			s.needsResync = true
 			s.resyncPending.Store(true)
 			s.signalOutput()
@@ -316,27 +398,32 @@ func (s *Subscription) enqueue(data []byte, canResync bool) bool {
 	// Active burst cap for fast-draining pipes (e.g. Linux sshd with multi-MiB
 	// kernel TCP buffers): a leaky bucket keeps normal interactive and LLM
 	// streaming 100% raw passthrough while coalescing multi-MiB bursts (such as
-	// full-history resize redraws) into one clean shadow resync snapshot.
-	if canResync && s.resyncEnabled && s.resyncLimit > 0 && s.resyncLimit < outputQueueBytes {
+	// full-history resize redraws or sustained log floods) into compact shadow
+	// progress frames and one clean replay-bounded resync snapshot on settle.
+	if canResync && s.resyncEnabled && s.burstCapEnabled && s.resyncLimit > 0 {
 		now := time.Now()
 		if !s.burstLastAt.IsZero() && s.burstBytes > 0 {
 			if elapsed := now.Sub(s.burstLastAt); elapsed > 0 {
-				drainPerSec := max(64*1024, s.resyncLimit/4)
+				drainPerSec := min(256*1024, max(64*1024, s.resyncLimit/4))
 				// Avoid int64(drainPerSec) * int64(elapsed) overflow after long idle periods.
 				if elapsed >= time.Duration(s.burstBytes)*time.Second/time.Duration(drainPerSec)+time.Second {
 					s.burstBytes = 0
+					s.burstLastAt = now
 				} else {
 					drained := int(int64(drainPerSec) * int64(elapsed) / int64(time.Second))
-					s.burstBytes = max(0, s.burstBytes-drained)
+					if drained > 0 {
+						s.burstBytes = max(0, s.burstBytes-drained)
+						if s.burstBytes == 0 {
+							s.burstLastAt = now
+						} else {
+							consumed := time.Duration(int64(drained) * int64(time.Second) / int64(drainPerSec))
+							s.burstLastAt = s.burstLastAt.Add(consumed)
+						}
+					}
 				}
 			}
-		}
-		s.burstLastAt = now
-		if s.coalescing {
-			if remaining := burstCoalesceMax - now.Sub(s.coalesceStart); remaining > 0 {
-				s.armCoalesceLocked(min(burstCoalesceSettle, remaining))
-			}
-			return true
+		} else {
+			s.burstLastAt = now
 		}
 		s.burstBytes += len(data)
 		if s.burstBytes > s.resyncLimit {
@@ -345,7 +432,9 @@ func (s *Subscription) enqueue(data []byte, canResync bool) bool {
 				// Phase-1 viewport is still undrained: schedule an immediate resync
 				// right after phase 1 rather than holding a 100-350ms coalesce timer
 				// while the client sits in ?2026h waiting for phase 2.
-				s.burstBytes = 0
+				s.burstBytes = s.resyncLimit
+				s.burstLastAt = now
+				s.resyncCompact = false
 				s.needsResync = true
 				s.resyncPending.Store(true)
 				s.signalOutput()
@@ -353,25 +442,26 @@ func (s *Subscription) enqueue(data []byte, canResync bool) bool {
 			}
 			s.coalescing = true
 			s.coalesceStart = now
-			s.armCoalesceLocked(burstCoalesceSettle)
+			s.burstLastAt = now
+			s.armCoalesceLocked(burstCoalesceSettle, false)
 			return true
 		}
 	}
 	s.queuedBytes += len(data)
-	s.queue = appendQueue(s.queue, protocol.Output, data, false)
+	s.queue = appendQueue(s.queue, protocol.Output, data, false, 0)
 	s.signalOutput()
 	return true
 }
 
-func appendQueue(queue []outputItem, kind protocol.Kind, data []byte, replay bool) []outputItem {
-	if last := len(queue) - 1; last >= 0 && queue[last].kind == kind && queue[last].replay == replay && len(queue[last].data) < OutputChunkSize {
+func appendQueue(queue []outputItem, kind protocol.Kind, data []byte, replay bool, frameID uint64) []outputItem {
+	if last := len(queue) - 1; last >= 0 && queue[last].kind == kind && queue[last].replay == replay && queue[last].frameID == frameID && len(queue[last].data) < OutputChunkSize {
 		count := min(len(data), OutputChunkSize-len(queue[last].data))
 		queue[last].data = append(queue[last].data, data[:count]...)
 		data = data[count:]
 	}
 	for len(data) != 0 {
 		count := min(len(data), OutputChunkSize)
-		queue = append(queue, outputItem{kind: kind, data: append([]byte(nil), data[:count]...), replay: replay})
+		queue = append(queue, outputItem{kind: kind, data: append([]byte(nil), data[:count]...), replay: replay, frameID: frameID})
 		data = data[count:]
 	}
 	return queue
@@ -416,6 +506,7 @@ type Hub struct {
 type AttachOptions struct {
 	Snapshot         bool
 	TwoPhase         bool
+	Preview          bool
 	HasCursor        bool
 	SinceSeq         uint64
 	DeltaEpoch       uint64
@@ -514,15 +605,19 @@ func (h *Hub) AttachModeWithOptions(mode string, modern bool, opts AttachOptions
 			initialQueue[i] = outputItem{kind: protocol.Output, data: chunk, replay: true}
 		}
 	}
+	alt := h.altScreen != nil && h.altScreen()
 	s := &Subscription{
 		OutputReady: ready, Notices: notices, Done: done,
 		hub: h, ready: ready, notices: notices, done: done,
 		queue: initialQueue, queuedBytes: h.pendingSize,
-		resyncEnabled: opts.Snapshot,
-		resyncLimit:   resyncLimit,
-		fullLimit:     fullLimit,
-		replayLimit:   replayLimit,
-		Mode:          mode, serial: h.serial, modern: modern, Initial: h.pendingSize > 0,
+		resyncEnabled:   opts.Snapshot,
+		burstCapEnabled: opts.BurstLimitBytes > 0,
+		preview:         opts.Preview,
+		resyncLimit:     resyncLimit,
+		fullLimit:       fullLimit,
+		replayLimit:     replayLimit,
+		Mode:            mode, serial: h.serial, modern: modern, Initial: h.pendingSize > 0,
+		AltScreen:  alt,
 		Seq:        h.totalSeq,
 		DeltaEpoch: h.deltaEpoch,
 	}
@@ -532,7 +627,6 @@ func (h *Hub) AttachModeWithOptions(mode string, modern bool, opts AttachOptions
 		s.Initial = false
 	}
 	if !s.Initial && opts.Snapshot {
-		alt := h.altScreen != nil && h.altScreen()
 		if opts.HasCursor && !alt && opts.DeltaEpoch == h.deltaEpoch {
 			var modes []byte
 			if h.modesSnap != nil {
@@ -554,14 +648,16 @@ func (h *Hub) AttachModeWithOptions(mode string, modern bool, opts AttachOptions
 			if delta, ok := h.delta.sliceSince(opts.SinceSeq, h.totalSeq, smallBudget); ok {
 				s.Delta = true
 				if payload := buildRawDelta(delta); len(payload) > 0 {
-					s.queue = appendQueue(nil, protocol.Output, payload, true)
+					s.nextFrameID++
+					s.queue = appendQueue(nil, protocol.Output, payload, true, s.nextFrameID)
 					s.queuedBytes = len(payload)
 				}
 			} else if h.deltaSnap != nil {
 				if snap, ok := h.deltaSnap(opts.SinceSeq, replayLimit); ok {
 					s.Delta = true
 					if len(snap) > 0 {
-						s.queue = appendQueue(nil, protocol.Output, snap, true)
+						s.nextFrameID++
+						s.queue = appendQueue(nil, protocol.Output, snap, true, s.nextFrameID)
 						s.queuedBytes = len(snap)
 					}
 				}
@@ -570,7 +666,8 @@ func (h *Hub) AttachModeWithOptions(mode string, modern bool, opts AttachOptions
 				if delta, ok := h.delta.sliceSince(opts.SinceSeq, h.totalSeq, deltaBudget); ok {
 					s.Delta = true
 					if payload := buildRawDelta(delta); len(payload) > 0 {
-						s.queue = appendQueue(nil, protocol.Output, payload, true)
+						s.nextFrameID++
+						s.queue = appendQueue(nil, protocol.Output, payload, true, s.nextFrameID)
 						s.queuedBytes = len(payload)
 					}
 				}
@@ -581,21 +678,28 @@ func (h *Hub) AttachModeWithOptions(mode string, modern bool, opts AttachOptions
 				vp, full := h.attachTwoPhaseSnap(replayLimit)
 				if len(vp) > 0 && len(full) > 0 {
 					// Keep phase 1 (viewport) and phase 2 (history) in
-					// distinct chunks so phase 1 flushes to the client immediately.
-					s.queue = appendQueue(nil, protocol.Output, vp, true)
-					s.queue = append(s.queue, appendQueue(nil, protocol.Output, full, true)...)
+					// distinct frames so phase 1 flushes immediately and phase 2
+					// cannot tear mid-frame once started.
+					s.nextFrameID++
+					vpID := s.nextFrameID
+					s.nextFrameID++
+					fullID := s.nextFrameID
+					s.queue = appendQueue(nil, protocol.Output, vp, true, vpID)
+					s.queue = append(s.queue, appendQueue(nil, protocol.Output, full, true, fullID)...)
 					s.queuedBytes = len(vp) + len(full)
 					s.vpBytes = len(vp)
 					s.ViewportBytes = uint64(len(vp))
 					s.Snapshot = true
 				} else if len(full) > 0 {
-					s.queue = appendQueue(nil, protocol.Output, full, true)
+					s.nextFrameID++
+					s.queue = appendQueue(nil, protocol.Output, full, true, s.nextFrameID)
 					s.queuedBytes = len(full)
 					s.Snapshot = true
 				}
 			} else if h.attachSnap != nil {
 				if snap := h.attachSnap(replayLimit); len(snap) > 0 {
-					s.queue = appendQueue(nil, protocol.Output, snap, true)
+					s.nextFrameID++
+					s.queue = appendQueue(nil, protocol.Output, snap, true, s.nextFrameID)
 					s.queuedBytes = len(snap)
 					s.Snapshot = true
 				}
@@ -729,7 +833,7 @@ func (h *Hub) Detach(s *Subscription) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if _, ok := h.members[s]; ok {
-		if h.onDetach != nil {
+		if h.onDetach != nil && !s.preview && s.Mode != protocol.AttachReadOnly {
 			h.onDetach(h.totalSeq)
 		}
 		h.disconnect(s, "", "")
@@ -763,12 +867,19 @@ func (h *Hub) ExpandHistory(s *Subscription, limitBytes int) bool {
 		s.outputMu.Unlock()
 		return false
 	}
-	hardCap := max(outputQueueBytes, s.fullLimit+s.replayBytes)
-	if len(snap) > hardCap-s.queuedBytes {
+	for _, item := range s.queue {
+		if item.kind == protocol.Expand {
+			s.outputMu.Unlock()
+			return false
+		}
+	}
+	maxQueued := max(outputQueueBytes, s.fullLimit)
+	if len(snap) > maxQueued-s.queuedBytes {
 		s.outputMu.Unlock()
 		return false
 	}
-	s.queue = appendQueue(s.queue, protocol.Expand, snap, true)
+	s.nextFrameID++
+	s.queue = appendQueue(s.queue, protocol.Expand, snap, true, s.nextFrameID)
 	s.queuedBytes += len(snap)
 	s.replayBytes += len(snap)
 	s.signalOutput()

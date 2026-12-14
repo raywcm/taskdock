@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"time"
@@ -67,7 +68,7 @@ func (m *Manager) FollowLogsLines(ctx context.Context, ref string, raw bool, tai
 		}
 	}
 	first, finished := true, false
-	ticker := time.NewTicker(100 * time.Millisecond)
+	ticker := time.NewTicker(25 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		if err := ctx.Err(); err != nil {
@@ -86,8 +87,15 @@ func (m *Manager) FollowLogsLines(ctx context.Context, ref string, raw bool, tai
 				}
 				data, cut, err := readOpenedLogTail(path, readTail, file, info)
 				if errors.Is(err, errLogRotated) {
-					file.Close()
-					file = nil
+					if file != nil {
+						file.Close()
+						file = nil
+					}
+					select {
+					case <-ctx.Done():
+						return ctx.Err()
+					case <-time.After(2 * time.Millisecond):
+					}
 					continue
 				}
 				if err != nil {
@@ -170,8 +178,9 @@ func (m *Manager) FollowLogsLines(ctx context.Context, ref string, raw bool, tai
 	}
 }
 
-// nextLogGeneration returns the oldest retained successor of opened. A burst
-// can rotate twice between polls, leaving unread output in output.log.1.
+// nextLogGeneration returns the immediate retained successor of opened across
+// all archived generations (.3 -> .2 -> .1 -> current), never discarding an
+// already-opened predecessor FD if another rotation occurs mid-inspection.
 func nextLogGeneration(path string, opened os.FileInfo) (*os.File, error) {
 	currentInfo, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -184,33 +193,62 @@ func nextLogGeneration(path string, opened os.FileInfo) (*os.File, error) {
 		return nil, nil
 	}
 
-	current, snapshot, err := openLogSnapshot(path)
-	if err != nil || current == nil {
+	type gen struct {
+		file *os.File
+		info os.FileInfo
+	}
+	// Open newest to oldest: index 0 = current, 1 = .1, ..., logMaxArchived = .3.
+	gens := make([]gen, 0, logMaxArchived+1)
+	closeAllExcept := func(keep *os.File) {
+		for _, g := range gens {
+			if g.file != keep {
+				g.file.Close()
+			}
+		}
+	}
+	curFile, curSnap, err := openLogSnapshot(path)
+	if err != nil || curFile == nil {
 		return nil, err
 	}
-	older, previous, err := openLogSnapshot(path + ".1")
-	if err != nil {
-		current.Close()
-		return nil, err
-	}
-	if older == nil {
-		return current, nil
-	}
-	if !os.SameFile(opened, previous) && !os.SameFile(snapshot, previous) {
-		// Only read .1 first if it still precedes the current descriptor we
-		// opened. If the pair rotated again, consume our pinned descriptor
-		// first and pick up the new generations on the next pass.
-		now, err := os.Lstat(path)
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			older.Close()
-			current.Close()
+	gens = append(gens, gen{file: curFile, info: curSnap})
+	for i := 1; i <= logMaxArchived; i++ {
+		f, info, err := openLogSnapshot(fmt.Sprintf("%s.%d", path, i))
+		if err != nil {
+			closeAllExcept(nil)
 			return nil, err
 		}
-		if os.SameFile(snapshot, now) {
-			current.Close()
-			return older, nil
+		if f == nil {
+			break
+		}
+		dup := false
+		for _, prev := range gens {
+			if os.SameFile(info, prev.info) {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			f.Close()
+			continue
+		}
+		gens = append(gens, gen{file: f, info: info})
+	}
+	// If opened is still present at index idx > 0, its immediate successor is idx-1.
+	for idx := 1; idx < len(gens); idx++ {
+		if os.SameFile(opened, gens[idx].info) {
+			chosen := gens[idx-1].file
+			closeAllExcept(chosen)
+			return chosen, nil
 		}
 	}
-	older.Close()
-	return current, nil
+	// If opened is current (rotated/recreated into same inode), nothing new.
+	if os.SameFile(opened, gens[0].info) {
+		closeAllExcept(nil)
+		return nil, nil
+	}
+	// Otherwise opened fell off the oldest archived slot; resume from the oldest
+	// retained generation so we deliver every byte still on disk.
+	chosen := gens[len(gens)-1].file
+	closeAllExcept(chosen)
+	return chosen, nil
 }

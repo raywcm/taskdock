@@ -205,3 +205,70 @@ func TestTerminalPreservesOSC8HyperlinksAcrossWrapAndReflow(t *testing.T) {
 		t.Fatalf("widened OSC 8 row mismatch:\ngot:  %q\nwant: %q", wide.Text, want)
 	}
 }
+
+func TestTerminalStickyFooterDECSTBMPreservesScrollbackAndDLDoesNot(t *testing.T) {
+	var sb []ScrollbackLine
+	term := NewTerminal(40, 8, func(line ScrollbackLine) { sb = append(sb, line) }, nil, nil)
+
+	// Draw sticky footer on rows 6..8, then restrict scroll region to rows 1..5.
+	term.Write([]byte("\x1b[6;1HPROMPT> \x1b[7;1H--------\x1b[8;1HSTATUS-BAR"))
+	term.Write([]byte("\x1b[1;5r\x1b[1;1H"))
+	top, bottom := term.ScrollRegion()
+	if top != 0 || bottom != 4 {
+		t.Fatalf("scroll region = (%d,%d), want (0,4)", top, bottom)
+	}
+
+	// Stream 12 lines inside rows 1..5: first 7 lines must scroll into scrollback,
+	// while rows 6..8 remain pinned intact.
+	for i := 1; i <= 12; i++ {
+		if i > 1 {
+			term.Write([]byte("\r\n"))
+		}
+		term.Write([]byte("LINE-" + string(rune('A'+i-1))))
+	}
+	if len(sb) != 7 {
+		t.Fatalf("expected 7 scrolled-off lines in scrollback, got %d: %+v", len(sb), sb)
+	}
+	if sb[0].Text != "LINE-A" || sb[6].Text != "LINE-G" {
+		t.Fatalf("scrollback lost middle lines: first=%q last=%q", sb[0].Text, sb[6].Text)
+	}
+	if got := term.RenderMainRow(7).Text; got != "STATUS-BAR" {
+		t.Fatalf("sticky footer corrupted: got %q, want STATUS-BAR", got)
+	}
+
+	// DL (CSI M) at row 1 deletes in place and must NOT push lines into scrollback.
+	beforeDL := len(sb)
+	term.Write([]byte("\x1b[1;1H\x1b[2M"))
+	if len(sb) != beforeDL {
+		t.Fatalf("DL polluted scrollback: before=%d after=%d", beforeDL, len(sb))
+	}
+
+	// DECSTBM with bottom > height clamps to height instead of failing.
+	term.Write([]byte("\x1b[1;999r"))
+	top, bottom = term.ScrollRegion()
+	if top != 0 || bottom != 7 {
+		t.Fatalf("clamped scroll region = (%d,%d), want (0,7)", top, bottom)
+	}
+}
+
+func TestTerminalResetParserRecoversFromTruncatedOSC(t *testing.T) {
+	term := NewTerminal(40, 4, nil, nil, nil)
+	term.Write([]byte("before\x1b]0;unterminated-title"))
+	term.ResetParser()
+	term.Write([]byte("after"))
+	if got := term.RenderMainRow(0).Text; got != "beforeafter" {
+		t.Fatalf("parser stayed stuck after ResetParser: got %q, want %q", got, "beforeafter")
+	}
+}
+
+func TestTerminalGraphemeClusterAcrossChunkBoundaries(t *testing.T) {
+	term := NewTerminal(40, 4, nil, nil, nil)
+	// Feed combining accent ("e" + U+0301) and variation selector emoji ("⚠️") one byte at a time.
+	input := "cafe\u0301 \u26a0\ufe0f ok"
+	for i := 0; i < len(input); i++ {
+		term.Write([]byte{input[i]})
+	}
+	if got := term.RenderMainRow(0).Text; got != input {
+		t.Fatalf("split grapheme corrupted across byte boundaries: got %q, want %q", got, input)
+	}
+}

@@ -125,6 +125,45 @@ func TestFollowDrainsStillRetainedIntermediateLog(t *testing.T) {
 	}
 }
 
+func TestLogsAndFollowAcrossFourGenerations(t *testing.T) {
+	ctx := context.Background()
+	m, err := New(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := nameRecord("fourgen")
+	if err := m.Store.Create(ctx, r.Spec); err != nil {
+		t.Fatal(err)
+	}
+	done := 0
+	if err := m.Store.SaveRuntime(ctx, task.Runtime{SchemaVersion: 1, TaskID: r.Spec.ID, InstanceID: r.Spec.ID, State: task.Exited, ExitCode: &done, UpdatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	path, _ := m.Store.Path(r.Spec.ID, "output.log")
+	files := map[string]string{
+		path + ".3": "gen1-",
+		path + ".2": "gen2-",
+		path + ".1": "gen3-",
+		path:        "gen4",
+	}
+	for p, content := range files {
+		if err := os.WriteFile(p, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := m.Logs(ctx, r.Spec.Name, true, 0)
+	if err != nil || string(got) != "gen1-gen2-gen3-gen4" {
+		t.Fatalf("Logs 4-gen = %q err=%v", got, err)
+	}
+	var followed bytes.Buffer
+	if err := m.FollowLogs(ctx, r.Spec.Name, true, 0, &followed); err != nil {
+		t.Fatal(err)
+	}
+	if followed.String() != "gen1-gen2-gen3-gen4" {
+		t.Fatalf("FollowLogs 4-gen = %q", followed.String())
+	}
+}
+
 type logWriterFunc func([]byte) (int, error)
 
 func (f logWriterFunc) Write(p []byte) (int, error) { return f(p) }

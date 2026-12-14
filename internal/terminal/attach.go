@@ -87,21 +87,31 @@ func AttachWithOptions(ctx context.Context, state string, record task.Record, in
 }
 
 func attachOnce(ctx context.Context, state string, record task.Record, input, output *os.File, options AttachOptions) (AttachResult, error) {
+	releaseHeldSync := func() {
+		if options.SyncHeld && output != nil {
+			_, _ = io.WriteString(output, "\x1b[?2026l")
+			options.SyncHeld = false
+		}
+	}
 	if record.Runtime == nil {
+		releaseHeldSync()
 		return AttachResult{}, errors.New("task has not started")
 	}
 	r := *record.Runtime
 	if !term.IsTerminal(int(input.Fd())) || !term.IsTerminal(int(output.Fd())) {
+		releaseHeldSync()
 		return AttachResult{}, errors.New("attach requires an interactive terminal")
 	}
 	tty, err := os.OpenFile("/dev/tty", os.O_RDWR|syscall.O_NOCTTY|syscall.O_NONBLOCK, 0)
 	if err != nil {
+		releaseHeldSync()
 		return AttachResult{}, err
 	}
 	defer tty.Close()
 	size := CurrentSize(tty)
 	repository, err := store.Open(state)
 	if err != nil {
+		releaseHeldSync()
 		return AttachResult{}, err
 	}
 	preferences, settingsErr := repository.Settings()
@@ -109,14 +119,8 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 		preferences = config.Defaults()
 	}
 	var resume *ipc.ResumeCursor
-	if options.Resume.Valid && options.Resume.TaskID == r.TaskID && options.Resume.InstanceID == r.InstanceID && options.Resume.AttachMode == options.Mode && options.Resume.Size == size {
+	if !options.FullHistory && options.Resume.Valid && options.Resume.TaskID == r.TaskID && options.Resume.InstanceID == r.InstanceID && options.Resume.AttachMode == options.Mode && options.Resume.Size == size {
 		resume = &ipc.ResumeCursor{Seq: options.Resume.Seq, Epoch: options.Resume.DeltaEpoch}
-	}
-	releaseHeldSync := func() {
-		if options.SyncHeld {
-			_, _ = io.WriteString(output, "\x1b[?2026l")
-			options.SyncHeld = false
-		}
 	}
 	burstBytes := preferences.BurstLimitKB * 1024
 	replayBytes := preferences.EffectiveSwitchLimitKB() * 1024
@@ -181,6 +185,8 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 	var result AttachResult
 	var submittedInput bool
 	var touchedMain bool
+	var expandInFlight bool
+	var needBackfillPrelude bool
 	seq := session.Welcome.Seq
 	skip := session.Welcome.SnapshotBytes
 	vpLeft := session.Welcome.ViewportBytes
@@ -290,7 +296,7 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 					// never flash a blank screen or floating banner while the
 					// snapshot frames stream in. The snapshot itself emits
 					// ?2026l once complete.
-					prelude.WriteString("\x1b[?2026h\x1b[?6l\x1b[?25l")
+					prelude.WriteString("\x1b[?2026h\x1b[?6l\x1b[r\x1b[?25l")
 					// Clear viewport (2J) BEFORE scrollback (3J) so terminals
 					// that push cleared lines into scrollback also erase them.
 					prelude.WriteString("\x1b[H\x1b[2J\x1b[3J")
@@ -326,25 +332,37 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 				return err
 			}
 			titleActive = true
-			// Older snapshot broker without alt-screen state: inspect the first
-			// already-queued snapshot frame before deciding whether to clear.
-			select {
-			case <-attachCtx.Done():
-				return attachCtx.Err()
-			case first, ok := <-frames:
-				if ok {
+			// Older snapshot broker without alt-screen state: skip any initial
+			// role notices and inspect the first snapshot output frame before
+			// deciding whether to clear the main screen.
+			for {
+				select {
+				case <-attachCtx.Done():
+					return attachCtx.Err()
+				case first, ok := <-frames:
+					if !ok {
+						break
+					}
 					pending = append(pending, first)
-					if first.Err == nil && first.Frame.Kind == protocol.Output && !startsWithAltScreen(first.Frame.Payload) {
-						touchedMain = true
-						var prelude bytes.Buffer
-						prelude.WriteString("\x1b[?2026h\x1b[?25l\x1b[H\x1b[2J\x1b[3J")
-						prelude.WriteString(identity.banner())
-						if err := writeTTY(attachCtx, fd, prelude.Bytes()); err != nil {
-							return err
+					if first.Err != nil || first.Frame.Kind != protocol.Notice {
+						if first.Err == nil && first.Frame.Kind == protocol.Output && !startsWithAltScreen(first.Frame.Payload) {
+							touchedMain = true
+							var prelude bytes.Buffer
+							prelude.WriteString("\x1b[?2026h\x1b[?6l\x1b[r\x1b[?25l\x1b[H\x1b[2J\x1b[3J")
+							prelude.WriteString(identity.banner())
+							if err := writeTTY(attachCtx, fd, prelude.Bytes()); err != nil {
+								return err
+							}
+						} else if options.SyncHeld && session.Welcome.SnapshotBytes == 0 {
+							if err := writeTTY(attachCtx, fd, []byte("\x1b[?2026l")); err != nil {
+								return err
+							}
 						}
+						goto snapshotInspected
 					}
 				}
 			}
+		snapshotInspected:
 		} else {
 			touchedMain = true
 			var prelude bytes.Buffer
@@ -457,15 +475,16 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 						skip = 0
 					}
 					altTracker.Feed(payload)
-					if !altTracker.Active() && len(payload) > 0 {
+					if (!altTracker.Active() || altTracker.TouchedMain()) && len(payload) > 0 {
 						touchedMain = true
 					}
 					if vpLeft > 0 && n > 0 {
 						// Two-phase snapshot: finish writing phase 1 (visible
 						// viewport ending in ?2026l), let the terminal paint a
 						// VSync frame (~35ms, cancelled immediately on Ctrl+Q),
-						// then begin phase 2's silent scrollback backfill inside
-						// a fresh ?2026h frame.
+						// then defer phase 2's backfill prelude until phase 2
+						// actually arrives so a mid-transition resync never
+						// strands the terminal inside ?2026h.
 						take := min(vpLeft, n)
 						if err := writeTTY(attachCtx, fd, payload[:take]); err != nil {
 							events <- event{err: err}
@@ -480,16 +499,23 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 								return
 							case <-timer.C:
 							}
-							var backfillPrelude bytes.Buffer
-							backfillPrelude.WriteString("\x1b[?2026h\x1b[?6l\x1b[?25l\x1b[H\x1b[2J\x1b[3J")
-							backfillPrelude.WriteString(identity.banner())
+							needBackfillPrelude = true
 							if take < n {
-								backfillPrelude.Write(payload[take:])
+								rest := payload[take:]
+								needBackfillPrelude = false
+								if err := writePhase2(attachCtx, fd, identity.banner(), rest); err != nil {
+									events <- event{err: err}
+									return
+								}
 							}
-							if err := writeTTY(attachCtx, fd, backfillPrelude.Bytes()); err != nil {
-								events <- event{err: err}
-								return
-							}
+						}
+						continue
+					}
+					if needBackfillPrelude {
+						needBackfillPrelude = false
+						if err := writePhase2(attachCtx, fd, identity.banner(), payload); err != nil {
+							events <- event{err: err}
+							return
 						}
 						continue
 					}
@@ -499,9 +525,10 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 					}
 				case protocol.Expand:
 					altTracker.Feed(frame.Payload)
-					if !altTracker.Active() && len(frame.Payload) > 0 {
+					if (!altTracker.Active() || altTracker.TouchedMain()) && len(frame.Payload) > 0 {
 						touchedMain = true
 					}
+					expandInFlight = !bytes.HasSuffix(frame.Payload, []byte("\x1b[?2026l"))
 					if err := writeTTY(attachCtx, fd, frame.Payload); err != nil {
 						events <- event{err: err}
 						return
@@ -601,7 +628,7 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 	result.TouchedMain = touchedMain
 	liveSize := CurrentSize(tty)
 	sizeSynced := curSize == liveSize && (!resized.Load() || curEpoch > session.Welcome.DeltaEpoch)
-	if err == nil && result.Detached && hasDeltaReplay && touchedMain && !altTracker.Active() && skip == 0 && sizeSynced {
+	if err == nil && result.Detached && hasDeltaReplay && touchedMain && !altTracker.Active() && skip == 0 && !expandInFlight && !needBackfillPrelude && sizeSynced {
 		result.MainCursor = MainSessionCursor{
 			Valid:      true,
 			TaskID:     r.TaskID,
@@ -654,7 +681,7 @@ func ClearTerminal(output io.Writer) error {
 	if err := resetModes(output, false); err != nil {
 		return err
 	}
-	_, err := io.WriteString(output, "\x1b[H\x1b[2J\x1b[3J")
+	_, err := io.WriteString(output, "\x1b[r\x1b[H\x1b[2J\x1b[3J")
 	return err
 }
 
@@ -777,6 +804,19 @@ func startsWithAltScreen(p []byte) bool {
 	return bytes.HasPrefix(p, []byte("\x1b[?1049h")) || bytes.HasPrefix(p, []byte("\x1b[?1047h")) || bytes.HasPrefix(p, []byte("\x1b[?47h"))
 }
 
+func writePhase2(ctx context.Context, fd int, banner string, payload []byte) error {
+	head := payload[:min(len(payload), 96)]
+	if startsWithAltScreen(payload) || bytes.Contains(head, []byte("\x1b[2J\x1b[3J")) {
+		return writeTTY(ctx, fd, payload)
+	}
+	var buf bytes.Buffer
+	buf.Grow(len(banner) + len(payload) + 40)
+	buf.WriteString("\x1b[?2026h\x1b[?6l\x1b[r\x1b[?25l\x1b[H\x1b[2J\x1b[3J")
+	buf.WriteString(banner)
+	buf.Write(payload)
+	return writeTTY(ctx, fd, buf.Bytes())
+}
+
 func resetModes(output io.Writer, leaveAltScreen bool) error {
 	seq := "\x1b[?2026l\x1b[0m\x1b[?9l\x1b[?1000l\x1b[?1001l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l\x1b[?1004l\x1b[?2004l\x1b[?1l\x1b>\x1b[4l\x1b[?7h\x1b[<u\x1b[>4;0m"
 	if leaveAltScreen {
@@ -790,9 +830,10 @@ func resetModes(output io.Writer, leaveAltScreen bool) error {
 // altScreenTracker passively observes outgoing session bytes to track whether
 // the terminal is currently in an alternate screen buffer without altering output.
 type altScreenTracker struct {
-	mu     sync.Mutex
-	parser *ansi.Parser
-	active bool
+	mu          sync.Mutex
+	parser      *ansi.Parser
+	active      bool
+	touchedMain bool
 }
 
 func newAltScreenTracker() *altScreenTracker {
@@ -800,9 +841,20 @@ func newAltScreenTracker() *altScreenTracker {
 	p := ansi.NewParser()
 	p.SetDataSize(1)
 	p.SetHandler(ansi.Handler{
+		Print: func(rune) {
+			if !t.active {
+				t.touchedMain = true
+			}
+		},
+		Execute: func(byte) {
+			if !t.active {
+				t.touchedMain = true
+			}
+		},
 		HandleEsc: func(cmd ansi.Cmd) {
 			if cmd.Prefix() == 0 && cmd.Intermediate() == 0 && cmd.Final() == 'c' {
 				t.active = false
+				t.touchedMain = true
 			}
 		},
 		HandleCsi: func(cmd ansi.Cmd, params ansi.Params) {
@@ -832,8 +884,12 @@ func (t *altScreenTracker) Feed(p []byte) {
 			// Fast-skip plain ASCII (< 0x80, != ESC). Never skip bytes >= 0x80 so
 			// UTF-8 lead bytes enter Utf8State and continuation byte 0x9B is not
 			// misparsed as 8-bit C1 CSI.
+			start := i
 			for i < len(p) && p[i] < 0x80 && p[i] != 0x1b {
 				i++
+			}
+			if i > start && !t.active {
+				t.touchedMain = true
 			}
 			if i >= len(p) {
 				return
@@ -848,6 +904,12 @@ func (t *altScreenTracker) Active() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.active
+}
+
+func (t *altScreenTracker) TouchedMain() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.touchedMain
 }
 
 func completeTrailingEscape(ctx context.Context, fd int, rem []byte, timeout time.Duration) []byte {

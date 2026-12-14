@@ -57,6 +57,19 @@ func (s Spec) Validate() error {
 	if strings.HasPrefix(s.Name, "-") {
 		return errors.New("name must not start with a dash")
 	}
+	if strings.HasPrefix(s.Name, "/") || strings.HasSuffix(s.Name, "/") || strings.Contains(s.Name, "//") {
+		return errors.New("name must not start or end with '/' or contain '//'")
+	}
+	if strings.Contains(s.Name, "/") {
+		for _, seg := range strings.Split(s.Name, "/") {
+			trimmed := strings.TrimSpace(seg)
+			if trimmed == "" || trimmed == "." || trimmed == ".." {
+				return errors.New("name segments must not be empty, '.', or '..'")
+			}
+		}
+	} else if trimmed := strings.TrimSpace(s.Name); trimmed == "." || trimmed == ".." {
+		return errors.New("name must not be '.' or '..'")
+	}
 	return nil
 }
 

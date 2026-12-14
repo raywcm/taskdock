@@ -512,3 +512,151 @@ func TestAltScreenSnapshotPreservesWrappedURLAndOSC8(t *testing.T) {
 		t.Fatalf("alt-screen snapshot dropped OSC 8 hyperlink: %q", snap)
 	}
 }
+
+func TestShadowScreenStickyFooterDECSTBMPreservesHistoryAndRestoresRegion(t *testing.T) {
+	s := newShadowScreen(task.Size{Rows: 8, Cols: 40})
+	defer s.Close()
+
+	var totalSeq uint64
+	write := func(p []byte) {
+		totalSeq += uint64(len(p))
+		s.Write(p)
+	}
+	write([]byte("BEFORE-1\r\nBEFORE-2\r\n"))
+	write([]byte("\x1b[6;1HPROMPT> \x1b[7;1H--------\x1b[8;1HSTATUS-BAR"))
+	write([]byte("\x1b[1;5r\x1b[1;1H"))
+	for i := 1; i <= 10; i++ {
+		if i > 1 {
+			write([]byte("\r\n"))
+		}
+		write([]byte(fmt.Sprintf("MID-%02d", i)))
+	}
+	detachSeq := totalSeq
+	s.RecordDetach(detachSeq)
+
+	// Attach snapshot must preserve middle lines scrolled out of rows 1..5 AND restore \x1b[1;5r.
+	snap := string(s.AttachSnapshot())
+	for _, want := range []string{"MID-01", "MID-05", "MID-10", "STATUS-BAR", "\x1b[1;5r"} {
+		if !strings.Contains(snap, want) {
+			t.Fatalf("attach snapshot missing %q: %q", want, snap)
+		}
+	}
+	if strings.Index(snap, "\x1b[1;5r") > strings.LastIndex(snap, "\x1b[5;7H") {
+		t.Fatalf("DECSTBM must be emitted before final cursor CUP: %q", snap)
+	}
+
+	// Emit more lines while detached: delta snapshot must include newly scrolled lines and restore \x1b[1;5r.
+	for i := 11; i <= 14; i++ {
+		write([]byte(fmt.Sprintf("\r\nMID-%02d", i)))
+	}
+	delta, ok := s.DeltaSnapshotLimit(detachSeq, 512*1024)
+	if !ok {
+		t.Fatal("expected DeltaSnapshotLimit to succeed for sticky-footer DECSTBM session")
+	}
+	deltaStr := string(delta)
+	for _, want := range []string{"MID-06", "MID-10", "MID-14", "STATUS-BAR", "\x1b[1;5r"} {
+		if !strings.Contains(deltaStr, want) {
+			t.Fatalf("delta snapshot missing %q: %q", want, deltaStr)
+		}
+	}
+}
+
+func TestShadowScreenBurstAbove256KPreservesMiddleOutput(t *testing.T) {
+	s := newShadowScreen(task.Size{Rows: 10, Cols: 80})
+	defer s.Close()
+
+	// Hold emuMu to simulate a concurrent preview/attach snapshot while a >512 KiB
+	// burst arrives from the PTY — the middle marker must NOT be dropped.
+	s.emuMu.Lock()
+	s.Write([]byte("START-MARKER\r\n"))
+	pad := strings.Repeat("a", 60)
+	for i := 1; i <= 5000; i++ { // ~360 KiB before middle
+		s.Write([]byte(fmt.Sprintf("PRE-%05d %s\r\n", i, pad)))
+	}
+	s.Write([]byte("MIDDLE-MARKER\r\n"))
+	for i := 1; i <= 3000; i++ { // ~220 KiB after middle (~580 KiB total burst)
+		s.Write([]byte(fmt.Sprintf("POST-%05d %s\r\n", i, pad)))
+	}
+	s.Write([]byte("END-MARKER\r\n"))
+	s.emuMu.Unlock()
+
+	snap := string(s.AttachSnapshotLimit(1024 * 1024))
+	for _, want := range []string{"START-MARKER", "MIDDLE-MARKER", "END-MARKER"} {
+		if !strings.Contains(snap, want) {
+			t.Fatalf("burst >256 KiB dropped %q from shadow snapshot (len=%d)", want, len(snap))
+		}
+	}
+}
+
+func TestShadowAltScreenSnapshotEntersAltBeforeDECOMReset(t *testing.T) {
+	s := newShadowScreen(task.Size{Rows: 10, Cols: 40})
+	defer s.Close()
+
+	s.Write([]byte("\x1b[?1049h\x1b[3;4HALT-TEXT"))
+	snap := string(s.AttachSnapshot())
+	iAlt := strings.Index(snap, "\x1b[?1049h")
+	iDecom := strings.Index(snap, "\x1b[?6l")
+	if iAlt < 0 || iDecom < 0 || iAlt > iDecom {
+		t.Fatalf("alt-screen snapshot must emit ?1049h before ?6l so main-screen cursor is preserved: %q", snap)
+	}
+}
+
+func TestShadowWideWrapLastCharPreservedAndResyncClearsStaleModes(t *testing.T) {
+	s := newShadowScreen(task.Size{Rows: 6, Cols: 10})
+	defer s.Close()
+
+	// Enable mouse + bracketed paste, then disable them; resync must explicitly emit resets.
+	s.Write([]byte("\x1b[?1000h\x1b[?2004h\x1b[?1000l\x1b[?2004l"))
+	// Row 0 = 9 ASCII + wide '中' wraps early to row 1, then 8 ASCII fills all 10 cols of row 1.
+	s.Write([]byte("123456789中12345678\r\nnext"))
+	snap := string(s.AttachSnapshot())
+	if strings.Contains(snap, "中12345678\x1b[K") {
+		t.Fatalf("wide-wrapped full-width row must not emit EL 0 erasing last char: %q", snap)
+	}
+	resync := string(s.ResyncSnapshot())
+	if !strings.Contains(resync, "\x1b[?1000l") || !strings.Contains(resync, "\x1b[?2004l") {
+		t.Fatalf("full resync snapshot must reset disabled mouse/paste modes: %q", resync)
+	}
+}
+
+func TestShadowED3InsideDetachLagInvalidatesCheckpoint(t *testing.T) {
+	s := newShadowScreen(task.Size{Rows: 6, Cols: 40})
+	defer s.Close()
+
+	var totalSeq uint64
+	write := func(p []byte) {
+		totalSeq += uint64(len(p))
+		s.Write(p)
+	}
+	for i := 1; i <= 20; i++ {
+		write([]byte(fmt.Sprintf("OLD-%02d\r\n", i)))
+	}
+	clientSeq := totalSeq
+	// Program clears scrollback inside the client's unread detach lag window.
+	write([]byte("\x1b[3JAFTER-CLEAR\r\n"))
+	s.RecordDetach(totalSeq)
+
+	if _, ok := s.DeltaSnapshotLimit(clientSeq, 512*1024); ok {
+		t.Fatal("ED 3 inside detach lag window must invalidate incremental delta checkpoint")
+	}
+}
+
+func TestShadowEnqueueOpPreservesLatestResizeOrder(t *testing.T) {
+	s := newShadowScreen(task.Size{Rows: 24, Cols: 80})
+	defer s.Close()
+
+	// Hold emuMu while queueing >4 MiB across two resizes + a detach op.
+	s.emuMu.Lock()
+	s.Write(bytes.Repeat([]byte("a"), 2*1024*1024))
+	s.Resize(task.Size{Rows: 30, Cols: 100})
+	s.Write(bytes.Repeat([]byte("b"), 1500*1024))
+	s.Resize(task.Size{Rows: 40, Cols: 120})
+	s.Write(bytes.Repeat([]byte("c"), 1500*1024))
+	s.RecordDetach(5 * 1024 * 1024)
+	s.emuMu.Unlock()
+
+	msg := s.PreviewSnapshot(10)
+	if msg.Cols != 120 || msg.Rows != 40 {
+		t.Fatalf("evicting older op reverted latest resize: got %dx%d, want 120x40", msg.Cols, msg.Rows)
+	}
+}

@@ -263,15 +263,14 @@ loop:
 	if !stopping {
 		_ = ptyprocess.SignalSession(process.PID(), syscall.SIGTERM)
 	}
-	if force == nil {
-		cleanupTimer := time.NewTimer(250 * time.Millisecond)
-		defer cleanupTimer.Stop()
-		force = cleanupTimer.C
-	}
+	// Always grant a fresh short drain grace after child exit so buffered PTY
+	// output finishes reading even when StopGrace had nearly or already expired.
+	drainTimer := time.NewTimer(250 * time.Millisecond)
+	defer drainTimer.Stop()
 	var drainErr error
 	select {
 	case drainErr = <-drained:
-	case <-force:
+	case <-drainTimer.C:
 		_ = ptyprocess.SignalSession(process.PID(), syscall.SIGKILL)
 		_ = process.Close()
 		drainErr = <-drained
@@ -302,7 +301,7 @@ loop:
 	go func() { s.clients.Wait(); close(clientsDone) }()
 	select {
 	case <-clientsDone:
-	case <-time.After(300 * time.Millisecond):
+	case <-time.After(1500 * time.Millisecond):
 		s.connsMu.Lock()
 		for conn := range s.conns {
 			conn.Close()
@@ -466,7 +465,7 @@ func (s *server) serve(conn *net.UnixConn) {
 				return
 			}
 		}
-		if hello.BurstLimitBytes > 0 && hello.BurstLimitBytes <= 1024*1024 {
+		if hello.BurstLimitBytes > 0 {
 			// Keep kernel socket buffering small so slow-link backpressure reaches
 			// the broker's burst resync queue instead of accumulating megabytes.
 			_ = conn.SetWriteBuffer(64 * 1024)
@@ -474,6 +473,7 @@ func (s *server) serve(conn *net.UnixConn) {
 		sub, err = s.hub.AttachModeWithOptions(mode, modern, broker.AttachOptions{
 			Snapshot:         hello.Snapshot,
 			TwoPhase:         hello.TwoPhaseSnapshot,
+			Preview:          hello.Preview,
 			HasCursor:        hello.HasCursor,
 			SinceSeq:         hello.SinceSeq,
 			DeltaEpoch:       hello.DeltaEpoch,
@@ -514,7 +514,7 @@ func (s *server) serve(conn *net.UnixConn) {
 		welcome.AttachMode = mode
 		welcome.SizeOwner = s.hub.OwnsSize(sub)
 		welcome.Writers = s.hub.Writers()
-		welcome.AltScreen = s.shadow.AltScreen()
+		welcome.AltScreen = sub.AltScreen
 		welcome.Seq = sub.Seq
 		welcome.DeltaEpoch = sub.DeltaEpoch
 		welcome.SnapshotBytes = sub.SnapshotBytes
@@ -536,7 +536,7 @@ func (s *server) serve(conn *net.UnixConn) {
 				case <-s.finished:
 					// Preserve queued final bytes before Exit.
 					for kind, data := sub.TakeFrame(); len(data) > 0; kind, data = sub.TakeFrame() {
-						if wire.Send(protocol.Frame{Kind: kind, Payload: data}) != nil {
+						if wire.SendWithTimeout(protocol.Frame{Kind: kind, Payload: data}, 2*time.Second) != nil {
 							return
 						}
 					}
@@ -545,11 +545,11 @@ func (s *server) serve(conn *net.UnixConn) {
 					if r.ExitCode != nil {
 						code = *r.ExitCode
 					}
-					_ = wire.Send(ipc.JSON(protocol.Exit, protocol.ExitMessage{Code: code, Signal: r.Signal}))
+					_ = wire.SendWithTimeout(ipc.JSON(protocol.Exit, protocol.ExitMessage{Code: code, Signal: r.Signal}), 2*time.Second)
 				default:
 					reason := sub.Reason()
 					if reason.Code != "" {
-						_ = wire.Send(ipc.JSON(protocol.Error, reason))
+						_ = wire.SendWithTimeout(ipc.JSON(protocol.Error, reason), 2*time.Second)
 					}
 				}
 			}
@@ -566,7 +566,7 @@ func (s *server) serve(conn *net.UnixConn) {
 					return
 				case <-sub.OutputReady:
 					kind, data := sub.TakeFrame()
-					if len(data) > 0 && wire.Send(protocol.Frame{Kind: kind, Payload: data}) != nil {
+					if len(data) > 0 && wire.SendStream(protocol.Frame{Kind: kind, Payload: data}) != nil {
 						return
 					}
 				case notice := <-sub.Notices:
@@ -574,7 +574,7 @@ func (s *server) serve(conn *net.UnixConn) {
 					size := s.size
 					s.attachMu.Unlock()
 					notice.Size = &size
-					if wire.Send(ipc.JSON(protocol.Notice, notice)) != nil {
+					if wire.SendStream(ipc.JSON(protocol.Notice, notice)) != nil {
 						return
 					}
 				}
@@ -838,7 +838,7 @@ func (s *server) servePreview(conn *net.UnixConn, wire *ipc.Session, current tas
 			snap.UpdatedAt = &t
 			frame = ipc.JSON(protocol.Preview, snap)
 		}
-		if wire.Send(frame) != nil {
+		if wire.SendStream(frame) != nil {
 			return false
 		}
 		lastContent = contentPayload
@@ -849,7 +849,7 @@ func (s *server) servePreview(conn *net.UnixConn, wire *ipc.Session, current tas
 		return
 	}
 
-	const previewCoalesce = 33 * time.Millisecond
+	const previewCoalesce = 100 * time.Millisecond
 	var timer *time.Timer
 	var timerC <-chan time.Time
 	defer func() {

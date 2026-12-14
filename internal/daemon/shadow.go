@@ -17,7 +17,8 @@ import (
 )
 
 const (
-	maxShadowPending        = 256 * 1024
+	maxShadowPending        = 4 * 1024 * 1024
+	shadowRingShrinkCap     = 256 * 1024
 	shadowWriteChunkBytes   = 32 * 1024
 	defaultSnapshotBytes    = config.DefaultBurstLimitKB * 1024
 	minSnapshotBytes        = config.MinSwitchLimitKB * 1024
@@ -69,6 +70,7 @@ func (l *scrollbackLog) clear() {
 	l.head = 0
 	l.totalBytes = 0
 	l.epoch++
+	l.lastByteSeq = l.curByteSeq
 }
 
 func (l *scrollbackLog) breakLastWrap() {
@@ -201,24 +203,28 @@ func (r *shadowRing) take() []byte {
 			return nil
 		}
 		out := append([]byte(nil), r.buf[:r.head]...)
-		r.buf = r.buf[:0]
+		if cap(r.buf) > shadowRingShrinkCap {
+			r.buf = nil
+		} else {
+			r.buf = r.buf[:0]
+		}
 		r.head = 0
 		return out
 	}
 	out := make([]byte, maxShadowPending)
 	n := copy(out, r.buf[r.head:])
 	copy(out[n:], r.buf[:r.head])
+	r.buf = nil
 	r.head = 0
 	r.full = false
 	return out
 }
 
 // trackedPrivateModes lists DEC private modes restored across reconnects or
-// overflow resyncs. Screen buffer modes (47/1047/1049) and cursor visibility
-// (25) are handled explicitly alongside the screen snapshot.
+// overflow resyncs. Screen buffer modes (47/1047/1049), DECOM (6), and cursor
+// visibility (25) are handled explicitly alongside the screen snapshot.
 var trackedPrivateModes = map[int]bool{
 	1:    true, // DECCKM application cursor keys
-	6:    true, // DECOM origin mode
 	7:    true, // DECAWM autowrap
 	9:    true, // X10 mouse
 	1000: true, // normal mouse tracking
@@ -232,6 +238,10 @@ var trackedPrivateModes = map[int]bool{
 	1016: true, // SGR-Pixels mouse
 	2004: true, // bracketed paste
 }
+
+// resyncModeReset clears interactive terminal modes on full resync snapshots
+// before writeModesLocked re-enables only the currently active modes.
+const resyncModeReset = "\x1b[?9l\x1b[?1000l\x1b[?1001l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l\x1b[?2004l\x1b[?1l\x1b>\x1b[0 q"
 
 // shadowScreen observes PTY output passively inside the broker daemon.
 // It never intercepts or alters live passthrough bytes and never sends replies
@@ -259,15 +269,20 @@ type shadowScreen struct {
 	workerDone     chan struct{}
 	closing        atomic.Bool
 	hasOutput      bool
-	altScreen      bool
-	cursorHidden   bool
-	cursorStyle    int // -1 = unset
-	keypadApp      bool
-	insertMode     bool
-	modes          map[int]bool
-	mainPen        uv.Style
-	savedMainPen   uv.Style
-	altPen         uv.Style
+	altScreen           bool
+	cursorHidden        bool
+	cursorStyle         int // -1 = unset
+	keypadApp           bool
+	insertMode          bool
+	modes               map[int]bool
+	mainPen             uv.Style
+	savedMainPen        uv.Style
+	altPen              uv.Style
+	savedAltPen         uv.Style
+	mainOriginMode      bool
+	savedMainOriginMode bool
+	altOriginMode       bool
+	savedAltOriginMode  bool
 
 	notifyMu sync.Mutex
 	watchers map[chan struct{}]struct{}
@@ -323,6 +338,8 @@ func (s *shadowScreen) flushPendingLocked() {
 		if op.dropped {
 			anyDropped = true
 			s.scrollback.epoch++
+			s.scrollback.lastByteSeq = op.endSeq
+			s.e.ResetParser()
 		}
 		if len(op.bytes) > 0 {
 			s.writeEmulatorLocked(op.bytes, op.endSeq)
@@ -338,6 +355,8 @@ func (s *shadowScreen) flushPendingLocked() {
 	}
 	if chunkDropped {
 		s.scrollback.epoch++
+		s.scrollback.lastByteSeq = chunkEndSeq
+		s.e.ResetParser()
 	}
 	if len(chunk) > 0 {
 		s.writeEmulatorLocked(chunk, chunkEndSeq)
@@ -408,6 +427,20 @@ func (s *shadowScreen) flushAndLockMu() {
 	}
 }
 
+// flushBoundedAndLockMu drains up to maxRounds pending batches before locking
+// s.mu so read-only previews cannot livelock under continuous multi-MiB floods.
+func (s *shadowScreen) flushBoundedAndLockMu(maxRounds int) {
+	for range maxRounds {
+		s.flushPendingLocked()
+		s.mu.Lock()
+		if !s.pending.full && s.pending.head == 0 && len(s.ops) == 0 {
+			return
+		}
+		s.mu.Unlock()
+	}
+	s.mu.Lock()
+}
+
 func (s *shadowScreen) PreviewSnapshot(maxLines int) protocol.PreviewMessage {
 	if s == nil || s.closing.Load() {
 		return protocol.PreviewMessage{}
@@ -418,7 +451,7 @@ func (s *shadowScreen) PreviewSnapshot(maxLines int) protocol.PreviewMessage {
 	maxLines = min(200, maxLines)
 	s.emuMu.Lock()
 	defer s.emuMu.Unlock()
-	s.flushAndLockMu()
+	s.flushBoundedAndLockMu(4)
 	defer s.mu.Unlock()
 
 	width := s.e.Width()
@@ -574,6 +607,22 @@ func (s *shadowScreen) newModeParser() *ansi.Parser {
 				return
 			}
 			switch cmd.Final() {
+			case '7': // DECSC
+				if s.altScreen {
+					s.savedAltPen = s.altPen
+					s.savedAltOriginMode = s.altOriginMode
+				} else {
+					s.savedMainPen = s.mainPen
+					s.savedMainOriginMode = s.mainOriginMode
+				}
+			case '8': // DECRC
+				if s.altScreen {
+					s.altPen = s.savedAltPen
+					s.altOriginMode = s.savedAltOriginMode
+				} else {
+					s.mainPen = s.savedMainPen
+					s.mainOriginMode = s.savedMainOriginMode
+				}
 			case '=':
 				s.keypadApp = true
 			case '>':
@@ -588,6 +637,26 @@ func (s *shadowScreen) newModeParser() *ansi.Parser {
 					uv.ReadStyle(params, &s.altPen)
 				} else {
 					uv.ReadStyle(params, &s.mainPen)
+				}
+				return
+			}
+			if cmd.Prefix() == 0 && cmd.Intermediate() == 0 && cmd.Final() == 's' && len(params) == 0 {
+				if s.altScreen {
+					s.savedAltPen = s.altPen
+					s.savedAltOriginMode = s.altOriginMode
+				} else {
+					s.savedMainPen = s.mainPen
+					s.savedMainOriginMode = s.mainOriginMode
+				}
+				return
+			}
+			if cmd.Prefix() == 0 && cmd.Intermediate() == 0 && cmd.Final() == 'u' {
+				if s.altScreen {
+					s.altPen = s.savedAltPen
+					s.altOriginMode = s.savedAltOriginMode
+				} else {
+					s.mainPen = s.savedMainPen
+					s.mainOriginMode = s.savedMainOriginMode
 				}
 				return
 			}
@@ -614,23 +683,34 @@ func (s *shadowScreen) newModeParser() *ansi.Parser {
 					return
 				}
 				switch mode {
+				case 6: // DECOM
+					if s.altScreen {
+						s.altOriginMode = set
+					} else {
+						s.mainOriginMode = set
+					}
+					return
 				case 47:
 					s.altScreen = set
 					return
 				case 1047:
 					s.altPen = uv.Style{}
+					s.altOriginMode = false
 					s.altScreen = set
 					return
 				case 1049:
 					if set {
 						if !s.altScreen {
 							s.savedMainPen = s.mainPen
+							s.savedMainOriginMode = s.mainOriginMode
 						}
 						s.altPen = uv.Style{}
+						s.altOriginMode = false
 						s.altScreen = true
 					} else if s.altScreen {
 						s.altScreen = false
 						s.mainPen = s.savedMainPen
+						s.mainOriginMode = s.savedMainOriginMode
 					}
 					return
 				case 25:
@@ -661,6 +741,11 @@ func (s *shadowScreen) resetModes() {
 	s.mainPen = uv.Style{}
 	s.savedMainPen = uv.Style{}
 	s.altPen = uv.Style{}
+	s.savedAltPen = uv.Style{}
+	s.mainOriginMode = false
+	s.savedMainOriginMode = false
+	s.altOriginMode = false
+	s.savedAltOriginMode = false
 	clear(s.modes)
 }
 
@@ -707,7 +792,7 @@ func (s *shadowScreen) Write(p []byte) {
 func (s *shadowScreen) enqueueOpLocked(op shadowOp) {
 	var preservedResize *task.Size
 	for len(s.ops) > 0 && s.opsBytes+len(op.bytes) > maxShadowPending {
-		if len(s.ops[0].bytes) > 0 {
+		if len(s.ops[0].bytes) > 0 || s.ops[0].dropped {
 			op.dropped = true
 		}
 		if s.ops[0].isResize {
@@ -723,11 +808,20 @@ func (s *shadowScreen) enqueueOpLocked(op shadowOp) {
 		}
 	}
 	if preservedResize != nil && !op.isResize {
-		s.ops = append(s.ops, shadowOp{
-			dropped:  true,
-			isResize: true,
-			size:     *preservedResize,
-		})
+		hasNewerResize := false
+		for _, existing := range s.ops {
+			if existing.isResize {
+				hasNewerResize = true
+				break
+			}
+		}
+		if !hasNewerResize {
+			s.ops = append([]shadowOp{{
+				dropped:  true,
+				isResize: true,
+				size:     *preservedResize,
+			}}, s.ops...)
+		}
 	}
 	s.opsBytes += len(op.bytes)
 	s.ops = append(s.ops, op)
@@ -876,15 +970,20 @@ func (s *shadowScreen) AttachTwoPhaseSnapshotLimit(maxBytes int) (viewport, full
 	}
 	var modes bytes.Buffer
 	s.writeModesLocked(&modes)
+	scrollTop, scrollBottom := s.e.ScrollRegion()
+	customScroll := height > 1 && (scrollTop > 0 || scrollBottom < height-1)
 	endRow := max(lastRow, curY)
+	if customScroll {
+		endRow = height - 1
+	}
 	viewportBytes := 0
 	for y := 0; y <= endRow; y++ {
 		viewportBytes += len(rows[y].Text) + 5
 	}
-	const frameOverhead = 64
+	const frameOverhead = 192
 	scrollbackBudget := max(0, maxBytes-viewportBytes-modes.Len()-frameOverhead)
 	sbRows := s.scrollback.tail(scrollbackBudget)
-	if len(sbRows) == 0 && lastRow < 0 && curY == 0 && curX == 0 {
+	if len(sbRows) == 0 && lastRow < 0 && curY == 0 && curX == 0 && !customScroll {
 		if modes.Len() == 0 {
 			return nil, nil
 		}
@@ -894,7 +993,7 @@ func (s *shadowScreen) AttachTwoPhaseSnapshotLimit(maxBytes int) (viewport, full
 		wrapped.WriteString("\x1b[?2026l")
 		return nil, wrapped.Bytes()
 	}
-	full = s.renderMainFrameLocked(false, sbRows, rows, endRow, curX, curY, width, viewportBytes, modes.Bytes())
+	full = s.renderMainFrameLocked(false, sbRows, rows, endRow, curX, curY, width, viewportBytes, modes.Bytes(), customScroll, scrollTop, scrollBottom)
 	sbBytes := 0
 	for _, line := range sbRows {
 		sbBytes += len(line.Text) + 5
@@ -921,7 +1020,7 @@ func (s *shadowScreen) AttachTwoPhaseSnapshotLimit(maxBytes int) (viewport, full
 		}
 		phase1Sb = sbRows[start:]
 	}
-	viewport = s.renderMainFrameLocked(false, phase1Sb, rows, endRow, curX, curY, width, viewportBytes, modes.Bytes())
+	viewport = s.renderMainFrameLocked(false, phase1Sb, rows, endRow, curX, curY, width, viewportBytes, modes.Bytes(), customScroll, scrollTop, scrollBottom)
 	return viewport, full
 }
 
@@ -998,8 +1097,17 @@ func (s *shadowScreen) renderDeltaLocked(sinceSbSeq uint64, maxBytes int) ([]byt
 	}
 	var modes bytes.Buffer
 	s.writeModesLocked(&modes)
+	scrollTop, scrollBottom := s.e.ScrollRegion()
+	customScroll := height > 1 && (scrollTop > 0 || scrollBottom < height-1)
 	endRow := max(lastRow, curY)
-	const frameOverhead = 96
+	// When total prior scrollback is shorter than one screen and the current
+	// viewport is partially empty, prior scrollback lines may still reside in
+	// the client's visible viewport rather than native scrollback; fall back to
+	// a small full snapshot so \x1b[H never overwrites them.
+	if sinceSbSeq > 0 && sinceSbSeq < uint64(height) && endRow+1 < height {
+		return nil, false
+	}
+	const frameOverhead = 192
 	fullViewportBytes := 0
 	for y := 0; y < height; y++ {
 		fullViewportBytes += len(rows[y].Text) + 5
@@ -1020,7 +1128,7 @@ func (s *shadowScreen) renderDeltaLocked(sinceSbSeq uint64, maxBytes int) ([]byt
 	// existing native scrollback buffer stays completely intact.
 	b.WriteString("\x1b[?2026h\x1b]8;;\x1b\\\x1b[?7h\x1b[4l\x1b[?6l\x1b[?25l\x1b[0m\x1b[r\x1b[H")
 	emitEnd := endRow
-	if len(newSbRows) > 0 {
+	if len(newSbRows) > 0 || customScroll {
 		// Emit all height viewport rows after newSbRows so the terminal scrolls
 		// up by exactly len(newSbRows), pushing newSbRows into native scrollback
 		// right behind the previously rendered history.
@@ -1028,29 +1136,34 @@ func (s *shadowScreen) renderDeltaLocked(sinceSbSeq uint64, maxBytes int) ([]byt
 	}
 	emitted := false
 	prevJoined := false
-	logicalWidth := 0
+	curCol := 0
 	for i, line := range newSbRows {
 		if emitted && !prevJoined {
 			b.WriteString("\r\n")
 		}
 		b.WriteString(line.Text)
-		logicalWidth += line.Width
 		joinedToNext := false
+		nextFirstW := 0
 		if line.Wrapped {
 			if i+1 < len(newSbRows) {
 				next := newSbRows[i+1]
 				if next.Text != "" && (line.Width >= width || line.Width+next.FirstWidth > width) {
 					joinedToNext = true
+					nextFirstW = next.FirstWidth
 				}
 			} else if rows[0].Text != "" && (line.Width >= width || line.Width+rows[0].FirstWidth > width) {
 				joinedToNext = true
+				nextFirstW = rows[0].FirstWidth
 			}
 		}
-		if !joinedToNext {
-			if width <= 0 || logicalWidth == 0 || logicalWidth%width != 0 {
+		if joinedToNext {
+			curCol = nextWrappedCol(curCol, line.Width, nextFirstW, width)
+		} else {
+			finalCol := curCol + line.Width
+			if width <= 0 || finalCol == 0 || finalCol%width != 0 {
 				b.WriteString("\x1b[K")
 			}
-			logicalWidth = 0
+			curCol = 0
 		}
 		prevJoined = joinedToNext
 		emitted = true
@@ -1061,18 +1174,22 @@ func (s *shadowScreen) renderDeltaLocked(sinceSbSeq uint64, maxBytes int) ([]byt
 		}
 		row := rows[y]
 		b.WriteString(row.Text)
-		logicalWidth += row.Width
 		joinedToNext := false
+		nextFirstW := 0
 		if y < emitEnd && row.Wrapped && rows[y+1].Text != "" {
 			if row.Width >= width || row.Width+rows[y+1].FirstWidth > width {
 				joinedToNext = true
+				nextFirstW = rows[y+1].FirstWidth
 			}
 		}
-		if !joinedToNext {
-			if width <= 0 || logicalWidth == 0 || logicalWidth%width != 0 {
+		if joinedToNext {
+			curCol = nextWrappedCol(curCol, row.Width, nextFirstW, width)
+		} else {
+			finalCol := curCol + row.Width
+			if width <= 0 || finalCol == 0 || finalCol%width != 0 {
 				b.WriteString("\x1b[K")
 			}
-			logicalWidth = 0
+			curCol = 0
 		}
 		prevJoined = joinedToNext
 		emitted = true
@@ -1080,7 +1197,16 @@ func (s *shadowScreen) renderDeltaLocked(sinceSbSeq uint64, maxBytes int) ([]byt
 	if len(newSbRows) == 0 && emitEnd < height-1 {
 		fmt.Fprintf(&b, "\x1b[%d;1H\x1b[J", emitEnd+2)
 	}
-	fmt.Fprintf(&b, "\x1b[%d;%dH", curY+1, curX+1)
+	if customScroll {
+		fmt.Fprintf(&b, "\x1b[%d;%dr", scrollTop+1, scrollBottom+1)
+	}
+	if s.mainOriginMode {
+		b.WriteString("\x1b[?6h")
+		relY := clampInt(curY-scrollTop, 0, max(0, scrollBottom-scrollTop))
+		fmt.Fprintf(&b, "\x1b[%d;%dH", relY+1, curX+1)
+	} else {
+		fmt.Fprintf(&b, "\x1b[%d;%dH", curY+1, curX+1)
+	}
 	b.Write(modes.Bytes())
 	b.WriteString("\x1b[?2026l")
 	return b.Bytes(), true
@@ -1118,7 +1244,9 @@ func (s *shadowScreen) renderLocked(fullReset bool, maxBytes int) []byte {
 		for y := 0; y < height; y++ {
 			rows[y] = s.e.RenderAltRow(y)
 		}
-		b.WriteString("\x1b[?2026h\x1b]8;;\x1b\\\x1b[?7h\x1b[4l\x1b[?6l\x1b[?1049h\x1b[?25l\x1b[0m\x1b[r\x1b[H\x1b[2J")
+		// Enter alt screen (?1049h -> DECSC) BEFORE ?6l/?7h/4l so the saved
+		// main-screen cursor and modes stay untouched for delta resume after detach.
+		b.WriteString("\x1b[?2026h\x1b[?1049h\x1b]8;;\x1b\\\x1b[?7h\x1b[4l\x1b[?6l\x1b[?25l\x1b[0m\x1b[r\x1b[H\x1b[2J")
 		prevJoined := false
 		for y := 0; y < height; y++ {
 			row := rows[y]
@@ -1137,7 +1265,20 @@ func (s *shadowScreen) renderLocked(fullReset bool, maxBytes int) []byte {
 			}
 			prevJoined = joinedToNext
 		}
-		fmt.Fprintf(&b, "\x1b[%d;%dH", curY+1, curX+1)
+		scrollTop, scrollBottom := s.e.ScrollRegion()
+		if height > 1 && (scrollTop > 0 || scrollBottom < height-1) {
+			fmt.Fprintf(&b, "\x1b[%d;%dr", scrollTop+1, scrollBottom+1)
+		}
+		if s.altOriginMode {
+			b.WriteString("\x1b[?6h")
+			relY := clampInt(curY-scrollTop, 0, max(0, scrollBottom-scrollTop))
+			fmt.Fprintf(&b, "\x1b[%d;%dH", relY+1, curX+1)
+		} else {
+			fmt.Fprintf(&b, "\x1b[%d;%dH", curY+1, curX+1)
+		}
+		if fullReset {
+			b.WriteString(resyncModeReset)
+		}
 		s.writeModesLocked(&b)
 		b.WriteString("\x1b[?2026l")
 		return b.Bytes()
@@ -1158,15 +1299,20 @@ func (s *shadowScreen) renderLocked(fullReset bool, maxBytes int) []byte {
 	// terminals reflow history cleanly when widened or narrowed.
 	var modes bytes.Buffer
 	s.writeModesLocked(&modes)
+	scrollTop, scrollBottom := s.e.ScrollRegion()
+	customScroll := height > 1 && (scrollTop > 0 || scrollBottom < height-1)
 	endRow := max(lastRow, curY)
+	if customScroll {
+		endRow = height - 1
+	}
 	viewportBytes := 0
 	for y := 0; y <= endRow; y++ {
 		viewportBytes += len(rows[y].Text) + 5
 	}
-	const frameOverhead = 64
+	const frameOverhead = 192
 	scrollbackBudget := max(0, maxBytes-viewportBytes-modes.Len()-frameOverhead)
 	sbRows := s.scrollback.tail(scrollbackBudget)
-	if !fullReset && len(sbRows) == 0 && lastRow < 0 && curY == 0 && curX == 0 {
+	if !fullReset && len(sbRows) == 0 && lastRow < 0 && curY == 0 && curX == 0 && !customScroll {
 		if modes.Len() == 0 {
 			return nil
 		}
@@ -1176,12 +1322,12 @@ func (s *shadowScreen) renderLocked(fullReset bool, maxBytes int) []byte {
 		wrapped.WriteString("\x1b[?2026l")
 		return wrapped.Bytes()
 	}
-	return s.renderMainFrameLocked(fullReset, sbRows, rows, endRow, curX, curY, width, viewportBytes, modes.Bytes())
+	return s.renderMainFrameLocked(fullReset, sbRows, rows, endRow, curX, curY, width, viewportBytes, modes.Bytes(), customScroll, scrollTop, scrollBottom)
 }
 
-func (s *shadowScreen) renderMainFrameLocked(fullReset bool, sbRows []vtscreen.ScrollbackLine, rows []vtscreen.RenderedRow, endRow, curX, curY, width, viewportBytes int, modes []byte) []byte {
+func (s *shadowScreen) renderMainFrameLocked(fullReset bool, sbRows []vtscreen.ScrollbackLine, rows []vtscreen.RenderedRow, endRow, curX, curY, width, viewportBytes int, modes []byte, customScroll bool, scrollTop, scrollBottom int) []byte {
 	var b bytes.Buffer
-	const frameOverhead = 64
+	const frameOverhead = 192
 	est := viewportBytes + len(modes) + frameOverhead
 	for _, line := range sbRows {
 		est += len(line.Text) + 5
@@ -1200,26 +1346,35 @@ func (s *shadowScreen) renderMainFrameLocked(fullReset bool, sbRows []vtscreen.S
 	}
 	emitted := false
 	prevJoined := false
-	logicalWidth := 0
+	curCol := 0
 	for i, line := range sbRows {
 		if emitted && !prevJoined {
 			b.WriteString("\r\n")
 		}
 		b.WriteString(line.Text)
-		logicalWidth += line.Width
 		joinedToNext := false
+		nextFirstW := 0
 		if line.Wrapped {
+			sameWidth := line.WrapWidth > 0 && line.WrapWidth == width
 			if i+1 < len(sbRows) {
-				joinedToNext = sbRows[i+1].Text != ""
-			} else {
-				joinedToNext = rows[0].Text != "" && curY > row0RunEnd
+				next := sbRows[i+1]
+				if next.Text != "" && (!sameWidth || line.Width >= width || line.Width+next.FirstWidth > width) {
+					joinedToNext = true
+					nextFirstW = next.FirstWidth
+				}
+			} else if rows[0].Text != "" && curY > row0RunEnd && (!sameWidth || line.Width >= width || line.Width+rows[0].FirstWidth > width) {
+				joinedToNext = true
+				nextFirstW = rows[0].FirstWidth
 			}
 		}
-		if !joinedToNext {
-			if width <= 0 || logicalWidth == 0 || logicalWidth%width != 0 {
+		if joinedToNext {
+			curCol = nextWrappedCol(curCol, line.Width, nextFirstW, width)
+		} else {
+			finalCol := curCol + line.Width
+			if width <= 0 || finalCol == 0 || finalCol%width != 0 {
 				b.WriteString("\x1b[K")
 			}
-			logicalWidth = 0
+			curCol = 0
 		}
 		prevJoined = joinedToNext
 		emitted = true
@@ -1230,29 +1385,78 @@ func (s *shadowScreen) renderMainFrameLocked(fullReset bool, sbRows []vtscreen.S
 		}
 		row := rows[y]
 		b.WriteString(row.Text)
-		logicalWidth += row.Width
 		joinedToNext := false
+		nextFirstW := 0
 		if y < endRow && row.Wrapped && rows[y+1].Text != "" {
 			if row.Width >= width || row.Width+rows[y+1].FirstWidth > width {
 				joinedToNext = true
+				nextFirstW = rows[y+1].FirstWidth
 			}
 		}
-		if !joinedToNext {
-			if width <= 0 || logicalWidth == 0 || logicalWidth%width != 0 {
+		if joinedToNext {
+			curCol = nextWrappedCol(curCol, row.Width, nextFirstW, width)
+		} else {
+			finalCol := curCol + row.Width
+			if width <= 0 || finalCol == 0 || finalCol%width != 0 {
 				b.WriteString("\x1b[K")
 			}
-			logicalWidth = 0
+			curCol = 0
 		}
 		prevJoined = joinedToNext
 		emitted = true
 	}
-	if curY < endRow {
-		fmt.Fprintf(&b, "\x1b[%dA", endRow-curY)
+	if customScroll {
+		fmt.Fprintf(&b, "\x1b[%d;%dr", scrollTop+1, scrollBottom+1)
+		if s.mainOriginMode {
+			b.WriteString("\x1b[?6h")
+			relY := clampInt(curY-scrollTop, 0, max(0, scrollBottom-scrollTop))
+			fmt.Fprintf(&b, "\x1b[%d;%dH", relY+1, curX+1)
+		} else {
+			fmt.Fprintf(&b, "\x1b[%d;%dH", curY+1, curX+1)
+		}
+	} else {
+		if s.mainOriginMode && fullReset {
+			b.WriteString("\x1b[?6h")
+		}
+		if curY < endRow {
+			fmt.Fprintf(&b, "\x1b[%dA", endRow-curY)
+		}
+		fmt.Fprintf(&b, "\x1b[%dG", curX+1)
 	}
-	fmt.Fprintf(&b, "\x1b[%dG", curX+1)
+	if fullReset {
+		b.WriteString(resyncModeReset)
+	}
 	b.Write(modes)
 	b.WriteString("\x1b[?2026l")
 	return b.Bytes()
+}
+
+func nextWrappedCol(curCol, rowWidth, nextFirstW, termWidth int) int {
+	if termWidth <= 0 {
+		return curCol + rowWidth
+	}
+	end := curCol + rowWidth
+	if end >= termWidth {
+		rem := end % termWidth
+		if rem == 0 || (nextFirstW > 0 && rem+nextFirstW > termWidth) {
+			return 0
+		}
+		return rem
+	}
+	if nextFirstW > 0 && end+nextFirstW > termWidth {
+		return 0
+	}
+	return end
+}
+
+func clampInt(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
 }
 
 func (s *shadowScreen) writeModesLocked(b *bytes.Buffer) {

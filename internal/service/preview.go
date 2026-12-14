@@ -65,6 +65,7 @@ func (m *Manager) subscribeLegacyPreview(ctx context.Context, r task.Record, max
 	session, err := ipc.ConnectAttachmentWithOptions(ctx, m.Store.Root(), *r.Runtime, &dummySize, protocol.AttachReadOnly, ipc.AttachRequest{
 		BurstLimitBytes:  64 * 1024,
 		ReplayLimitBytes: 64 * 1024,
+		Preview:          true,
 	})
 	if err != nil {
 		var remote *ipc.RemoteError
@@ -142,7 +143,7 @@ func (m *Manager) subscribeLegacyPreview(ctx context.Context, r task.Record, max
 			publishLatest(out, msg)
 		}
 
-		const coalesce = 33 * time.Millisecond
+		const coalesce = 100 * time.Millisecond
 		var timer *time.Timer
 		var timerC <-chan time.Time
 		defer func() {

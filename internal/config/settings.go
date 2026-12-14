@@ -338,9 +338,9 @@ func With(s Settings, key, value string) (Settings, error) {
 		} else {
 			s.Theme = value
 		}
-	case "color-mode":
+	case "color-mode", "color_mode":
 		s.ColorMode = value
-	case "refresh":
+	case "refresh", "refresh_seconds":
 		switch value {
 		case "1":
 			s.RefreshSeconds = 1
@@ -351,7 +351,7 @@ func With(s Settings, key, value string) (Settings, error) {
 		default:
 			return s, errors.New("refresh must be 1, 2 or 5")
 		}
-	case "resources":
+	case "resources", "show_resources":
 		switch value {
 		case "on", "true":
 			s.ShowResources = true
@@ -360,7 +360,7 @@ func With(s Settings, key, value string) (Settings, error) {
 		default:
 			return s, errors.New("resources must be on or off")
 		}
-	case "preview":
+	case "preview", "show_preview":
 		switch value {
 		case "on", "true":
 			s.ShowPreview = true
@@ -369,7 +369,7 @@ func With(s Settings, key, value string) (Settings, error) {
 		default:
 			return s, errors.New("preview must be on or off")
 		}
-	case "tmux":
+	case "tmux", "show_tmux":
 		switch value {
 		case "on", "true":
 			s.ShowTmux = true
@@ -387,15 +387,15 @@ func With(s Settings, key, value string) (Settings, error) {
 		default:
 			return s, errors.New("mouse must be on or off")
 		}
-	case "default-tab":
+	case "default-tab", "default_tab":
 		s.DefaultTab = value
-	case "switch-limit":
+	case "switch-limit", "switch_limit_kb":
 		kb, err := ParseSwitchLimitKB(value)
 		if err != nil {
 			return s, err
 		}
 		s.SwitchLimitKB = kb
-	case "burst-limit":
+	case "burst-limit", "burst_limit_kb":
 		kb, err := ParseBurstLimitKB(value)
 		if err != nil {
 			return s, err

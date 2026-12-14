@@ -2,6 +2,7 @@ package cli
 
 import (
 	"errors"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -67,5 +68,27 @@ func TestNormalizeScreenTextStripsANSIAndTrailingBlanks(t *testing.T) {
 	got := normalizeScreenText([]string{"\x1b[32mhello\x1b[0m   ", "world\t", "   ", ""})
 	if got != "hello\nworld" {
 		t.Fatalf("got %q, want %q", got, "hello\nworld")
+	}
+}
+
+func TestCreateRejectsMissingWorkingDirAndMalformedNames(t *testing.T) {
+	m, err := service.New(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	// #12: missing working directory must fail up front without creating a Failed task.
+	if _, _, err := m.CreateWindowWithPolicy(ctx, "nocwd", "", []string{"/bin/sh"}, "/nonexistent-tdock-dir-xyz", task.Size{Rows: 24, Cols: 80}, false, service.IfExistsCreate); service.ErrorCode(err) != service.CodeInvalidRequest {
+		t.Fatalf("expected invalid_request for missing dir, got %v", err)
+	}
+	records, err := m.Store.List(ctx)
+	if err != nil || len(records) != 0 {
+		t.Fatalf("missing dir must not leave a Failed task in catalog: len=%d err=%v", len(records), err)
+	}
+	// #10: reject malformed slash/traversal names.
+	for _, bad := range []string{"/", "/a", "a//b", "../x", "../../x", "a/../b", "..", "."} {
+		if _, _, err := m.CreateWindowWithPolicy(ctx, bad, "", []string{"/bin/sh"}, t.TempDir(), task.Size{Rows: 24, Cols: 80}, false, service.IfExistsCreate); service.ErrorCode(err) != service.CodeInvalidRequest {
+			t.Fatalf("expected invalid_request for malformed name %q, got %v", bad, err)
+		}
 	}
 }

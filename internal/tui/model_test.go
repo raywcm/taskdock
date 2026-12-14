@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"image/color"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -380,12 +381,17 @@ func TestUnreachableRunningSessionCanBeStoppedWithConfirmation(t *testing.T) {
 	m := readyModel(t)
 	m.tasks[0].Health = "unreachable"
 	id := m.tasks[0].Spec.ID
-	for _, key := range []rune{tea.KeyDelete, tea.KeyBackspace, 'x'} {
+	for _, key := range []rune{tea.KeyDelete, 'x'} {
 		got, cmd := press(m, key)
 		noAction(t, cmd)
 		if got.mode != "" || got.message != m.locale().Text("stop_before_delete") {
 			t.Fatal("offered deletion for a running session")
 		}
+	}
+	gotBS, cmdBS := press(m, tea.KeyBackspace)
+	noAction(t, cmdBS)
+	if gotBS.mode != "" || gotBS.message != "" {
+		t.Fatalf("backspace must be a no-op in session list, got mode=%q msg=%q", gotBS.mode, gotBS.message)
 	}
 	m, cmd := press(m, 's')
 	noAction(t, cmd)
@@ -541,7 +547,7 @@ func TestConventionalKeysAndLegacyAliases(t *testing.T) {
 			t.Fatal("Esc did not cancel rename")
 		}
 	}
-	for _, key := range []rune{tea.KeyDelete, tea.KeyBackspace, 'x'} {
+	for _, key := range []rune{tea.KeyDelete, 'x'} {
 		m := readyModel(t)
 		m, _ = press(m, key)
 		if m.mode == "delete" {
@@ -2025,5 +2031,96 @@ func TestGroupHeaderBlocksAttachAndRendersHorizontalPreview(t *testing.T) {
 	tView := ansi.Strip(m.View().Content)
 	if !strings.Contains(tView, "window 0 output") || !strings.Contains(tView, "window 1 output") || !strings.Contains(tView, "[0:agy] 模型推理调优") {
 		t.Fatalf("expected horizontal tmux group preview with prefixed agent title while selected:\n%s", tView)
+	}
+}
+
+func TestShiftMoveReordersGroupsAcrossTopLevelSlots(t *testing.T) {
+	now := time.Now().UTC()
+	mk := func(id, name string) task.Record {
+		return task.Record{
+			Spec:    task.Spec{ID: task.ID(id), Name: name, Command: []string{"zsh"}, Dir: "/tmp", CreatedAt: now},
+			Runtime: &task.Runtime{TaskID: task.ID(id), State: task.Running, StartedAt: &now, LastOutputAt: &now},
+		}
+	}
+	g1a := mk("g1a00001", "alpha/a")
+	g1b := mk("g1b00002", "alpha/b")
+	solo := mk("solo0003", "solo")
+	g2a := mk("g2a00004", "beta/x")
+
+	settings := config.Defaults()
+	settings.ShowPreview = false
+	f := &fakeBackend{settings: settings, records: []task.Record{g1a, g1b, solo, g2a}}
+	m := newModel(context.Background(), f, nil, Options{
+		State: State{
+			Tasks:     f.records,
+			Collapsed: map[task.ID]bool{"group:beta": true},
+			Width:     100,
+			Height:    30,
+		},
+	})
+	m.spinnerActive = true
+	m.cursors[tabRunning] = 0 // group:alpha header (expanded)
+
+	// Shift+Up at top slot is a no-op.
+	next, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyUp, Mod: tea.ModShift})
+	m = next.(model)
+	if cmd != nil || m.moveInFlight {
+		t.Fatal("Shift+Up on first group should be a no-op")
+	}
+
+	// Shift+Down moves entire alpha group past solo while keeping cursor on group:alpha.
+	next, cmd = m.Update(tea.KeyPressMsg{Code: tea.KeyDown, Mod: tea.ModShift})
+	m = next.(model)
+	if cmd == nil {
+		t.Fatal("Shift+Down on group header should schedule SaveOrder")
+	}
+	cur, ok := m.currentEntry()
+	if !ok || cur.id != "group:alpha" {
+		t.Fatalf("cursor did not follow moved group: got %+v", cur)
+	}
+	want1 := []task.ID{solo.Spec.ID, g1a.Spec.ID, g1b.Spec.ID, g2a.Spec.ID}
+	if !slices.Equal(m.taskIDs(), want1) {
+		t.Fatalf("after 1st Shift+Down order = %v, want %v", m.taskIDs(), want1)
+	}
+
+	// Second Shift+Down moves alpha group past collapsed beta group.
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyDown, Mod: tea.ModShift})
+	m = next.(model)
+	cur, ok = m.currentEntry()
+	if !ok || cur.id != "group:alpha" {
+		t.Fatalf("cursor did not follow group past second group: got %+v", cur)
+	}
+	want2 := []task.ID{solo.Spec.ID, g2a.Spec.ID, g1a.Spec.ID, g1b.Spec.ID}
+	if !slices.Equal(m.taskIDs(), want2) {
+		t.Fatalf("after 2nd Shift+Down order = %v, want %v", m.taskIDs(), want2)
+	}
+
+	// Shift+Up on collapsed group:beta moves beta to the very top.
+	for i, e := range m.sessionEntries() {
+		if e.id == "group:beta" {
+			m.cursors[tabRunning] = i
+			break
+		}
+	}
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyUp, Mod: tea.ModShift})
+	m = next.(model)
+	cur, ok = m.currentEntry()
+	if !ok || cur.id != "group:beta" {
+		t.Fatalf("cursor did not follow collapsed group moving up: got %+v", cur)
+	}
+	want3 := []task.ID{g2a.Spec.ID, solo.Spec.ID, g1a.Spec.ID, g1b.Spec.ID}
+	if !slices.Equal(m.taskIDs(), want3) {
+		t.Fatalf("after Shift+Up on beta order = %v, want %v", m.taskIDs(), want3)
+	}
+
+	// Flush pending SaveOrder and confirm persisted IDs match.
+	next, cmd2 := m.Update(cmd())
+	m = next.(model)
+	if cmd2 != nil {
+		next, _ = m.Update(cmd2())
+		m = next.(model)
+	}
+	if !slices.Equal(f.savedOrder, want3) {
+		t.Fatalf("persisted order = %v, want %v", f.savedOrder, want3)
 	}
 }

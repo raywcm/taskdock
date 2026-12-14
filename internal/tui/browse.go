@@ -47,15 +47,13 @@ type previewFrame struct {
 }
 
 type groupPreviewMsg struct {
-	id    task.ID
-	frame protocol.PreviewMessage
+	frames map[task.ID]protocol.PreviewMessage
 }
 
 type groupPreviewFrame struct {
-	gen   uint64
-	id    task.ID
-	frame protocol.PreviewMessage
-	ok    bool
+	gen    uint64
+	frames map[task.ID]protocol.PreviewMessage
+	ok     bool
 }
 
 // previewVisible reports whether the Sessions tab should display the lower
@@ -156,7 +154,7 @@ func waitGroupPreview(gen uint64, ch <-chan groupPreviewMsg) tea.Cmd {
 	}
 	return func() tea.Msg {
 		msg, ok := <-ch
-		return groupPreviewFrame{gen: gen, id: msg.id, frame: msg.frame, ok: ok}
+		return groupPreviewFrame{gen: gen, frames: msg.frames, ok: ok}
 	}
 }
 
@@ -173,9 +171,14 @@ func (m *model) beginGroupPreviewStream(members []sessionEntry, rows int) tea.Cm
 	gen := m.previewGen
 	catalog := m.catalog
 	limit := min(len(members), maxGroupPreviewSubs)
-	out := make(chan groupPreviewMsg, max(8, limit*2))
+	out := make(chan groupPreviewMsg, 1)
 	m.previewGroupCh = out
 
+	type memberUpdate struct {
+		id    task.ID
+		frame protocol.PreviewMessage
+	}
+	updates := make(chan memberUpdate, max(8, limit*2))
 	var wg sync.WaitGroup
 	for i := 0; i < limit; i++ {
 		r := members[i].record
@@ -206,7 +209,7 @@ func (m *model) beginGroupPreviewStream(members []sessionEntry, rows int) tea.Cm
 						return
 					}
 					select {
-					case out <- groupPreviewMsg{id: rec.Spec.ID, frame: frame}:
+					case updates <- memberUpdate{id: rec.Spec.ID, frame: frame}:
 					case <-pctx.Done():
 						return
 					}
@@ -216,7 +219,67 @@ func (m *model) beginGroupPreviewStream(members []sessionEntry, rows int) tea.Cm
 	}
 	go func() {
 		wg.Wait()
-		close(out)
+		close(updates)
+	}()
+	// Coalesce multi-member frames into a single periodic batch (~8 FPS) so up
+	// to 8 busy sessions never drive 240 Bubble Tea Update cycles/sec over SSH.
+	go func() {
+		defer close(out)
+		const batchWindow = 120 * time.Millisecond
+		pending := make(map[task.ID]protocol.PreviewMessage, limit)
+		var timer *time.Timer
+		var timerC <-chan time.Time
+		defer func() {
+			if timer != nil {
+				timer.Stop()
+			}
+		}()
+		flush := func() bool {
+			if len(pending) == 0 {
+				return true
+			}
+			batch := pending
+			pending = make(map[task.ID]protocol.PreviewMessage, limit)
+			select {
+			case out <- groupPreviewMsg{frames: batch}:
+				return true
+			case <-pctx.Done():
+				return false
+			}
+		}
+		firstSent := false
+		for {
+			select {
+			case <-pctx.Done():
+				return
+			case u, ok := <-updates:
+				if !ok {
+					_ = flush()
+					return
+				}
+				pending[u.id] = u.frame
+				if !firstSent {
+					firstSent = true
+					if !flush() {
+						return
+					}
+					continue
+				}
+				if timerC == nil {
+					if timer == nil {
+						timer = time.NewTimer(batchWindow)
+					} else {
+						timer.Reset(batchWindow)
+					}
+					timerC = timer.C
+				}
+			case <-timerC:
+				timerC = nil
+				if !flush() {
+					return
+				}
+			}
+		}
 	}()
 	return waitGroupPreview(gen, out)
 }
@@ -262,9 +325,10 @@ func (m *model) reconcilePreview(prev model) tea.Cmd {
 			return nil
 		}
 		sig := groupMemberSignature(members)
-		if m.previewID == e.id && m.previewGroupSig == sig && m.previewCancel != nil {
+		if m.previewID == e.id && m.previewGroupSig == sig && (m.previewCancel != nil || m.previewPending) {
 			return nil
 		}
+		debounce := prev.tab == tabRunning && prev.previewID != "" && prev.previewID != e.id
 		if m.previewCancel != nil {
 			m.previewCancel()
 			m.previewCancel = nil
@@ -277,11 +341,19 @@ func (m *model) reconcilePreview(prev model) tea.Cmd {
 		}
 		m.previewID = e.id
 		m.previewGroupSig = sig
-		m.previewRows = previewHistoryLines
+		tileRows := max(12, min(40, previewContent))
+		m.previewRows = tileRows
 		m.previewErr = nil
-		m.previewPending = false
 		m.previewLoading = false
-		return m.beginGroupPreviewStream(members, 40)
+		if debounce {
+			m.previewPending = true
+			gen, id, rows := m.previewGen, e.id, tileRows
+			return tea.Tick(previewSwitchDebounce, func(time.Time) tea.Msg {
+				return previewDebounce{gen: gen, id: id, rows: rows}
+			})
+		}
+		m.previewPending = false
+		return m.beginGroupPreviewStream(members, tileRows)
 	}
 	r := e.record
 	if !active(r) || r.Runtime == nil {

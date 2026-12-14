@@ -687,3 +687,191 @@ func TestHubSplitReplayAndBurstLimitsWithOnDemandExpand(t *testing.T) {
 	}
 	h.Close()
 }
+
+func TestSustainedBurstStaysCoalescedWithCompactProgressAndReplayCappedSettle(t *testing.T) {
+	var h Hub
+	var resyncLimits []int
+	var last string
+	h.SetShadow(
+		func(p []byte) { last = string(p) },
+		func(int) []byte { return []byte("ATTACH") },
+		func(limit int) []byte {
+			resyncLimits = append(resyncLimits, limit)
+			payload := bytes.Repeat([]byte("S"), min(limit, 16*1024))
+			if limit > 16*1024 {
+				payload = bytes.Repeat([]byte("S"), limit)
+			}
+			tag := []byte("RESYNC:" + last)
+			if len(payload) > len(tag) {
+				copy(payload[len(payload)-len(tag):], tag)
+			}
+			return payload
+		},
+	)
+	sub, err := h.AttachModeWithOptions(protocol.AttachShared, true, AttachOptions{
+		Snapshot:         true,
+		BurstLimitBytes:  512 * 1024,
+		ReplayLimitBytes: 64 * 1024,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = sub.TakeOutput() // consume ATTACH
+
+	// Continuously flood >4 MiB over ~850ms (>2x burstCoalesceMax) while draining
+	// immediately like a fast sshd TCP buffer.
+	chunk := bytes.Repeat([]byte("F"), OutputChunkSize)
+	totalDrained := 0
+	stopAt := time.Now().Add(850 * time.Millisecond)
+	for time.Now().Before(stopAt) {
+		for range 4 { // 128 KiB per 20ms (~6.4 MiB/s)
+			h.Publish(chunk)
+			for d := sub.TakeOutput(); len(d) > 0; d = sub.TakeOutput() {
+				totalDrained += len(d)
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	h.Publish([]byte("FLOOD-DONE"))
+	for d := sub.TakeOutput(); len(d) > 0; d = sub.TakeOutput() {
+		totalDrained += len(d)
+	}
+
+	// Wait for the settle resync snapshot after the burst ends.
+	var lastChunk []byte
+	deadline := time.After(time.Second)
+	for !bytes.Contains(lastChunk, []byte("FLOOD-DONE")) {
+		select {
+		case <-sub.OutputReady:
+			for d := sub.TakeOutput(); len(d) > 0; d = sub.TakeOutput() {
+				totalDrained += len(d)
+				lastChunk = append(lastChunk, d...)
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for settled resync; limits=%v drained=%d", resyncLimits, totalDrained)
+		}
+	}
+
+	// Must have emitted at least one compact mid-burst progress frame (16 KiB)
+	// and finished with a replay-capped settled snapshot (64 KiB), NEVER 512 KiB.
+	if len(resyncLimits) < 2 {
+		t.Fatalf("expected mid-burst progress tick + settled resync, got limits=%v", resyncLimits)
+	}
+	if resyncLimits[0] != minReplayLimitBytes {
+		t.Fatalf("expected compact 16 KiB mid-burst progress limit, got %v", resyncLimits)
+	}
+	if resyncLimits[len(resyncLimits)-1] != 64*1024 {
+		t.Fatalf("expected final settled resync to use 64 KiB replayLimit, got %v", resyncLimits)
+	}
+	// Total bytes over the entire >4 MiB sustained flood must stay near the
+	// single initial 512 KiB window + tiny progress frames + 64 KiB settle (< 700 KiB),
+	// never re-leaking 512 KiB raw + 512 KiB resync every 350ms.
+	if totalDrained > 700*1024 {
+		t.Fatalf("sustained burst leaked too much wire traffic: %d bytes (limits=%v)", totalDrained, resyncLimits)
+	}
+	h.Close()
+}
+
+func TestMultiChunkSnapshotNeverTearsMidFrame(t *testing.T) {
+	var h Hub
+	snapPayload := append([]byte("\x1b[?2026h"), bytes.Repeat([]byte("A"), 60*1024)...)
+	snapPayload = append(snapPayload, "\x1b[?2026l"...)
+	h.SetShadow(
+		func([]byte) {},
+		func(int) []byte { return snapPayload },
+		func(int) []byte { return snapPayload },
+	)
+	sub, err := h.AttachModeWithOptions(protocol.AttachShared, true, AttachOptions{
+		Snapshot:         true,
+		BurstLimitBytes:  64 * 1024,
+		ReplayLimitBytes: 64 * 1024,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Pop chunk 1 (32 KiB) of the 60 KiB attach snapshot; chunk 2 is still queued.
+	chunk1 := sub.TakeOutput()
+	if len(chunk1) != OutputChunkSize || !bytes.HasPrefix(chunk1, []byte("\x1b[?2026h")) {
+		t.Fatalf("unexpected chunk 1 len=%d", len(chunk1))
+	}
+	// Trigger a burst >64 KiB before chunk 2 is popped: chunk 2 MUST NOT be dropped!
+	for range 4 {
+		h.Publish(bytes.Repeat([]byte("B"), OutputChunkSize))
+	}
+	chunk2 := sub.TakeOutput()
+	if !bytes.HasSuffix(chunk2, []byte("\x1b[?2026l")) {
+		t.Fatalf("chunk 2 of active snapshot was torn mid-frame: len=%d", len(chunk2))
+	}
+	h.Close()
+}
+
+func TestExpandHistoryBoundedAndSinglePending(t *testing.T) {
+	var h Hub
+	bigSnap := bytes.Repeat([]byte("E"), 512*1024)
+	h.SetShadow(
+		func([]byte) {},
+		func(int) []byte { return []byte("INIT") },
+		func(int) []byte { return bigSnap },
+	)
+	sub, err := h.AttachModeWithOptions(protocol.AttachShared, true, AttachOptions{
+		Snapshot:         true,
+		BurstLimitBytes:  512 * 1024,
+		ReplayLimitBytes: 64 * 1024,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = sub.TakeOutput()
+	if !h.ExpandHistory(sub, 512*1024) {
+		t.Fatal("first ExpandHistory should succeed")
+	}
+	// Second ExpandHistory while first is still queued must be rejected instead of growing unboundedly.
+	if h.ExpandHistory(sub, 512*1024) {
+		t.Fatal("concurrent duplicate ExpandHistory must be rejected while previous expand is pending")
+	}
+	h.Close()
+}
+
+func TestResyncNotifiesHealthyPeersOfNewDeltaEpoch(t *testing.T) {
+	var h Hub
+	h.SetShadow(
+		func([]byte) {},
+		func(int) []byte { return []byte("SNAP") },
+		func(int) []byte { return []byte("RESYNC") },
+	)
+	healthy, err := h.AttachModeWithOptions(protocol.AttachShared, true, AttachOptions{
+		Snapshot:        true,
+		BurstLimitBytes: 2 * 1024 * 1024,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	slow, err := h.AttachModeWithOptions(protocol.AttachShared, true, AttachOptions{
+		Snapshot:        true,
+		BurstLimitBytes: 64 * 1024,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Drain initial notices.
+	for len(healthy.Notices) > 0 {
+		<-healthy.Notices
+	}
+	for range 4 {
+		h.Publish(bytes.Repeat([]byte("X"), OutputChunkSize))
+		for len(healthy.TakeOutput()) > 0 {
+		}
+	}
+	_ = slow.TakeOutput() // triggers resync -> deltaEpoch++ + notifyRoles()
+	var gotEpoch uint64
+	for len(healthy.Notices) > 0 {
+		n := <-healthy.Notices
+		if n.DeltaEpoch > gotEpoch {
+			gotEpoch = n.DeltaEpoch
+		}
+	}
+	if gotEpoch == 0 || gotEpoch != h.deltaEpoch {
+		t.Fatalf("healthy peer did not receive updated DeltaEpoch: got=%d want=%d", gotEpoch, h.deltaEpoch)
+	}
+	h.Close()
+}

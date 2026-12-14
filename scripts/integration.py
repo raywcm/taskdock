@@ -445,11 +445,11 @@ while True:
 
 
 def test_logs_and_upgrade(h):
-    script = 'import os;os.write(1,b"X"*(18*1024*1024));os.write(1,b"\\x1b]52;c;SECRET\\x07\\x1b[31mEND\\x1b[0m\\n")'
+    script = 'import os;os.write(1,b"X"*(36*1024*1024));os.write(1,b"\\x1b]52;c;SECRET\\x07\\x1b[31mEND\\x1b[0m\\n")'
     task = h.create('large-output', sys.executable, '-c', script)
     h.finished(task)
     files=list((h.state/'tasks'/task).glob('output.log*'))
-    assert sum(p.stat().st_size for p in files)<=16*1024*1024
+    assert len(files)<=4 and sum(p.stat().st_size for p in files)<=32*1024*1024
     raw=h.cli('logs',task,'--raw','--tail','100').stdout
     safe=h.cli('logs',task,'--tail','100').stdout
     assert b'\x1b' in raw and b'\x1b' not in safe and b'SECRET' not in safe and b'END' in safe

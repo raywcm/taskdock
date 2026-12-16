@@ -5,6 +5,8 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -161,6 +163,50 @@ func TestLogsAndFollowAcrossFourGenerations(t *testing.T) {
 	}
 	if followed.String() != "gen1-gen2-gen3-gen4" {
 		t.Fatalf("FollowLogs 4-gen = %q", followed.String())
+	}
+}
+
+func TestLogsLinesReadsOnlyNeededTailAcrossGenerations(t *testing.T) {
+	ctx := context.Background()
+	m, err := New(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := nameRecord("tailseek")
+	if err := m.Store.Create(ctx, r.Spec); err != nil {
+		t.Fatal(err)
+	}
+	path, _ := m.Store.Path(r.Spec.ID, "output.log")
+	var b strings.Builder
+	for i := 1; i <= 2000; i++ {
+		b.WriteString("\x1b[36mLINE-")
+		b.WriteString(strconv.Itoa(i))
+		b.WriteString("\x1b[0m\n")
+	}
+	all := []byte(b.String())
+	third := len(all) / 3
+	if err := os.WriteFile(path+".1", all[:third], 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, all[third:], 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		raw  bool
+		want string
+	}{
+		{false, "LINE-1998\nLINE-1999\nLINE-2000\n"},
+		{true, "\x1b[36mLINE-1998\x1b[0m\n\x1b[36mLINE-1999\x1b[0m\n\x1b[36mLINE-2000\x1b[0m\n"},
+	} {
+		got, err := m.LogsLines(ctx, r.Spec.Name, tc.raw, 3)
+		if err != nil || string(got) != tc.want {
+			t.Fatalf("raw=%v lines=3: got %q (%v), want %q", tc.raw, got, err, tc.want)
+		}
+	}
+	// Fewer lines than requested returns the whole retained stream.
+	got, err := m.LogsLines(ctx, r.Spec.Name, false, 5000)
+	if err != nil || !strings.Contains(string(got), "LINE-2000") || !strings.Contains(string(got), "LINE-1\n") {
+		t.Fatalf("all retained lines missing: %d bytes (%v)", len(got), err)
 	}
 }
 

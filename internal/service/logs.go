@@ -61,9 +61,11 @@ func (m *Manager) Logs(ctx context.Context, ref string, raw bool, tail int) ([]b
 	return filter.clean(data), nil
 }
 
-// LogsLines returns the last N complete lines of retained task output.
-// Reading from the start of the bounded log ensures neither ANSI escape
-// sequences nor UTF-8 runes are split across the tail cut.
+// LogsLines returns the last N complete lines of retained task output without
+// reading the entire bounded log into memory. It grows a tail window from the
+// end of the retained stream until it covers N+1 newlines, seeding the text
+// parser just before that window so escape sequences and UTF-8 runes at the
+// cut stay intact.
 func (m *Manager) LogsLines(ctx context.Context, ref string, raw bool, lines int) ([]byte, error) {
 	if lines < 0 {
 		return nil, &Error{Code: CodeInvalidRequest, Message: "lines must be non-negative"}
@@ -71,11 +73,51 @@ func (m *Manager) LogsLines(ctx context.Context, ref string, raw bool, lines int
 	if lines == 0 {
 		return nil, nil
 	}
-	data, err := m.Logs(ctx, ref, raw, 0)
-	if err != nil {
-		return nil, err
+	const initialWindow = 4 * 1024
+	const parserContext = 64 * 1024
+	const maxWindow = 64 * 1024 * 1024
+	window := initialWindow
+	for {
+		readTail := window + parserContext
+		rawTail, err := m.Logs(ctx, ref, true, readTail)
+		if err != nil {
+			return nil, err
+		}
+		if len(rawTail) < readTail {
+			if raw {
+				return tailLinesBytes(rawTail, lines), nil
+			}
+			var filter logFilter
+			return tailLinesBytes(filter.clean(rawTail), lines), nil
+		}
+		prefixLen := len(rawTail) - window
+		if prefixLen < 0 {
+			prefixLen = 0
+		}
+		prefix, data := rawTail[:prefixLen], rawTail[prefixLen:]
+		if raw {
+			if bytes.Count(data, []byte{'\n'}) > lines {
+				return tailLinesBytes(data, lines), nil
+			}
+		} else {
+			var filter logFilter
+			if len(prefix) > 0 {
+				_ = filter.clean(prefix)
+			}
+			cleaned := filter.clean(data)
+			if bytes.Count(cleaned, []byte{'\n'}) > lines {
+				return tailLinesBytes(cleaned, lines), nil
+			}
+		}
+		if window >= maxWindow {
+			all, err := m.Logs(ctx, ref, raw, 0)
+			if err != nil {
+				return nil, err
+			}
+			return tailLinesBytes(all, lines), nil
+		}
+		window *= 2
 	}
-	return tailLinesBytes(data, lines), nil
 }
 
 func tailLinesBytes(data []byte, n int) []byte {

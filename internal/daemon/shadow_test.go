@@ -438,6 +438,34 @@ func TestShadowScreenTwoPhaseSnapshotViewportFirstThenFullHistory(t *testing.T) 
 	}
 }
 
+func TestShadowPreviewReportsActualSizeAndLargeLineSlice(t *testing.T) {
+	s := newShadowScreen(task.Size{Rows: 300, Cols: 600})
+	defer s.Close()
+	for i := 1; i <= 290; i++ {
+		s.Write([]byte(fmt.Sprintf("ROW-%d\r\n", i)))
+	}
+	msg := s.PreviewSnapshot(300)
+	if msg.Rows != 300 || msg.Cols != 600 {
+		t.Fatalf("reported clamped size %dx%d, want 600x300", msg.Cols, msg.Rows)
+	}
+	joined := strings.Join(msg.Lines, "\n")
+	foundFirst, foundLast := false, false
+	for _, line := range msg.Lines {
+		switch strings.TrimSpace(line) {
+		case "ROW-1":
+			foundFirst = true
+		case "ROW-290":
+			foundLast = true
+		}
+	}
+	if !foundFirst || !foundLast {
+		t.Fatalf("large line slice missing rows: %d lines: %q", len(msg.Lines), joined)
+	}
+	if len(msg.Lines) < 290 {
+		t.Fatalf("large line slice returned only %d lines", len(msg.Lines))
+	}
+}
+
 func TestShadowPreviewSnapshotAndWatch(t *testing.T) {
 	s := newShadowScreen(task.Size{Rows: 6, Cols: 40})
 	defer s.Close()

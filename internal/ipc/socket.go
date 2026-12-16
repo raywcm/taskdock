@@ -188,8 +188,7 @@ func Connect(ctx context.Context, state string, r task.Runtime, mode string, siz
 func ConnectPreview(ctx context.Context, state string, r task.Runtime, rows int) (*Session, error) {
 	var size *task.Size
 	if rows > 0 {
-		clamped := min(200, rows)
-		size = &task.Size{Rows: uint16(clamped), Cols: 80}
+		size = &task.Size{Rows: uint16(min(65535, rows)), Cols: 80}
 	}
 	return connectWithOptions(ctx, state, r, "preview", size, "", false, AttachRequest{})
 }

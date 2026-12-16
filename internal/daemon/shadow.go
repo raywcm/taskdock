@@ -302,9 +302,10 @@ type shadowScreen struct {
 	emuMu           sync.Mutex
 	snapshotWaiters atomic.Int32
 	e               *vtscreen.Terminal
-	scrollback   scrollbackLog
-	checkpoints  []detachCheckpoint
-	needsAltSync bool
+	actualSize      task.Size
+	scrollback      scrollbackLog
+	checkpoints     []detachCheckpoint
+	needsAltSync    bool
 
 	mu                  sync.Mutex
 	parser              *ansi.Parser
@@ -342,6 +343,7 @@ func newShadowScreen(size task.Size) *shadowScreen {
 	cols := min(512, max(1, int(size.Cols)))
 	rows := min(256, max(1, int(size.Rows)))
 	s := &shadowScreen{
+		actualSize:  size,
 		scrollback:  scrollbackLog{maxBytes: maxScrollbackStoreBytes},
 		wake:        make(chan struct{}, 1),
 		stop:        make(chan struct{}),
@@ -587,7 +589,6 @@ func (s *shadowScreen) PreviewSnapshot(maxLines int) protocol.PreviewMessage {
 	if maxLines <= 0 {
 		maxLines = 40
 	}
-	maxLines = min(200, maxLines)
 	unlockEmu := s.lockEmuForSnapshot()
 	defer unlockEmu()
 	s.flushSnapshotLocked()
@@ -606,10 +607,14 @@ func (s *shadowScreen) PreviewSnapshot(maxLines int) protocol.PreviewMessage {
 	} else {
 		curY = 0
 	}
+	reportCols, reportRows := width, height
+	if s.actualSize.Cols > 0 && s.actualSize.Rows > 0 {
+		reportCols, reportRows = int(s.actualSize.Cols), int(s.actualSize.Rows)
+	}
 	msg := protocol.PreviewMessage{
 		AltScreen: s.altScreen,
-		Cols:      width,
-		Rows:      height,
+		Cols:      reportCols,
+		Rows:      reportRows,
 		CursorX:   curX,
 		CursorY:   curY,
 		HasCursor: true,
@@ -728,6 +733,7 @@ func (s *shadowScreen) writeEmulatorLocked(p []byte, endSeq uint64) {
 }
 
 func (s *shadowScreen) applyEmulatorResizeLocked(size task.Size) {
+	s.actualSize = size
 	cols := min(512, max(1, int(size.Cols)))
 	rows := min(256, max(1, int(size.Rows)))
 	if s.e.Width() == cols && s.e.Height() == rows {

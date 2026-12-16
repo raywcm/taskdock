@@ -408,7 +408,8 @@ func (s *server) serve(conn *net.UnixConn) {
 		return
 	}
 	current := s.snapshot()
-	if hello.TaskID != current.TaskID || hello.InstanceID != current.InstanceID {
+	recovering := hello.Recover && hello.Mode == "control" && hello.InstanceID == ""
+	if hello.TaskID != current.TaskID || (hello.InstanceID != current.InstanceID && !recovering) {
 		reject("identity_mismatch", errors.New("task instance changed"))
 		return
 	}

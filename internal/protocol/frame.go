@@ -130,6 +130,7 @@ type HelloMessage struct {
 	TaskID           task.ID    `json:"task_id"`
 	InstanceID       task.ID    `json:"instance_id"`
 	Mode             string     `json:"mode"` // "attach" or "control"
+	Recover          bool       `json:"recover,omitempty"`
 	Size             *task.Size `json:"size,omitempty"`
 	AttachMode       string     `json:"attach_mode,omitempty"`
 	Capabilities     []string   `json:"capabilities,omitempty"`

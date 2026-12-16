@@ -534,13 +534,47 @@ func (m *Manager) Delete(ctx context.Context, ref string) error {
 func (m *Manager) Recover(ctx context.Context, ref string) error {
 	r, err := m.Resolve(ctx, ref)
 	if err != nil {
-		return err
+		var meta *store.MetadataError
+		if !errors.As(err, &meta) || r.Spec.ID == "" {
+			return err
+		}
+		return m.recoverUnreadableRuntime(ctx, r)
 	}
 	_, err = m.retireOrphan(ctx, r.Spec.ID)
 	if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
 		return errors.New("broker is still alive")
 	}
 	return err
+}
+
+func (m *Manager) recoverUnreadableRuntime(ctx context.Context, r task.Record) error {
+	live, err := ipc.RecoverRuntime(ctx, m.Store.Root(), r.Spec.ID)
+	if err == nil {
+		return m.Store.SaveRuntime(ctx, live)
+	}
+	release, lockErr := m.Store.BrokerLock(r.Spec.ID)
+	if errors.Is(lockErr, syscall.EWOULDBLOCK) || errors.Is(lockErr, syscall.EAGAIN) {
+		return fmt.Errorf("runtime metadata is unreadable and the live broker rejected recovery: %w", err)
+	}
+	if lockErr != nil {
+		return lockErr
+	}
+	defer release()
+	instance, err := task.NewID()
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	runtime := task.Runtime{
+		SchemaVersion: task.SchemaVersion,
+		TaskID:        r.Spec.ID,
+		InstanceID:    instance,
+		State:         task.Failed,
+		Error:         "runtime metadata was unreadable; marked failed by recover",
+		UpdatedAt:     now,
+		FinishedAt:    &now,
+	}
+	return m.Store.SaveRuntime(ctx, runtime)
 }
 
 func (m *Manager) retireOrphan(ctx context.Context, id task.ID) (task.Record, error) {

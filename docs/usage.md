@@ -108,11 +108,7 @@ Common `tmux`-style CLI commands and aliases are supported:
 | `attach-session` | `attach`, `a`, `-t SESSION`, `-r`, `--shared`, `-d` / `--takeover`, `--full`, `--no-escape` |
 | `rename-session` | `rename`, `-t SESSION NAME` |
 | `has-session` | `has`, `-t SESSION` (exit `0` if running, `1` otherwise) |
-| `kill-session` | `kill`, `-t SESSION` (stops and deletes the session) |
-
-Direct `tmux` helper subcommands are also available (`tdock tmux ls`,
-`tdock tmux capture -t NAME`, `tdock tmux view -t NAME`, with optional `-L` or
-`-S`).
+| `kill-session` | `-t SESSION` (stops and deletes the session) |
 
 ## Logs and lifecycle
 

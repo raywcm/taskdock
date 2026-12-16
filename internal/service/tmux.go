@@ -310,11 +310,64 @@ func exactTmuxTarget(target string) (string, error) {
 	return "=" + target, nil
 }
 
+type resolvedTmuxTarget struct {
+	exact       string
+	sessionOnly bool
+}
+
+// resolveTmuxTarget maps a display target (session name or session:index) to
+// an unambiguous tmux ID target. Session names may legally contain ':', which
+// tmux splits in '=' targets, so exact names are matched against list-sessions
+// and replaced with the colon-free session ID.
+func resolveTmuxTarget(ctx context.Context, target string) (resolvedTmuxTarget, error) {
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return resolvedTmuxTarget{}, errors.New("tmux target is required")
+	}
+	if strings.HasPrefix(target, "$") || strings.HasPrefix(target, "@") || strings.HasPrefix(target, "%") {
+		return resolvedTmuxTarget{exact: target, sessionOnly: !strings.Contains(target, ":")}, nil
+	}
+	qctx, cancel := context.WithTimeout(ctx, tmuxQueryTimeout)
+	out, err := exec.CommandContext(qctx, "tmux", "list-sessions", "-F", "#{session_id}|#{session_name}").Output()
+	cancel()
+	if err == nil {
+		var sessions [][2]string
+		raw := strings.TrimRight(string(out), "\r\n")
+		for _, line := range strings.Split(raw, "\n") {
+			id, name, ok := strings.Cut(line, "|")
+			if !ok || id == "" {
+				continue
+			}
+			sessions = append(sessions, [2]string{id, name})
+		}
+		for _, s := range sessions {
+			if s[1] == target {
+				return resolvedTmuxTarget{exact: s[0], sessionOnly: true}, nil
+			}
+		}
+		if i := strings.LastIndex(target, ":"); i > 0 {
+			sessName, win := target[:i], target[i+1:]
+			if _, convErr := strconv.Atoi(win); convErr == nil {
+				for _, s := range sessions {
+					if s[1] == sessName {
+						return resolvedTmuxTarget{exact: s[0] + ":" + win}, nil
+					}
+				}
+			}
+		}
+	}
+	return resolvedTmuxTarget{exact: "=" + target, sessionOnly: !strings.Contains(target, ":")}, nil
+}
+
 func captureTmuxPreview(ctx context.Context, target string, maxLines int) ([]string, error) {
-	exact, err := exactTmuxTarget(target)
+	resolved, err := resolveTmuxTarget(ctx, target)
 	if err != nil {
 		return nil, err
 	}
+	return captureTmuxPreviewExact(ctx, resolved.exact, maxLines)
+}
+
+func captureTmuxPreviewExact(ctx context.Context, exact string, maxLines int) ([]string, error) {
 	if maxLines <= 0 {
 		maxLines = 200
 	}
@@ -338,13 +391,17 @@ func (m *Manager) SubscribeTmuxPreview(ctx context.Context, target string, rows 
 	if strings.TrimSpace(target) == "" {
 		return nil, errors.New("tmux target is required")
 	}
+	resolved, err := resolveTmuxTarget(ctx, target)
+	if err != nil {
+		return nil, err
+	}
 	maxLines := min(200, max(1, rows))
 	out := make(chan protocol.PreviewMessage, 1)
 	go func() {
 		defer close(out)
 		var last []byte
 		emit := func() {
-			lines, err := captureTmuxPreview(ctx, target, maxLines)
+			lines, err := captureTmuxPreviewExact(ctx, resolved.exact, maxLines)
 			if err != nil {
 				return
 			}
@@ -371,7 +428,7 @@ func (m *Manager) SubscribeTmuxPreview(ctx context.Context, target string, rows 
 }
 
 func (m *Manager) RenameTmuxSession(ctx context.Context, target, newName string) error {
-	exact, err := exactTmuxTarget(target)
+	resolved, err := resolveTmuxTarget(ctx, target)
 	if err != nil {
 		return err
 	}
@@ -382,10 +439,10 @@ func (m *Manager) RenameTmuxSession(ctx context.Context, target, newName string)
 	qctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	subcmd := "rename-session"
-	if strings.Contains(target, ":") {
+	if !resolved.sessionOnly {
 		subcmd = "rename-window"
 	}
-	if out, err := exec.CommandContext(qctx, "tmux", subcmd, "-t", exact, "--", newName).CombinedOutput(); err != nil {
+	if out, err := exec.CommandContext(qctx, "tmux", subcmd, "-t", resolved.exact, "--", newName).CombinedOutput(); err != nil {
 		msg := strings.TrimSpace(string(out))
 		if msg != "" {
 			return errors.New(msg)
@@ -396,17 +453,17 @@ func (m *Manager) RenameTmuxSession(ctx context.Context, target, newName string)
 }
 
 func (m *Manager) KillTmuxSession(ctx context.Context, target string) error {
-	exact, err := exactTmuxTarget(target)
+	resolved, err := resolveTmuxTarget(ctx, target)
 	if err != nil {
 		return err
 	}
 	qctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	subcmd := "kill-session"
-	if strings.Contains(target, ":") {
+	if !resolved.sessionOnly {
 		subcmd = "kill-window"
 	}
-	if out, err := exec.CommandContext(qctx, "tmux", subcmd, "-t", exact).CombinedOutput(); err != nil {
+	if out, err := exec.CommandContext(qctx, "tmux", subcmd, "-t", resolved.exact).CombinedOutput(); err != nil {
 		msg := strings.TrimSpace(string(out))
 		if msg != "" {
 			return errors.New(msg)

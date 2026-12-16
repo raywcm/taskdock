@@ -401,7 +401,7 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 				var data []byte
 				var detach bool
 				if errors.Is(readErr, os.ErrDeadlineExceeded) {
-					data = decoder.flushEscape()
+					data = decoder.Flush()
 					readErr = nil
 				} else if n > 0 {
 					scrolls.observe(buf[:n], time.Now())

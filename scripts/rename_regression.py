@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 
-from integration import ENV, Harness, drain, wait_output
+from integration import ENV, Harness, drain, runtime_socket, wait_output
 
 
 def main():
@@ -58,7 +58,7 @@ def main():
             assert old_socket.is_socket(), 'old socket was moved or removed'
             created = json.loads(default('new', '-d', '--json', '-s', 'after-upgrade', '--', '/bin/sh', '-c', 'read value'))['spec']['id']
             assert (h.state/'tasks'/created/'spec.json').is_file()
-            assert (pathlib.Path(f'/tmp/tdock-{os.getuid()}')/digest/(created+'.sock')).is_socket()
+            assert runtime_socket(h.state, created).is_socket()
             h.cli('rename', task, 'renamed-after-upgrade')
             assert h.show('renamed-after-upgrade')['spec']['id'] == task
             h.cli('stop', task)

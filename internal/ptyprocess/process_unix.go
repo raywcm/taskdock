@@ -164,16 +164,28 @@ func prepareShellPrompt(opts broker.SpawnOptions, env []string) ([]string, []str
 		rcPath := filepath.Join(opts.ShellInitDir, "bashrc")
 		const bashShim = `if [ -r /etc/bash.bashrc ]; then . /etc/bash.bashrc; fi
 if [ -r "$HOME/.bashrc" ]; then . "$HOME/.bashrc"; fi
+__tdock_escape() {
+  local s="$1" out="" c i
+  for ((i = 0; i < ${#s}; i++)); do
+    c="${s:i:1}"
+    case "$c" in
+      '\'|'$'|$'\140') out="${out}\\${c}" ;;
+      *) out="${out}${c}" ;;
+    esac
+  done
+  printf '%s' "$out"
+}
 __tdock_prompt() {
-  local n="$TDOCK_NAME"
+  local n="$TDOCK_NAME" e
   if [ -n "$TDOCK_NAME_FILE" ] && [ -r "$TDOCK_NAME_FILE" ]; then
     IFS= read -r n < "$TDOCK_NAME_FILE" || true
   fi
   [ -z "$n" ] && return
+  e="$(__tdock_escape "$n")"
   if [ -n "${__TDOCK_PREFIX:-}" ]; then
     PS1="${PS1#"$__TDOCK_PREFIX"}"
   fi
-  __TDOCK_PREFIX="[$n] "
+  __TDOCK_PREFIX="[$e] "
   PS1="${__TDOCK_PREFIX}${PS1}"
   printf '\033]7;file://%s%s\007' "${HOSTNAME:-localhost}" "$PWD"
 }
@@ -216,16 +228,35 @@ else
   unset ZDOTDIR
 fi
 [ -r "${ZDOTDIR:-$HOME}/.zshrc" ] && source "${ZDOTDIR:-$HOME}/.zshrc"
+__tdock_escape() {
+  local s="$1" out="" c i sub=0
+  [[ -o promptsubst ]] && sub=1
+  for ((i = 1; i <= ${#s}; i++)); do
+    c="$s[$i]"
+    if [ "$c" = '%' ]; then
+      out="${out}%%"
+    elif [ "$sub" = 1 ]; then
+      case "$c" in
+        '\'|'$'|$'\140') out="${out}\\${c}" ;;
+        *) out="${out}${c}" ;;
+      esac
+    else
+      out="${out}${c}"
+    fi
+  done
+  printf '%s' "$out"
+}
 __tdock_precmd() {
-  local n="$TDOCK_NAME"
+  local n="$TDOCK_NAME" e
   if [ -n "$TDOCK_NAME_FILE" ] && [ -r "$TDOCK_NAME_FILE" ]; then
     IFS= read -r n < "$TDOCK_NAME_FILE" || true
   fi
   [ -z "$n" ] && return
+  e="$(__tdock_escape "$n")"
   if [ -n "${__TDOCK_PREFIX:-}" ]; then
     PROMPT="${PROMPT#"$__TDOCK_PREFIX"}"
   fi
-  __TDOCK_PREFIX="[$n] "
+  __TDOCK_PREFIX="[$e] "
   PROMPT="${__TDOCK_PREFIX}${PROMPT}"
   printf '\033]7;file://%s%s\007' "${HOST:-localhost}" "$PWD"
 }

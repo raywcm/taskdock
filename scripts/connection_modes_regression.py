@@ -11,7 +11,7 @@ import sys
 import tempfile
 import time
 
-from integration import Harness, drain, frame, receive, until, wait_output
+from integration import Harness, drain, frame, receive, runtime_socket, until, wait_output
 from screen_regression import Terminal, CURSES_LIKE
 from ui_regression import wait_view
 
@@ -44,7 +44,7 @@ def connect(h,ref,mode,rows=24,cols=80):
     import hashlib
     digest=hashlib.sha256(str(h.state.resolve()).encode()).hexdigest()[:12]
     conn=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM);conn.settimeout(6)
-    conn.connect(f'/tmp/tdock-{os.getuid()}/{digest}/{task}.sock')
+    conn.connect(str(runtime_socket(h.state, task)))
     frame(conn,1,{'task_id':task,'instance_id':record['runtime']['instance_id'],'mode':'attach','size':{'rows':rows,'cols':cols},'attach_mode':mode,'capabilities':[CAP]})
     kind,payload=receive(conn)
     assert kind==2,(kind,payload)

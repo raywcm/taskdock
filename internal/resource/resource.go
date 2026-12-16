@@ -20,11 +20,18 @@ func candidatePaths(subsystem, file string) []string {
 	if data, err := os.ReadFile("/proc/self/cgroup"); err == nil {
 		for _, line := range strings.Split(string(data), "\n") {
 			parts := strings.SplitN(line, ":", 3)
-			if len(parts) != 3 || parts[1] != subsystem {
+			if len(parts) != 3 {
 				continue
 			}
-			if rel := strings.Trim(parts[2], "/"); rel != "" {
+			rel := strings.Trim(parts[2], "/")
+			if rel == "" {
+				continue
+			}
+			if parts[1] == subsystem {
 				out = append(out, filepath.Join("/sys/fs/cgroup", subsystem, rel, file))
+			}
+			if parts[1] == "" {
+				out = append(out, filepath.Join("/sys/fs/cgroup", rel, file))
 			}
 		}
 	}

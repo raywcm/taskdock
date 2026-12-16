@@ -178,6 +178,10 @@ func readOpenedLogTail(path string, tail int64, current *os.File, currentInfo os
 		}
 		f, info, err := openLogSnapshot(fmt.Sprintf("%s.%d", path, i))
 		if err != nil {
+			if isUnsafeLog(err) {
+				warnUnsafeLog(err)
+				continue
+			}
 			return nil, false, err
 		}
 		if f == nil {
@@ -262,13 +266,33 @@ func openLogSnapshot(path string) (*os.File, os.FileInfo, error) {
 	}
 	info, err := f.Stat()
 	if err == nil && (!info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0) {
-		err = errors.New("unsafe output log")
+		err = &unsafeLogError{Path: path, Mode: info.Mode()}
 	}
 	if err != nil {
 		f.Close()
 		return nil, nil, err
 	}
 	return f, info, nil
+}
+
+type unsafeLogError struct {
+	Path string
+	Mode os.FileMode
+}
+
+func (e *unsafeLogError) Error() string {
+	return fmt.Sprintf("unsafe output log %s (mode %04o, want 0600); run chmod 600 %q to fix", e.Path, e.Mode.Perm(), e.Path)
+}
+
+func (e *unsafeLogError) ErrorCode() string { return CodePermissionDenied }
+
+func isUnsafeLog(err error) bool {
+	var unsafe *unsafeLogError
+	return errors.As(err, &unsafe)
+}
+
+func warnUnsafeLog(err error) {
+	fmt.Fprintln(os.Stderr, "TaskDock: skipping", err)
 }
 
 // Both log readers use the same streaming terminal parser. It retains partial

@@ -214,6 +214,10 @@ func nextLogGeneration(path string, opened os.FileInfo) (*os.File, error) {
 	for i := 1; i <= logMaxArchived; i++ {
 		f, info, err := openLogSnapshot(fmt.Sprintf("%s.%d", path, i))
 		if err != nil {
+			if isUnsafeLog(err) {
+				warnUnsafeLog(err)
+				continue
+			}
 			closeAllExcept(nil)
 			return nil, err
 		}

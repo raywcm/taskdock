@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -658,5 +659,80 @@ func TestShadowEnqueueOpPreservesLatestResizeOrder(t *testing.T) {
 	msg := s.PreviewSnapshot(10)
 	if msg.Cols != 120 || msg.Rows != 40 {
 		t.Fatalf("evicting older op reverted latest resize: got %dx%d, want 120x40", msg.Cols, msg.Rows)
+	}
+}
+
+func floodShadowScreen(t *testing.T, s *shadowScreen) (halt func()) {
+	t.Helper()
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		chunk := []byte(strings.Repeat("flooding output line\r\n", 64))
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				s.Write(chunk)
+			}
+		}
+	}()
+	var once sync.Once
+	halt = func() {
+		once.Do(func() {
+			close(stop)
+			<-done
+		})
+	}
+	time.Sleep(100 * time.Millisecond)
+	return halt
+}
+
+func TestShadowPreviewSnapshotReturnsUnderContinuousFlood(t *testing.T) {
+	s := newShadowScreen(task.Size{Rows: 24, Cols: 80})
+	halt := floodShadowScreen(t, s)
+	defer func() {
+		halt()
+		s.Close()
+	}()
+
+	result := make(chan int, 1)
+	go func() {
+		result <- len(s.PreviewSnapshot(5).Lines)
+	}()
+	select {
+	case n := <-result:
+		if n == 0 {
+			t.Fatal("expected preview lines under continuous output")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("PreviewSnapshot did not return within 3s during continuous output")
+	}
+}
+
+func TestShadowAttachSnapshotReturnsUnderContinuousFlood(t *testing.T) {
+	s := newShadowScreen(task.Size{Rows: 24, Cols: 80})
+	halt := floodShadowScreen(t, s)
+	defer func() {
+		halt()
+		s.Close()
+	}()
+
+	result := make(chan struct{})
+	go func() {
+		s.AttachTwoPhaseSnapshotLimit(64 * 1024)
+		close(result)
+	}()
+	select {
+	case <-result:
+	case <-time.After(3 * time.Second):
+		t.Fatal("AttachTwoPhaseSnapshotLimit did not return within 3s during continuous output")
+	}
+
+	halt()
+	s.Write([]byte("\r\nAFTER-FLOOD-MARKER"))
+	if snap := string(s.AttachSnapshot()); !strings.Contains(snap, "AFTER-FLOOD-MARKER") {
+		t.Fatal("snapshot after the flood ended did not include the final marker")
 	}
 }

@@ -210,6 +210,48 @@ func TestLogsLinesReadsOnlyNeededTailAcrossGenerations(t *testing.T) {
 	}
 }
 
+func TestLogsSkipsUnsafeArchivedGenerationAndExplainsCurrent(t *testing.T) {
+	ctx := context.Background()
+	m, err := New(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := nameRecord("logperm")
+	if err := m.Store.Create(ctx, r.Spec); err != nil {
+		t.Fatal(err)
+	}
+	done := 0
+	if err := m.Store.SaveRuntime(ctx, task.Runtime{SchemaVersion: 1, TaskID: r.Spec.ID, InstanceID: r.Spec.ID, State: task.Exited, ExitCode: &done, UpdatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	path, _ := m.Store.Path(r.Spec.ID, "output.log")
+	if err := os.WriteFile(path, []byte("AAA\nBBB\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path+".1", []byte("OLD\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := m.Logs(ctx, r.Spec.Name, false, 0)
+	if err != nil || string(got) != "AAA\nBBB\n" {
+		t.Fatalf("logs with loose archive = %q (%v)", got, err)
+	}
+	var followed bytes.Buffer
+	if err := m.FollowLogs(ctx, r.Spec.Name, false, 0, &followed); err != nil {
+		t.Fatal(err)
+	}
+	if followed.String() != "AAA\nBBB\n" {
+		t.Fatalf("follow with loose archive = %q", followed.String())
+	}
+
+	if err := os.Chmod(path, 0644); err != nil {
+		t.Fatal(err)
+	}
+	_, err = m.Logs(ctx, r.Spec.Name, false, 0)
+	if ErrorCode(err) != CodePermissionDenied || !strings.Contains(err.Error(), path) || !strings.Contains(err.Error(), "0644") || !strings.Contains(err.Error(), "chmod 600") {
+		t.Fatalf("unsafe current log error = %v", err)
+	}
+}
+
 type logWriterFunc func([]byte) (int, error)
 
 func (f logWriterFunc) Write(p []byte) (int, error) { return f(p) }

@@ -22,6 +22,7 @@ import (
 	"github.com/raywcm/taskdock/internal/ipc"
 	"github.com/raywcm/taskdock/internal/protocol"
 	"github.com/raywcm/taskdock/internal/ptyprocess"
+	"github.com/raywcm/taskdock/internal/resource"
 	"github.com/raywcm/taskdock/internal/store"
 	"github.com/raywcm/taskdock/internal/task"
 )
@@ -107,7 +108,7 @@ func Run(ctx context.Context, state string, id task.ID, ready io.Writer) (result
 	if err != nil {
 		return err
 	}
-	s := &server{store: repository, runtime: task.Runtime{SchemaVersion: 1, TaskID: id, InstanceID: instance, State: task.Starting, BrokerPID: os.Getpid(), UpdatedAt: time.Now().UTC(), StopGrace: stopGrace}, stop: make(chan struct{}), finished: make(chan struct{}), conns: make(map[*net.UnixConn]bool), slots: make(chan struct{}, 32)}
+	s := &server{store: repository, runtime: task.Runtime{SchemaVersion: 1, TaskID: id, InstanceID: instance, State: task.Starting, BrokerPID: os.Getpid(), UpdatedAt: time.Now().UTC(), StopGrace: stopGrace, OOMKills: resource.OOMKillCount()}, stop: make(chan struct{}), finished: make(chan struct{}), conns: make(map[*net.UnixConn]bool), slots: make(chan struct{}, 32)}
 	if err := s.save(task.Starting); err != nil {
 		return err
 	}

@@ -14,7 +14,9 @@ tdock attach work
 - Omit the command to launch `$SHELL` (or `/bin/sh`). A single quoted string
   runs via `$SHELL -c`; multiple arguments run directly as `argv`. Use `--` to
   stop flag parsing before the command.
-- Omitting `-s` assigns a timestamp name (`YYYYMMDD-HHMMSS`).
+- Omitting `-s` assigns a sequential name (`session1`, `session2`, ...). A
+  trailing-slash name such as `-s agents/` auto-names inside that group
+  (`agents/session1`, ...).
 - Put `/` in a name (such as `agents/claude` and `agents/api-server`) to group
   sessions under a collapsible header in the TUI. Press `Space` to collapse or
   expand a group.
@@ -129,7 +131,8 @@ tdock delete work
 
 - `stop` sends `SIGTERM`, then `SIGKILL` after 5 seconds (override at creation
   time with `TDOCK_STOP_GRACE=30s`).
-- Each task keeps two rotating output files of ~8 MiB. `logs` strips control
+- Each task retains up to four rotating output files of ~8 MiB (the active
+  `output.log` plus three archives, ~32 MiB total). `logs` strips control
   sequences by default; pass `--raw` for original bytes.
 
 ## Settings

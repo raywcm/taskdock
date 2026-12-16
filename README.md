@@ -117,8 +117,8 @@ tdock settings set burst-limit 512k
 
 Common `tmux`-style aliases work too (`new-session`, `list-sessions`,
 `attach-session`/`a`, `rename-session`, `has-session`, `kill-session`). Logs
-rotate across two ~8 MiB files per task, and IPC sockets only accept the same
-Unix user.
+retain up to four ~8 MiB generations (~32 MiB) per task, and IPC sockets only
+accept the same Unix user.
 
 ## Tab Plugins
 

@@ -4,12 +4,13 @@ import "errors"
 
 // Stable machine-readable error codes shared by CLI stderr formatting and callers.
 const (
-	CodeNotFound       = "not_found"
-	CodeNotRunning     = "not_running"
-	CodeAmbiguous      = "ambiguous"
-	CodeAlreadyExists  = "already_exists"
-	CodeInvalidRequest = "invalid_request"
-	CodeTimeout        = "timeout"
+	CodeNotFound          = "not_found"
+	CodeNotRunning        = "not_running"
+	CodeAmbiguous         = "ambiguous"
+	CodeAlreadyExists     = "already_exists"
+	CodeInvalidRequest    = "invalid_request"
+	CodeTimeout           = "timeout"
+	CodeResourceExhausted = "resource_exhausted"
 )
 
 // Error pairs a stable machine-readable code with a human-readable message.

@@ -19,6 +19,7 @@ import (
 	"github.com/raywcm/taskdock/internal/daemon"
 	"github.com/raywcm/taskdock/internal/ipc"
 	"github.com/raywcm/taskdock/internal/metrics"
+	"github.com/raywcm/taskdock/internal/resource"
 	"github.com/raywcm/taskdock/internal/store"
 	"github.com/raywcm/taskdock/internal/task"
 )
@@ -315,6 +316,9 @@ func (m *Manager) CreateWindowWithPolicy(ctx context.Context, name, windowName s
 			return task.Record{}, false, ambiguousActiveNameError(name, matches, records)
 		}
 	}
+	if err := resource.CheckAdmission(); err != nil {
+		return task.Record{}, false, &Error{Code: CodeResourceExhausted, Message: err.Error()}
+	}
 	if err := m.Store.Create(ctx, spec); err != nil {
 		return task.Record{}, false, err
 	}
@@ -357,7 +361,12 @@ func (m *Manager) launch(ctx context.Context, id task.ID) error {
 		return err
 	}
 	write.Close()
-	go func() { _ = cmd.Wait() }() // Reap while a long-running TUI remains alive.
+	go func() {
+		_ = cmd.Wait()
+		// Retire eagerly when the broker disappears so OOM-killed or crashed
+		// tasks do not keep reporting "running" until the next client probe.
+		_, _ = m.retireOrphan(context.Background(), id)
+	}() // Reap while a long-running TUI remains alive.
 	cancel := context.AfterFunc(ctx, func() { read.Close() })
 	defer cancel()
 	_ = read.SetReadDeadline(time.Now().Add(task.StartupTimeout))

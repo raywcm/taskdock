@@ -57,7 +57,10 @@ func TestParseWaitDuration(t *testing.T) {
 	if d, err := parseWaitDuration("0.5"); err != nil || d != 500*time.Millisecond {
 		t.Fatalf("0.5: %v %v", d, err)
 	}
-	for _, bad := range []string{"0", "-5s", "nope"} {
+	if d, err := parseWaitDuration("1us"); err != nil || d != time.Microsecond {
+		t.Fatalf("1us: %v %v", d, err)
+	}
+	for _, bad := range []string{"0", "-5s", "nope", "1e-10"} {
 		if _, err := parseWaitDuration(bad); service.ErrorCode(err) != service.CodeInvalidRequest {
 			t.Fatalf("expected invalid_request for %q, got %v", bad, err)
 		}

@@ -736,3 +736,74 @@ func TestShadowAttachSnapshotReturnsUnderContinuousFlood(t *testing.T) {
 		t.Fatal("snapshot after the flood ended did not include the final marker")
 	}
 }
+
+func TestShadowRingLazyAllocationAndShrinkOnEmpty(t *testing.T) {
+	var r shadowRing
+	if r.write([]byte("hello")) {
+		t.Fatal("unexpected drop on 5-byte write")
+	}
+	if cap(r.buf) > shadowRingShrinkCap {
+		t.Fatalf("small write allocated %d bytes, want <= %d", cap(r.buf), shadowRingShrinkCap)
+	}
+	if got := string(r.takeUpTo(2)); got != "he" {
+		t.Fatalf("partial linear takeUpTo = %q, want %q", got, "he")
+	}
+	if r.write([]byte("!")) {
+		t.Fatal("unexpected drop after partial linear takeUpTo")
+	}
+	if got := string(r.takeUpTo(100)); got != "llo!" {
+		t.Fatalf("drain linear takeUpTo = %q, want %q", got, "llo!")
+	}
+	if !r.empty() {
+		t.Fatal("ring should be empty")
+	}
+
+	burst := bytes.Repeat([]byte("x"), 512*1024)
+	if r.write(burst) {
+		t.Fatal("unexpected drop on 512 KiB burst")
+	}
+	if cap(r.buf) != maxShadowPending {
+		t.Fatalf("burst cap = %d, want %d", cap(r.buf), maxShadowPending)
+	}
+	part1 := r.takeUpTo(256 * 1024)
+	part2 := r.takeUpTo(256 * 1024)
+	if len(part1)+len(part2) != len(burst) || !r.empty() {
+		t.Fatalf("drained %d+%d bytes (empty=%v), want %d", len(part1), len(part2), r.empty(), len(burst))
+	}
+	if r.buf != nil {
+		t.Fatalf("empty ring kept cap=%d > shrink cap %d", cap(r.buf), shadowRingShrinkCap)
+	}
+}
+
+func TestShadowSplitOpKeepsAccurateScrollbackByteSeq(t *testing.T) {
+	s := newShadowScreen(task.Size{Rows: 10, Cols: 40})
+	defer s.Close()
+
+	// Enqueue > maxFlushChunkBytes (256 KiB) followed by a Resize so all of it
+	// lands inside a single shadowOp that flushPendingStepLocked must split.
+	chunk := bytes.Repeat([]byte("line\r\n"), 60*1024) // 360 KiB
+	s.emuMu.Lock()
+	s.Write(chunk)
+	s.Resize(task.Size{Rows: 10, Cols: 40})
+	expectedEnd := uint64(len(chunk))
+
+	// Step once (256 KiB): curByteSeq must stay strictly below expectedEnd so the
+	// prefix chunk is never stamped with the tail's endSeq.
+	if !s.flushPendingStepLocked(maxFlushChunkBytes) {
+		s.emuMu.Unlock()
+		t.Fatal("expected split op to report more work remaining")
+	}
+	if s.scrollback.lastByteSeq >= expectedEnd {
+		got := s.scrollback.lastByteSeq
+		s.emuMu.Unlock()
+		t.Fatalf("split op stamped lastByteSeq=%d ahead of op endSeq=%d", got, expectedEnd)
+	}
+	s.flushPendingLocked()
+	if s.scrollback.curByteSeq != expectedEnd || len(s.ops) != 0 {
+		cur := s.scrollback.curByteSeq
+		opsLen := len(s.ops)
+		s.emuMu.Unlock()
+		t.Fatalf("after full drain curByteSeq=%d ops=%d, want %d and 0", cur, opsLen, expectedEnd)
+	}
+	s.emuMu.Unlock()
+}

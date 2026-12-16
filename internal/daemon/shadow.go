@@ -6,6 +6,7 @@ import (
 	"sort"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/ansi"
@@ -18,8 +19,10 @@ import (
 
 const (
 	maxShadowPending        = 4 * 1024 * 1024
+	shadowRingShrinkCap     = 256 * 1024
 	shadowWriteChunkBytes   = 32 * 1024
-	maxFlushChunkBytes      = 256 * 1024
+	maxFlushChunkBytes      = 64 * 1024
+	maxResizeFlushWait      = 250 * time.Millisecond
 	defaultSnapshotBytes    = config.DefaultBurstLimitKB * 1024
 	minSnapshotBytes        = config.MinSwitchLimitKB * 1024
 	maxScrollbackStoreBytes = config.MaxBurstLimitKB * 1024
@@ -157,6 +160,18 @@ type shadowRing struct {
 
 func (r *shadowRing) empty() bool { return r.size == 0 }
 
+func (r *shadowRing) shrinkIfEmpty() {
+	if r.size != 0 {
+		return
+	}
+	r.head = 0
+	if cap(r.buf) > shadowRingShrinkCap {
+		r.buf = nil
+	} else if r.buf != nil {
+		r.buf = r.buf[:0]
+	}
+}
+
 func (r *shadowRing) write(p []byte) bool {
 	if len(p) == 0 {
 		return false
@@ -173,10 +188,17 @@ func (r *shadowRing) write(p []byte) bool {
 		r.size = maxShadowPending
 		return dropped
 	}
+	// Keep small idle/burst sessions lazily allocated below shadowRingShrinkCap
+	// (with head == 0) so inactive brokers do not permanently pin 4 MiB.
 	if len(r.buf) < maxShadowPending {
+		if r.head == 0 && r.size+len(p) <= shadowRingShrinkCap {
+			r.buf = append(r.buf[:r.size], p...)
+			r.size = len(r.buf)
+			return false
+		}
 		next := make([]byte, maxShadowPending)
 		if r.size > 0 {
-			first := copy(next, r.buf[r.head:r.head+r.size])
+			first := copy(next, r.buf[r.head:])
 			if first < r.size {
 				copy(next[first:], r.buf[:r.size-first])
 			}
@@ -211,8 +233,8 @@ func (r *shadowRing) take() []byte {
 	if first < r.size {
 		copy(out[first:], r.buf[:r.size-first])
 	}
-	r.head = 0
 	r.size = 0
+	r.shrinkIfEmpty()
 	return out
 }
 
@@ -228,11 +250,21 @@ func (r *shadowRing) takeUpTo(maxBytes int) []byte {
 	if first < n {
 		copy(out[first:], r.buf[:n-first])
 	}
+	if n == r.size {
+		r.size = 0
+		r.shrinkIfEmpty()
+		return out
+	}
+	if len(r.buf) < maxShadowPending {
+		// Maintain head == 0 in small linear mode so write() can keep appending lazily.
+		copy(r.buf, r.buf[r.head+n:r.head+r.size])
+		r.size -= n
+		r.head = 0
+		r.buf = r.buf[:r.size]
+		return out
+	}
 	r.head = (r.head + n) % maxShadowPending
 	r.size -= n
-	if r.size == 0 {
-		r.head = 0
-	}
 	return out
 }
 
@@ -267,8 +299,9 @@ const resyncModeReset = "\x1b[?9l\x1b[?1000l\x1b[?1001l\x1b[?1002l\x1b[?1003l\x1
 // Lock ordering: emuMu -> mu (Write acquires only mu so PTY pump throughput is
 // never throttled by VT emulation during multi-megabyte bursts).
 type shadowScreen struct {
-	emuMu        sync.Mutex
-	e            *vtscreen.Terminal
+	emuMu           sync.Mutex
+	snapshotWaiters atomic.Int32
+	e               *vtscreen.Terminal
 	scrollback   scrollbackLog
 	checkpoints  []detachCheckpoint
 	needsAltSync bool
@@ -332,6 +365,9 @@ func (s *shadowScreen) runWorker() {
 			for {
 				if s.closing.Load() {
 					return
+				}
+				if s.snapshotWaiters.Load() > 0 {
+					break
 				}
 				s.emuMu.Lock()
 				more := s.flushPendingStepLocked(maxFlushChunkBytes)
@@ -403,21 +439,37 @@ func (s *shadowScreen) flushPendingStepLocked(maxBytes int) bool {
 	}
 	budget := maxBytes
 	var work []shadowOp
-	for len(s.ops) > 0 && budget > 0 {
-		op := s.ops[0]
+	popped := 0
+	for i := 0; i < len(s.ops) && budget > 0; i++ {
+		op := s.ops[i]
 		if len(op.bytes) > budget {
-			work = append(work, shadowOp{bytes: op.bytes[:budget], endSeq: op.endSeq, dropped: op.dropped})
+			rem := uint64(len(op.bytes) - budget)
+			sliceEndSeq := op.endSeq
+			if sliceEndSeq >= rem {
+				sliceEndSeq -= rem
+			}
+			work = append(work, shadowOp{bytes: op.bytes[:budget], endSeq: sliceEndSeq, dropped: op.dropped})
 			op.bytes = op.bytes[budget:]
 			op.dropped = false
-			s.ops[0] = op
+			s.ops[i] = op
 			s.opsBytes -= budget
 			budget = 0
 			break
 		}
-		s.ops = s.ops[1:]
+		s.ops[i] = shadowOp{}
+		popped++
 		s.opsBytes -= len(op.bytes)
 		work = append(work, op)
 		budget -= len(op.bytes)
+	}
+	if popped > 0 {
+		remaining := copy(s.ops, s.ops[popped:])
+		clear(s.ops[remaining:])
+		if remaining == 0 {
+			s.ops = nil
+		} else {
+			s.ops = s.ops[:remaining]
+		}
 	}
 	if budget > 0 {
 		chunk := s.pending.takeUpTo(budget)
@@ -467,12 +519,38 @@ func (s *shadowScreen) notifyWatchers() {
 	s.notifyMu.Unlock()
 }
 
+func (s *shadowScreen) lockEmuForSnapshot() func() {
+	s.snapshotWaiters.Add(1)
+	s.emuMu.Lock()
+	return func() {
+		s.snapshotWaiters.Add(-1)
+		s.emuMu.Unlock()
+		if !s.closing.Load() {
+			select {
+			case s.wake <- struct{}{}:
+			default:
+			}
+		}
+	}
+}
+
+func (s *shadowScreen) hasPendingResizeLocked() bool {
+	for _, op := range s.ops {
+		if op.isResize {
+			return true
+		}
+	}
+	return false
+}
+
 // flushSnapshotLocked drains queued output into the emulator until the queue
 // is empty, or leaves the remaining backlog to the background worker when a
-// producer keeps writing while it drains. It always returns with s.mu locked.
-// Draining is chunked so preview, attach and screen snapshots stay prompt
-// under a continuous output flood instead of stalling on the VT emulator.
+// producer keeps writing while it drains. If a resize op is still queued, it
+// spends up to maxResizeFlushWait so newly joined clients still render at the
+// requested dimensions when possible without risking attach timeouts. It always
+// returns with s.mu locked.
 func (s *shadowScreen) flushSnapshotLocked() {
+	var resizeDeadline time.Time
 	for {
 		s.mu.Lock()
 		if s.closing.Load() || (s.pending.empty() && len(s.ops) == 0) {
@@ -486,7 +564,15 @@ func (s *shadowScreen) flushSnapshotLocked() {
 			return
 		}
 		if s.enqueueSeq != seq {
-			return
+			if !s.hasPendingResizeLocked() {
+				return
+			}
+			if resizeDeadline.IsZero() {
+				resizeDeadline = time.Now().Add(maxResizeFlushWait)
+			}
+			if time.Now().After(resizeDeadline) {
+				return
+			}
 		}
 		s.mu.Unlock()
 	}
@@ -502,8 +588,8 @@ func (s *shadowScreen) PreviewSnapshot(maxLines int) protocol.PreviewMessage {
 		maxLines = 40
 	}
 	maxLines = min(200, maxLines)
-	s.emuMu.Lock()
-	defer s.emuMu.Unlock()
+	unlockEmu := s.lockEmuForSnapshot()
+	defer unlockEmu()
 	s.flushSnapshotLocked()
 	defer s.mu.Unlock()
 
@@ -999,8 +1085,8 @@ func (s *shadowScreen) AttachTwoPhaseSnapshotLimit(maxBytes int) (viewport, full
 	} else {
 		maxBytes = min(maxScrollbackStoreBytes, max(minSnapshotBytes, maxBytes))
 	}
-	s.emuMu.Lock()
-	defer s.emuMu.Unlock()
+	unlockEmu := s.lockEmuForSnapshot()
+	defer unlockEmu()
 	s.flushSnapshotLocked()
 	defer s.mu.Unlock()
 	if !s.hasOutput {
@@ -1105,8 +1191,8 @@ func (s *shadowScreen) DeltaSnapshotLimit(sinceByteSeq uint64, maxBytes int) ([]
 	} else {
 		maxBytes = min(maxScrollbackStoreBytes, max(minSnapshotBytes, maxBytes))
 	}
-	s.emuMu.Lock()
-	defer s.emuMu.Unlock()
+	unlockEmu := s.lockEmuForSnapshot()
+	defer unlockEmu()
 	s.flushSnapshotLocked()
 	defer s.mu.Unlock()
 	if !s.hasOutput || s.altScreen {
@@ -1277,8 +1363,8 @@ func (s *shadowScreen) snapshot(fullReset bool, maxBytes int) []byte {
 	} else {
 		maxBytes = min(maxScrollbackStoreBytes, max(minSnapshotBytes, maxBytes))
 	}
-	s.emuMu.Lock()
-	defer s.emuMu.Unlock()
+	unlockEmu := s.lockEmuForSnapshot()
+	defer unlockEmu()
 	s.flushSnapshotLocked()
 	defer s.mu.Unlock()
 	if !s.hasOutput {

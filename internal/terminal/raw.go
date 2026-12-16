@@ -355,8 +355,9 @@ func (d *EscapeDecoder) Flush() []byte {
 	return out
 }
 
-// PendingEscape reports a partial terminal sequence requiring a short timeout.
-func (d *EscapeDecoder) PendingEscape() bool { return len(d.escape) != 0 }
+// PendingEscape reports a partial terminal sequence or prefix key requiring a
+// short timeout.
+func (d *EscapeDecoder) PendingEscape() bool { return len(d.escape) != 0 || d.pending != 0 }
 
 // Allow split paste markers and terminal reports without delaying standalone Esc.
 func (d *EscapeDecoder) EscapeTimeout() time.Duration {

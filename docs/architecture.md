@@ -13,7 +13,7 @@ flowchart LR
     UI <-->|Unix socket frames| Broker
     Broker <-->|Raw PTY bytes| App[Child process]
     Broker --> Shadow[Passive shadow VT]
-    Broker --> Logs[Rotating ~8 MiB logs]
+    Broker --> Logs[4 × ~8 MiB rotating logs]
 ```
 
 ## Packages

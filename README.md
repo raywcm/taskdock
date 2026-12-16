@@ -86,9 +86,9 @@ disconnect, though they do not survive a host reboot.
 | In the session list | Action |
 | --- | --- |
 | `↑/↓`, `Enter` | Select and attach natively (`H` attaches with full scrollback) |
-| `Space` | Collapse or expand `group/name` groups and multi-window `tmux` sessions |
+| `Space`, `←/→` | Collapse or expand `group/name` groups and multi-window `tmux` sessions |
 | `[` / `]`, `Alt+↑/↓`, wheel | Scroll the live preview pane |
-| `Tab` / `Shift+Tab`, `←/→` | Switch between **Sessions**, plugin tabs, and **Settings** |
+| `Tab` / `Shift+Tab` | Switch between **Sessions**, plugin tabs, and **Settings** |
 | `n`, `g`, `F2`/`e`, `s`, `Delete`/`x` | Create, move to group, rename, stop, or delete a session |
 | `Shift+↑/↓`, `Ctrl+F` | Reorder or search sessions |
 | `c` | Attach as shared, read-only, or takeover |

@@ -400,7 +400,7 @@ func (m model) helpLine(width int) string {
 	case m.hasDialog():
 		hint, compact = t("confirm_hint"), "Enter Esc"
 	case m.tab == m.settingsTab():
-		hint, compact = t("settings_tab_hint"), "←→ Enter Esc"
+		hint, compact = t("settings_tab_hint"), "Tab Enter Esc"
 		if m.settingsEditing {
 			hint, compact = t("settings_hint"), "↑↓ ←→ Enter Esc"
 		}
@@ -413,7 +413,7 @@ func (m model) helpLine(width int) string {
 				}
 				return p.accent.Bold(true).Render(ansi.Truncate("Esc exit", width, "…"))
 			}
-			hint, compact = t("plugin_preview_hint"), "←→ Enter q"
+			hint, compact = t("plugin_preview_hint"), "Tab Enter q"
 		}
 	}
 	if hint != "" {
@@ -422,7 +422,7 @@ func (m model) helpLine(width int) string {
 		}
 		return p.muted.Render(ansi.Truncate(compact, width, "…"))
 	}
-	bindings := [][2]string{{"←→", t("tabs_short")}, {"↑↓", t("select")}, {"Enter", t("attach")}, {"n", t("new")}, {"Ctrl+F", t("search_sessions")}, {"?", t("help")}, {"q", t("quit")}}
+	bindings := [][2]string{{"Tab", t("tabs_short")}, {"↑↓", t("select")}, {"Enter", t("attach")}, {"n", t("new")}, {"Ctrl+F", t("search_sessions")}, {"?", t("help")}, {"q", t("quit")}}
 	items := []string{}
 	for _, binding := range bindings {
 		items = append(items, p.accent.Render(binding[0])+" "+p.muted.Render(binding[1]))
@@ -431,7 +431,7 @@ func (m model) helpLine(width int) string {
 	if ansi.StringWidth(line) <= width {
 		return line
 	}
-	for _, compact := range []string{"←→ ↑↓ Enter n Ctrl+F ? q", "Enter n Ctrl+F ? q", "? q"} {
+	for _, compact := range []string{"Tab ↑↓ Enter n Ctrl+F ? q", "Enter n Ctrl+F ? q", "? q"} {
 		if ansi.StringWidth(compact) <= width {
 			return p.muted.Render(compact)
 		}
@@ -598,7 +598,7 @@ func (m model) helpView(width int) []string {
 	lines = append(lines, "")
 	addSection(t("help_section_list"), [][2]string{
 		{"Enter / H", t("help_enter") + " / " + t("open_full_history")},
-		{"↑/↓ · ←/→", t("select") + " / " + t("tabs")},
+		{"↑/↓ · Tab", t("select") + " / " + t("tabs")},
 		{"[ / ]", t("help_scroll_preview")},
 		{"n", t("new")},
 		{"g", t("move_to_group")},

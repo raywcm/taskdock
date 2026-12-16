@@ -8,7 +8,6 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
-	"github.com/raywcm/taskdock/internal/task"
 )
 
 // tabIndexAt maps a terminal X column on the tab bar row (Y == 2) to a tab index,
@@ -289,10 +288,7 @@ func (m model) handleMouseClick(click tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 					m.previewOffset = 0
 				}
 				if isGroupHeader(e) {
-					if m.collapsed == nil {
-						m.collapsed = make(map[task.ID]bool)
-					}
-					m.collapsed[e.id] = !m.collapsed[e.id]
+					m.setCollapsed(e.id, !e.collapsed)
 					m.cursors[tabRunning] = refreshedEntryCursor(m.sessionEntries(), e.id, m.cursors[tabRunning])
 					return m, nil
 				}

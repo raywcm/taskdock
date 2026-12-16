@@ -264,11 +264,12 @@ func TestTabsKeepIndependentSelectionAndActionsUseFullIDs(t *testing.T) {
 	m := readyModel(t)
 	m, _ = press(m, tea.KeyDown)
 	selected := m.tasks[1].Spec.ID
-	m, _ = press(m, tea.KeyRight)
+	m, _ = press(m, tea.KeyTab)
 	if m.tab != m.settingsTab() {
-		t.Fatal("right arrow did not select settings tab")
+		t.Fatal("Tab did not select settings tab")
 	}
-	m, _ = press(m, tea.KeyLeft)
+	next, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyTab, Mod: tea.ModShift})
+	m = next.(model)
 	r, _ := m.current()
 	if m.tab != tabRunning || r.Spec.ID != selected {
 		t.Fatal("lost selection across tab switch")
@@ -424,7 +425,7 @@ func TestStopRequiresExplicitConfirmation(t *testing.T) {
 		}
 	}
 	m := readyModel(t)
-	m, _ = press(m, tea.KeyLeft)
+	m, _ = press(m, tea.KeyTab)
 	m, cmd := press(m, 's')
 	if cmd != nil || m.mode == "stop" {
 		t.Fatal("offered stop outside running tab")
@@ -479,11 +480,11 @@ func TestStopAllowsConcurrentOperationsOnOtherTasks(t *testing.T) {
 		t.Fatalf("refresh unexpectedly resurrected stopping task: %+v", rows)
 	}
 	// Other tasks remain immediately operable (attach or stop concurrently).
-	m, _ = press(m, tea.KeyLeft)
+	m, _ = press(m, tea.KeyTab)
 	if m.tab != m.settingsTab() {
 		t.Fatal("could not switch tabs while stops are pending")
 	}
-	m, _ = press(m, tea.KeyRight)
+	m, _ = press(m, tea.KeyTab)
 	m, attachCmd := press(m, tea.KeyEnter)
 	if attachCmd == nil || m.selected.Kind != "attach" || m.selected.ID != second.Spec.ID {
 		t.Fatalf("could not attach to remaining task while stop was in flight: %+v", m.selected)
@@ -614,7 +615,13 @@ func TestSettingsTabAndNavigationPreservesSelections(t *testing.T) {
 	m := readyModel(t)
 	m, _ = press(m, tea.KeyDown)
 	selected := m.tasks[1].Spec.ID
+	// Left/right on a flat session must not accidentally jump tabs.
 	m, _ = press(m, tea.KeyRight)
+	m, _ = press(m, tea.KeyLeft)
+	if m.tab != tabRunning {
+		t.Fatal("left/right on session list unexpectedly switched tabs")
+	}
+	m, _ = press(m, tea.KeyTab)
 	if m.tab != m.settingsTab() || m.mode != "settings" || m.settingsEditing {
 		t.Fatal("settings is not the second navigation tab")
 	}
@@ -625,24 +632,32 @@ func TestSettingsTabAndNavigationPreservesSelections(t *testing.T) {
 	if !strings.Contains(view, "Sessions 2") || !strings.Contains(view, "Settings") {
 		t.Fatal("settings lost the common tab strip", view)
 	}
+	// Left/right in Settings navigation mode must not leave Settings before entering edit mode.
+	m, _ = press(m, tea.KeyLeft)
 	m, _ = press(m, tea.KeyRight)
+	if m.tab != m.settingsTab() {
+		t.Fatal("left/right in settings navigation unexpectedly switched tabs")
+	}
+	m, _ = press(m, tea.KeyTab)
 	r, _ := m.current()
 	if m.tab != tabRunning || r.Spec.ID != selected {
 		t.Fatal("tab cycle lost running selection")
 	}
-	m, _ = press(m, tea.KeyLeft)
+	next, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyTab, Mod: tea.ModShift})
+	m = next.(model)
 	if m.tab != m.settingsTab() {
-		t.Fatal("left did not wrap to settings")
+		t.Fatal("Shift+Tab did not wrap to settings")
 	}
-	m, _ = press(m, tea.KeyLeft)
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyTab, Mod: tea.ModShift})
+	m = next.(model)
 	if m.tab != tabRunning {
-		t.Fatal("settings left arrow did not return to sessions")
+		t.Fatal("settings Shift+Tab did not return to sessions")
 	}
 }
 
 func TestLeavingSettingsDiscardsPreviewAndHelpReturnsToSettings(t *testing.T) {
 	m := readyModel(t)
-	m, _ = press(m, tea.KeyLeft)
+	m, _ = press(m, tea.KeyTab)
 	m, _ = press(m, tea.KeyEnter)
 	m, _ = press(m, tea.KeyLeft)
 	if m.locale().Language != "zh-CN" {
@@ -652,7 +667,7 @@ func TestLeavingSettingsDiscardsPreviewAndHelpReturnsToSettings(t *testing.T) {
 	if m.tab != tabRunning || m.locale().Language != "en" || m.settingsEditing || m.catalog.(*fakeBackend).saved {
 		t.Fatal("leaving settings persisted or retained unsaved preview")
 	}
-	m, _ = press(m, tea.KeyLeft)
+	m, _ = press(m, tea.KeyTab)
 	m, _ = press(m, tea.KeyF1)
 	m, _ = press(m, tea.KeyEscape)
 	if m.tab != m.settingsTab() || m.mode != "settings" || m.settingsEditing {
@@ -667,7 +682,7 @@ func TestLeavingSettingsDiscardsPreviewAndHelpReturnsToSettings(t *testing.T) {
 func TestRefreshOnSettingsDoesNotIndexTaskCursor(t *testing.T) {
 	m := readyModel(t)
 	m.initial = m.tasks[1].Spec.ID
-	m, _ = press(m, tea.KeyLeft)
+	m, _ = press(m, tea.KeyTab)
 	next, _ := m.Update(loaded{tasks: m.tasks, generation: m.generation})
 	m = next.(model)
 	if m.tab != m.settingsTab() || m.state().Tab != "settings" {
@@ -716,7 +731,7 @@ func TestSingleLineHelpAndAllLanguages(t *testing.T) {
 			}
 		}
 		full := ansi.Strip(m.helpLine(500))
-		for _, key := range []string{"←→", "↑↓", "Enter", "n", "Ctrl+F", "?", "q"} {
+		for _, key := range []string{"Tab", "↑↓", "Enter", "n", "Ctrl+F", "?", "q"} {
 			if !strings.Contains(full, key) {
 				t.Fatalf("%s help lost %s", option.Code, key)
 			}
@@ -807,7 +822,7 @@ func TestBusyConnectionOpensSafeLocalizedMenu(t *testing.T) {
 		t.Fatal("Esc did not cancel connection choices")
 	}
 	m = readyModel(t)
-	m, _ = press(m, tea.KeyLeft)
+	m, _ = press(m, tea.KeyTab)
 	m, cmd := press(m, 'c')
 	if cmd != nil || m.mode == "connect" {
 		t.Fatal("offered connections outside running tab")
@@ -1238,10 +1253,20 @@ func TestPluginTabInPlaceControlAndSettingsToggle(t *testing.T) {
 		t.Fatalf("localized plugin title missing from tab bar: %q", ansi.Strip(m.tabs(100)))
 	}
 
-	// Sessions -> Plugin (metra)
-	m, cmd := press(m, tea.KeyRight)
+	// Sessions -> Plugin (metra) uses Tab; left/right on preview tab must not jump away.
+	m, _ = press(m, tea.KeyRight)
+	if m.tab != tabRunning {
+		t.Fatalf("right arrow unexpectedly left Sessions tab: tab=%d", m.tab)
+	}
+	m, cmd := press(m, tea.KeyTab)
 	if _, ok := m.currentPlugin(); !ok || cmd == nil {
 		t.Fatalf("did not enter plugin tab and open session: tab=%d cmd=%v", m.tab, cmd != nil)
+	}
+	pluginTab := m.tab
+	m, _ = press(m, tea.KeyLeft)
+	m, _ = press(m, tea.KeyRight)
+	if m.tab != pluginTab {
+		t.Fatalf("left/right on unfocused plugin tab unexpectedly left plugin tab: tab=%d want=%d", m.tab, pluginTab)
 	}
 	next, waitCmd := m.Update(runCmd(cmd))
 	m = next.(model)
@@ -1551,7 +1576,7 @@ func TestPluginKeepAliveAndFocusedMouseForwarding(t *testing.T) {
 	m.width, m.height = 100, 30
 
 	// Enter plugin tab and open keep-alive session.
-	m, cmd := press(m, tea.KeyRight)
+	m, cmd := press(m, tea.KeyTab)
 	next, waitCmd := m.Update(runCmd(cmd))
 	m = next.(model)
 	sess.ch <- protocol.PreviewMessage{Lines: []string{"row-1", "row-2"}, Cols: 100, Rows: 25}
@@ -1593,18 +1618,20 @@ func TestPluginKeepAliveAndFocusedMouseForwarding(t *testing.T) {
 	}
 
 	// Leaving a keep-alive plugin tab stashes the session instead of closing it.
-	m, _ = press(m, tea.KeyLeft)
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyTab, Mod: tea.ModShift})
+	m = next.(model)
 	if sess.closed {
 		t.Fatal("keep-alive plugin session was closed on tab leave")
 	}
 	// Switching back reuses the stashed session with zero extra OpenPluginSession calls.
-	m, _ = press(m, tea.KeyRight)
+	m, _ = press(m, tea.KeyTab)
 	if f.pluginOpenCalls != 1 || m.pluginSession != sess {
 		t.Fatalf("keep-alive plugin was reopened instead of resumed: opens=%d", f.pluginOpenCalls)
 	}
 
 	// Quitting closes the keep-alive session cleanly.
-	m, _ = press(m, tea.KeyLeft)
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyTab, Mod: tea.ModShift})
+	m = next.(model)
 	m, _ = press(m, 'q')
 	if !sess.closed {
 		t.Fatal("quitting did not close stashed keep-alive plugin session")
@@ -1663,12 +1690,13 @@ func TestPluginPoolPersistsKeepAliveAcrossAttach(t *testing.T) {
 
 	// Open Monitor tab once, receive frame, switch back to Sessions, then attach via Enter.
 	var cmd tea.Cmd
-	m, cmd = press(m, tea.KeyRight)
+	m, cmd = press(m, tea.KeyTab)
 	next, cmd = m.Update(runCmd(cmd))
 	m = next.(model)
 	next, _ = m.Update(runCmd(cmd))
 	m = next.(model)
-	m, _ = press(m, tea.KeyLeft)
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyTab, Mod: tea.ModShift})
+	m = next.(model)
 	m, _ = press(m, tea.KeyEnter)
 	if m.selected.Kind != "attach" {
 		t.Fatalf("expected attach selection, got %+v", m.selected)
@@ -1685,7 +1713,7 @@ func TestPluginPoolPersistsKeepAliveAcrossAttach(t *testing.T) {
 		Version:    "0.10.19-test",
 	})
 	m2.width, m2.height = 100, 28
-	m2, _ = press(m2, tea.KeyRight)
+	m2, _ = press(m2, tea.KeyTab)
 	if f.pluginOpenCalls != 1 || m2.pluginSession != sess {
 		t.Fatalf("expected pool to resume existing keep-alive session: opens=%d reused=%v", f.pluginOpenCalls, m2.pluginSession == sess)
 	}
@@ -2122,5 +2150,82 @@ func TestShiftMoveReordersGroupsAcrossTopLevelSlots(t *testing.T) {
 	}
 	if !slices.Equal(f.savedOrder, want3) {
 		t.Fatalf("persisted order = %v, want %v", f.savedOrder, want3)
+	}
+}
+
+func TestLeftRightTreeCollapseExpandWithoutSwitchingTabs(t *testing.T) {
+	g1 := record(t, "alpha/one", task.Running)
+	g2 := record(t, "alpha/two", task.Running)
+	f := &fakeBackend{
+		records: []task.Record{g1, g2},
+		tmuxSessions: []service.TmuxSession{{
+			ID:      "$0",
+			Name:    "work",
+			Windows: 2,
+			WindowList: []service.TmuxWindow{
+				{Index: 0, Name: "zsh", Active: true},
+				{Index: 1, Name: "vim"},
+			},
+		}},
+		settings: config.Settings{Language: "en", RefreshSeconds: 2, ShowTmux: true},
+	}
+	m := newModel(context.Background(), f, nil, Options{Version: "0.10.25-test", IncludeTmux: true})
+	m.width, m.height = 120, 28
+	next, _ := m.Update(m.startLoad()())
+	m = next.(model)
+
+	// Move onto child alpha/two -> left jumps to parent header without collapsing yet.
+	m, _ = press(m, tea.KeyDown)
+	m, _ = press(m, tea.KeyDown)
+	cur, ok := m.currentEntry()
+	if !ok || cur.id != g2.Spec.ID {
+		t.Fatalf("expected child g2, got %+v", cur)
+	}
+	m, _ = press(m, tea.KeyLeft)
+	cur, ok = m.currentEntry()
+	if m.tab != tabRunning || !ok || cur.id != "group:alpha" || cur.collapsed {
+		t.Fatalf("left from child should jump to expanded parent header: tab=%d cur=%+v", m.tab, cur)
+	}
+
+	// Second left on expanded header collapses it; right expands it back.
+	m, _ = press(m, tea.KeyLeft)
+	cur, ok = m.currentEntry()
+	if m.tab != tabRunning || !ok || cur.id != "group:alpha" || !cur.collapsed {
+		t.Fatalf("left on expanded header should collapse group: tab=%d cur=%+v", m.tab, cur)
+	}
+	if !m.collapsed["group:alpha"] {
+		t.Fatal("collapsed map did not record group:alpha")
+	}
+	m, _ = press(m, tea.KeyRight)
+	cur, ok = m.currentEntry()
+	if m.tab != tabRunning || !ok || cur.id != "group:alpha" || cur.collapsed {
+		t.Fatalf("right on collapsed header should expand group: tab=%d cur=%+v", m.tab, cur)
+	}
+	if _, exists := m.collapsed["group:alpha"]; exists {
+		t.Fatal("expanding group left stale false entry in collapsed map")
+	}
+
+	// Multi-window tmux session supports h/l collapse & expand too.
+	for i, e := range m.sessionEntries() {
+		if e.id == "tmux:work" {
+			m.cursors[tabRunning] = i
+			break
+		}
+	}
+	m, _ = press(m, tea.KeyDown) // tmux:work:0 child window
+	m, _ = press(m, 'h')
+	cur, ok = m.currentEntry()
+	if m.tab != tabRunning || !ok || cur.id != "tmux:work" || cur.collapsed {
+		t.Fatalf("h from tmux child should jump to parent tmux:work: tab=%d cur=%+v", m.tab, cur)
+	}
+	m, _ = press(m, 'h')
+	cur, _ = m.currentEntry()
+	if m.tab != tabRunning || !cur.collapsed {
+		t.Fatalf("h on tmux header should collapse: tab=%d cur=%+v", m.tab, cur)
+	}
+	m, _ = press(m, 'l')
+	cur, _ = m.currentEntry()
+	if m.tab != tabRunning || cur.collapsed {
+		t.Fatalf("l on collapsed tmux header should expand: tab=%d cur=%+v", m.tab, cur)
 	}
 }

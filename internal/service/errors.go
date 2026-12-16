@@ -11,6 +11,8 @@ const (
 	CodeInvalidRequest    = "invalid_request"
 	CodeTimeout           = "timeout"
 	CodeResourceExhausted = "resource_exhausted"
+	CodePermissionDenied  = "permission_denied"
+	CodeInvalidMetadata   = "invalid_metadata"
 )
 
 // Error pairs a stable machine-readable code with a human-readable message.

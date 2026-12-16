@@ -439,6 +439,74 @@ func FrameError(frame protocol.Frame) error {
 	return &RemoteError{Code: message.Code, Message: message.Message}
 }
 
+// RecoverRuntime asks a live broker for its current runtime using only the
+// task ID, which is useful when runtime.json is unreadable on disk.
+func RecoverRuntime(ctx context.Context, state string, id task.ID) (task.Runtime, error) {
+	name, err := SocketPath(state, id)
+	if err != nil {
+		return task.Runtime{}, err
+	}
+	conn, err := (&net.Dialer{Timeout: Timeout}).DialContext(ctx, "unix", name)
+	if err != nil {
+		return task.Runtime{}, err
+	}
+	u := conn.(*net.UnixConn)
+	fail := func(err error) (task.Runtime, error) {
+		u.Close()
+		return task.Runtime{}, err
+	}
+	cancel := context.AfterFunc(ctx, func() { u.Close() })
+	defer cancel()
+	if err := Authenticate(u); err != nil {
+		return fail(err)
+	}
+	_ = u.SetDeadline(time.Now().Add(Timeout))
+	s := &Session{Conn: u, Encoder: protocol.NewEncoder(u)}
+	hello := protocol.HelloMessage{TaskID: id, Mode: "control", Recover: true}
+	if err := s.sendWithTimeout(JSON(protocol.Hello, hello), Timeout); err != nil {
+		return fail(err)
+	}
+	frame, err := protocol.Read(u)
+	if err != nil {
+		return fail(err)
+	}
+	if frame.Kind == protocol.Error {
+		return fail(FrameError(frame))
+	}
+	if frame.Kind != protocol.Welcome {
+		return fail(errors.New("expected broker welcome"))
+	}
+	var welcome protocol.WelcomeMessage
+	if err := Decode(frame.Payload, &welcome); err != nil {
+		return fail(err)
+	}
+	if welcome.TaskID != id || welcome.InstanceID.Validate() != nil {
+		return fail(errors.New("broker identity mismatch"))
+	}
+	_ = u.SetDeadline(time.Now().Add(Timeout))
+	if err := s.Send(protocol.Frame{Kind: protocol.Ping}); err != nil {
+		return fail(err)
+	}
+	pong, err := protocol.Read(u)
+	if err != nil {
+		return fail(err)
+	}
+	if pong.Kind == protocol.Error {
+		return fail(FrameError(pong))
+	}
+	if pong.Kind != protocol.Pong {
+		return fail(errors.New("expected broker state"))
+	}
+	var result task.Runtime
+	if err := Decode(pong.Payload, &result); err != nil {
+		return fail(err)
+	}
+	if err := result.Validate(); err != nil || result.TaskID != id {
+		return fail(errors.New("invalid broker state identity"))
+	}
+	return result, nil
+}
+
 func Query(ctx context.Context, state string, r task.Runtime, stop bool) (task.Runtime, error) {
 	s, err := Connect(ctx, state, r, "control", nil)
 	if err != nil {

@@ -115,6 +115,14 @@ func TestCLIEdgeCaseValidation(t *testing.T) {
 	}
 }
 
+func TestLogsRejectsNegativeTailEvenWithLines(t *testing.T) {
+	root := NewRoot()
+	root.SetArgs([]string{"--state-dir", filepath.Join(t.TempDir(), "state"), "logs", "x", "--lines", "1", "--tail", "-1"})
+	if err := root.Execute(); service.ErrorCode(err) != service.CodeInvalidRequest {
+		t.Fatalf("expected invalid_request for negative --tail with --lines, got %v", err)
+	}
+}
+
 func TestPluginCLIAddListRemove(t *testing.T) {
 	stateDir := filepath.Join(t.TempDir(), "state")
 	run := func(args ...string) (string, error) {

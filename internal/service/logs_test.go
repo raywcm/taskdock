@@ -3,6 +3,7 @@ package service
 import (
 	"bytes"
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -249,6 +250,96 @@ func TestLogsSkipsUnsafeArchivedGenerationAndExplainsCurrent(t *testing.T) {
 	_, err = m.Logs(ctx, r.Spec.Name, false, 0)
 	if ErrorCode(err) != CodePermissionDenied || !strings.Contains(err.Error(), path) || !strings.Contains(err.Error(), "0644") || !strings.Contains(err.Error(), "chmod 600") {
 		t.Fatalf("unsafe current log error = %v", err)
+	}
+}
+
+func logTestManager(t *testing.T, name, content string) (*Manager, task.Record, string) {
+	t.Helper()
+	ctx := context.Background()
+	m, err := New(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := nameRecord(name)
+	if err := m.Store.Create(ctx, r.Spec); err != nil {
+		t.Fatal(err)
+	}
+	done := 0
+	if err := m.Store.SaveRuntime(ctx, task.Runtime{SchemaVersion: 1, TaskID: r.Spec.ID, InstanceID: r.Spec.ID, State: task.Exited, ExitCode: &done, UpdatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	path, err := m.Store.Path(r.Spec.ID, "output.log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return m, r, path
+}
+
+func TestLogsRejectsNegativeTailWithCode(t *testing.T) {
+	m, r, _ := logTestManager(t, "negtail", "hello\n")
+	if _, err := m.Logs(context.Background(), r.Spec.Name, false, -1); ErrorCode(err) != CodeInvalidRequest {
+		t.Fatalf("expected invalid_request for negative tail, got %v", err)
+	}
+	if err := m.FollowLogs(context.Background(), r.Spec.Name, false, -1, io.Discard); ErrorCode(err) != CodeInvalidRequest {
+		t.Fatalf("expected invalid_request for negative follow tail, got %v", err)
+	}
+}
+
+func TestLogsTextTailDoesNotLeakEscapePayload(t *testing.T) {
+	const visible = "HELLO"
+	payload := strings.Repeat("X", 100) + "\x1b[31m" + visible + "\x1b[0m"
+	m, r, path := logTestManager(t, "escape-tail", payload)
+	ctx := context.Background()
+	for tail := 1; tail <= 14; tail++ {
+		got, err := m.Logs(ctx, r.Spec.Name, false, tail)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasSuffix(visible, string(got)) {
+			t.Fatalf("tail %d leaked escape payload: %q", tail, got)
+		}
+	}
+	if got, err := m.Logs(ctx, r.Spec.Name, false, 14); err != nil || string(got) != visible {
+		t.Fatalf("tail 14 = %q (%v), want %q", got, err, visible)
+	}
+
+	// A DCS payload far longer than the tail window must stay suppressed too.
+	dcs := strings.Repeat("X", 100) + "\x1bP" + strings.Repeat("D", 70000) + "\x1b\\" + "TAIL\n"
+	if err := os.WriteFile(path, []byte(dcs), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tail := range []int{1000, len(dcs)} {
+		got, err := m.Logs(ctx, r.Spec.Name, false, tail)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(got), "D") {
+			t.Fatalf("tail %d leaked DCS payload (%d bytes)", tail, len(got))
+		}
+		if want := "TAIL\n"; tail == 1000 && string(got) != want {
+			t.Fatalf("tail 1000 = %q, want %q", got, want)
+		}
+	}
+}
+
+func TestFollowLogsLinesZeroPrintsNoInitialLines(t *testing.T) {
+	m, r, _ := logTestManager(t, "lines-zero", "old-line\nsecond\n")
+	var buf bytes.Buffer
+	if err := m.FollowLogsLines(context.Background(), r.Spec.Name, false, 64*1024, 0, &buf); err != nil {
+		t.Fatal(err)
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("lines=0 follow printed history: %q", buf.String())
+	}
+	buf.Reset()
+	if err := m.FollowLogsLines(context.Background(), r.Spec.Name, false, 64*1024, 1, &buf); err != nil {
+		t.Fatal(err)
+	}
+	if buf.String() != "second\n" {
+		t.Fatalf("lines=1 follow = %q", buf.String())
 	}
 }
 

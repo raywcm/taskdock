@@ -491,6 +491,19 @@ func TestShadowPreviewSnapshotAndWatch(t *testing.T) {
 	}
 }
 
+func TestShadowPreviewSnapshotExcludesTrailingEmptyCursorRow(t *testing.T) {
+	s := newShadowScreen(task.Size{Rows: 10, Cols: 40})
+	defer s.Close()
+
+	s.Write([]byte("one\r\ntwo\r\nthree\r\n"))
+	if got := s.PreviewSnapshot(1).Lines; len(got) != 1 || got[0] != "three" {
+		t.Fatalf("--lines 1 = %q, want [three]", got)
+	}
+	if got := s.PreviewSnapshot(2).Lines; len(got) != 2 || got[0] != "two" || got[1] != "three" {
+		t.Fatalf("--lines 2 = %q, want [two three]", got)
+	}
+}
+
 func TestAltScreenSnapshotPreservesWrappedURLAndOSC8(t *testing.T) {
 	s := newShadowScreen(task.Size{Rows: 8, Cols: 32})
 	defer s.Close()

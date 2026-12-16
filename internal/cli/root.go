@@ -674,6 +674,9 @@ func NewRoot() *cobra.Command {
 		if useLines && logLines < 0 {
 			return &service.Error{Code: service.CodeInvalidRequest, Message: "lines must be non-negative"}
 		}
+		if tail < 0 {
+			return &service.Error{Code: service.CodeInvalidRequest, Message: "tail must be non-negative"}
+		}
 		if !follow {
 			var data []byte
 			if useLines {

@@ -45,6 +45,39 @@ type TmuxSession struct {
 
 const tmuxQueryTimeout = 1500 * time.Millisecond
 
+// tmux 3.7c replaces control characters (including TAB) in -F output with '_',
+// so fields are separated by a printable delimiter and free-form values are
+// escaped with the q: format modifier (backslash-prefixed shell metacharacters).
+const tmuxFieldSep = "|"
+
+func splitTmuxFields(line string) []string {
+	fields := make([]string, 0, 10)
+	var cur strings.Builder
+	escaped := false
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if escaped {
+			cur.WriteByte(c)
+			escaped = false
+			continue
+		}
+		switch c {
+		case '\\':
+			escaped = true
+		case '|':
+			fields = append(fields, cur.String())
+			cur.Reset()
+		default:
+			cur.WriteByte(c)
+		}
+	}
+	if escaped {
+		cur.WriteByte('\\')
+	}
+	fields = append(fields, cur.String())
+	return fields
+}
+
 func isTmuxEmptyError(out []byte, err error) bool {
 	if errors.Is(err, exec.ErrNotFound) {
 		return true
@@ -64,12 +97,12 @@ func parseTmuxSessions(raw string) []TmuxSession {
 	lines := strings.Split(raw, "\n")
 	out := make([]TmuxSession, 0, len(lines))
 	for _, line := range lines {
-		parts := strings.Split(line, "\t")
+		parts := splitTmuxFields(line)
 		if len(parts) < 8 {
 			continue
 		}
-		name := strings.TrimSpace(parts[1])
-		if name == "" {
+		name := parts[1]
+		if strings.TrimSpace(name) == "" {
 			continue
 		}
 		createdSec, _ := strconv.ParseInt(strings.TrimSpace(parts[2]), 10, 64)
@@ -89,7 +122,7 @@ func parseTmuxSessions(raw string) []TmuxSession {
 			panePID, _ = strconv.Atoi(strings.TrimSpace(parts[8]))
 		}
 		if len(parts) >= 10 {
-			paneTitle = strings.TrimSpace(parts[9])
+			paneTitle = parts[9]
 		}
 		out = append(out, TmuxSession{
 			ID:         strings.TrimSpace(parts[0]),
@@ -98,8 +131,8 @@ func parseTmuxSessions(raw string) []TmuxSession {
 			ActivityAt: activityAt,
 			Windows:    windows,
 			Attached:   attached,
-			Command:    strings.TrimSpace(parts[6]),
-			Dir:        strings.TrimSpace(parts[7]),
+			Command:    parts[6],
+			Dir:        parts[7],
 			PanePID:    panePID,
 			PaneTitle:  paneTitle,
 		})
@@ -120,22 +153,22 @@ func parseTmuxWindows(raw string) map[string][]TmuxWindow {
 	}
 	bySession := make(map[string][]TmuxWindow)
 	for _, line := range strings.Split(raw, "\n") {
-		parts := strings.Split(line, "\t")
+		parts := splitTmuxFields(line)
 		if len(parts) < 7 {
 			continue
 		}
-		sessName := strings.TrimSpace(parts[0])
-		if sessName == "" {
+		sessName := parts[0]
+		if strings.TrimSpace(sessName) == "" {
 			continue
 		}
 		idx, err := strconv.Atoi(strings.TrimSpace(parts[1]))
 		if err != nil {
 			continue
 		}
-		winName := strings.TrimSpace(parts[2])
+		winName := parts[2]
 		active := strings.TrimSpace(parts[3]) == "1"
-		cmd := strings.TrimSpace(parts[4])
-		dir := strings.TrimSpace(parts[5])
+		cmd := parts[4]
+		dir := parts[5]
 		actSec, _ := strconv.ParseInt(strings.TrimSpace(parts[6]), 10, 64)
 		var actAt time.Time
 		if actSec > 0 {
@@ -147,7 +180,7 @@ func parseTmuxWindows(raw string) map[string][]TmuxWindow {
 			panePID, _ = strconv.Atoi(strings.TrimSpace(parts[7]))
 		}
 		if len(parts) >= 9 {
-			paneTitle = strings.TrimSpace(parts[8])
+			paneTitle = parts[8]
 		}
 		bySession[sessName] = append(bySession[sessName], TmuxWindow{
 			Index:      idx,
@@ -173,7 +206,18 @@ func (m *Manager) ListTmuxSessions(ctx context.Context) ([]TmuxSession, error) {
 		return nil, nil
 	}
 	qctx, cancel := context.WithTimeout(ctx, tmuxQueryTimeout)
-	sessFmt := "#{session_id}\t#{session_name}\t#{session_created}\t#{session_windows}\t#{session_attached}\t#{session_activity}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_pid}\t#{pane_title}"
+	sessFmt := strings.Join([]string{
+		"#{session_id}",
+		"#{q:session_name}",
+		"#{session_created}",
+		"#{session_windows}",
+		"#{session_attached}",
+		"#{session_activity}",
+		"#{q:pane_current_command}",
+		"#{q:pane_current_path}",
+		"#{pane_pid}",
+		"#{q:pane_title}",
+	}, tmuxFieldSep)
 	out, err := exec.CommandContext(qctx, "tmux", "list-sessions", "-F", sessFmt).CombinedOutput()
 	cancel()
 	if err != nil {
@@ -187,7 +231,17 @@ func (m *Manager) ListTmuxSessions(ctx context.Context) ([]TmuxSession, error) {
 		return nil, nil
 	}
 	wctx, wcancel := context.WithTimeout(ctx, tmuxQueryTimeout)
-	winFmt := "#{session_name}\t#{window_index}\t#{window_name}\t#{window_active}\t#{pane_current_command}\t#{pane_current_path}\t#{window_activity}\t#{pane_pid}\t#{pane_title}"
+	winFmt := strings.Join([]string{
+		"#{q:session_name}",
+		"#{window_index}",
+		"#{q:window_name}",
+		"#{window_active}",
+		"#{q:pane_current_command}",
+		"#{q:pane_current_path}",
+		"#{window_activity}",
+		"#{pane_pid}",
+		"#{q:pane_title}",
+	}, tmuxFieldSep)
 	wout, werr := exec.CommandContext(wctx, "tmux", "list-windows", "-a", "-F", winFmt).CombinedOutput()
 	wcancel()
 	if werr != nil {

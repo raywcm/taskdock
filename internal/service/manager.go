@@ -393,6 +393,11 @@ func (m *Manager) Rename(ctx context.Context, ref, name string) error {
 	if err != nil {
 		return err
 	}
+	next := r.Spec
+	next.Name = name
+	if err := next.Validate(); err != nil {
+		return &Error{Code: CodeInvalidRequest, Message: err.Error()}
+	}
 	return m.Store.Rename(ctx, r.Spec.ID, name)
 }
 func (m *Manager) Stop(ctx context.Context, ref string) error {

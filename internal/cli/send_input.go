@@ -78,15 +78,15 @@ func sendInputCommand(open func() (*service.Manager, error)) *cobra.Command {
 				}
 			}
 		}
+		if idle && len(data) > 48000 {
+			return &service.Error{Code: service.CodeInvalidRequest, Message: "input exceeds atomic idle input limit of 48000 bytes"}
+		}
 		if paste {
 			data = append(append([]byte("\x1b[200~"), data...), []byte("\x1b[201~")...)
 		}
 		if idle {
 			if enter {
 				data = append(data, '\r')
-			}
-			if len(data) > 48000 {
-				return errors.New("input exceeds atomic idle input limit of 48000 bytes")
 			}
 			return write(data)
 		}

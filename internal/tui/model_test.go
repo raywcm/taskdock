@@ -2180,3 +2180,29 @@ func TestShiftMoveReordersGroupsAcrossTopLevelSlots(t *testing.T) {
 		t.Fatalf("persisted order = %v, want %v", f.savedOrder, want3)
 	}
 }
+
+func TestRenameDialogResetsSharedInputAfterSearch(t *testing.T) {
+	longName := "long-task-name-" + strings.Repeat("abcdefghij", 4)
+	for _, query := range []string{"q", "abc", strings.Repeat("q", 60)} {
+		m := readyModel(t)
+		m.width, m.height = 100, 28
+		m.tasks[0].Spec.Name = longName
+
+		m.openSearch()
+		m.input.SetValue(query)
+		next, _ := m.updateSearch(tea.KeyPressMsg{Code: tea.KeyEscape})
+		m = next.(model)
+
+		m, _ = press(m, 'e')
+		if m.mode != "rename" {
+			t.Fatalf("query %q: e did not open rename dialog", query)
+		}
+		got := ansi.Strip(m.input.View())
+		if !strings.Contains(got, longName[len(longName)-10:]) {
+			t.Fatalf("query %q: rename input lost prefilled tail: %q", query, got)
+		}
+		if strings.TrimSpace(strings.TrimPrefix(got, "> ")) == "" {
+			t.Fatalf("query %q: rename input rendered blank", query)
+		}
+	}
+}

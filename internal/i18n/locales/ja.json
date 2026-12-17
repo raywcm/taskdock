@@ -28,6 +28,7 @@
     "stop": "履歴",
     "settings": "設定",
     "version": "バージョン",
+    "version_outdated": "バージョンが古い",
     "detach_short": "戻る",
     "loading": "セッションを読み込み中…",
     "empty_tmux": "tmux セッションはありません。",

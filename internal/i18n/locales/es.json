@@ -28,6 +28,7 @@
     "stop": "Historial",
     "settings": "Ajustes",
     "version": "Versión",
+    "version_outdated": "versión obsoleta",
     "detach_short": "volver",
     "loading": "Cargando sesiones…",
     "empty_tmux": "No hay sesiones de tmux.",

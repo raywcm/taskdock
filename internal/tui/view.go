@@ -562,7 +562,11 @@ func (m model) settingsView(width int) []string {
 		})
 	}
 	version := t("version") + "  v" + strings.TrimPrefix(m.version, "v")
-	lines := []string{m.header(width), "", m.tabs(width), p.rule(width), p.muted.Render(version), ""}
+	versionLine := p.muted.Render(version)
+	if versionOutdated(m.version, m.latestVersion) {
+		versionLine += "  " + p.accent.Bold(true).Render(t("version_outdated"))
+	}
+	lines := []string{m.header(width), "", m.tabs(width), p.rule(width), versionLine, ""}
 	labelWidth := min(24, max(10, width/2))
 	valueWidth := max(1, width-labelWidth-3)
 	visible := max(1, m.height-len(lines)-2)

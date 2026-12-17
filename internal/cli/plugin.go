@@ -8,11 +8,51 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"unicode"
 
 	"github.com/raywcm/taskdock/internal/config"
 	"github.com/raywcm/taskdock/internal/service"
 	"github.com/spf13/cobra"
 )
+
+func escapePluginField(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch r {
+		case '\\':
+			b.WriteString(`\\`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '\t':
+			b.WriteString(`\t`)
+		default:
+			if unicode.IsControl(r) {
+				if r <= 0xff {
+					fmt.Fprintf(&b, `\x%02x`, r)
+				} else {
+					fmt.Fprintf(&b, `\u%04x`, r)
+				}
+			} else {
+				b.WriteRune(r)
+			}
+		}
+	}
+	return b.String()
+}
+
+func samePluginDir(a, b string) bool {
+	aa, err := filepath.Abs(a)
+	if err != nil {
+		return false
+	}
+	bb, err := filepath.Abs(b)
+	if err != nil {
+		return false
+	}
+	return filepath.Clean(aa) == filepath.Clean(bb)
+}
 
 func pluginCommand(stateDir *string, openStore func() (*service.Manager, error)) *cobra.Command {
 	includeUser := func() bool {
@@ -46,11 +86,21 @@ func pluginCommand(stateDir *string, openStore func() (*service.Manager, error))
 			if err != nil {
 				return err
 			}
+			if includeUser() {
+				if _, err := config.UserPluginsDir(); err != nil {
+					return err
+				}
+			}
 			settings, err := m.Settings()
 			if err != nil {
 				settings = config.Defaults()
 			}
-			plugins := config.DiscoverPlugins(m.Store.Root(), includeUser())
+			plugins, issues := config.DiscoverPluginsWithIssues(m.Store.Root(), includeUser())
+			for _, issue := range issues {
+				if _, err := fmt.Fprintf(cmd.ErrOrStderr(), "warning: %v\n", issue); err != nil {
+					return err
+				}
+			}
 			if listJSON {
 				type item struct {
 					config.Plugin
@@ -88,8 +138,12 @@ func pluginCommand(stateDir *string, openStore func() (*service.Manager, error))
 				if p.KeepAlive {
 					extra = " [keep-alive]"
 				}
+				command := make([]string, len(p.Command))
+				for i, arg := range p.Command {
+					command[i] = escapePluginField(arg)
+				}
 				if _, err := fmt.Fprintf(cmd.OutOrStdout(), "%s\t%s\t%s\t%s%s\n",
-					p.ID, p.DisplayTitle(""), status, strings.Join(p.Command, " "), extra); err != nil {
+					p.ID, escapePluginField(p.DisplayTitle("")), status, strings.Join(command, " "), extra); err != nil {
 					return err
 				}
 			}
@@ -125,6 +179,14 @@ func pluginCommand(stateDir *string, openStore func() (*service.Manager, error))
 					"zh-CN": zh,
 				}
 			}
+			var overrideDir string
+			if includeUser() {
+				m, err := openStore()
+				if err != nil {
+					return err
+				}
+				overrideDir = filepath.Join(m.Store.Root(), "plugins")
+			}
 			dir, err := targetDir()
 			if err != nil {
 				return err
@@ -132,6 +194,16 @@ func pluginCommand(stateDir *string, openStore func() (*service.Manager, error))
 			dest, err := config.SavePlugin(dir, p)
 			if err != nil {
 				return err
+			}
+			if overrideDir != "" && !samePluginDir(overrideDir, dir) {
+				removed, rerr := config.RemovePlugin(overrideDir, p.ID)
+				if rerr == nil {
+					if _, err := fmt.Fprintf(cmd.ErrOrStderr(), "warning: removed overriding state-dir manifest %s\n", removed); err != nil {
+						return err
+					}
+				} else if !errors.Is(rerr, os.ErrNotExist) {
+					return fmt.Errorf("saved %s but could not remove overriding state-dir manifest: %w", dest, rerr)
+				}
 			}
 			if _, lookErr := exec.LookPath(command[0]); lookErr != nil {
 				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "warning: command %q not found on PATH yet\n", command[0])
@@ -176,15 +248,22 @@ func pluginCommand(stateDir *string, openStore func() (*service.Manager, error))
 					dirs = append(dirs, userDir)
 				}
 			}
+			removed := false
 			for _, dir := range dirs {
 				dest, err := config.RemovePlugin(dir, id)
 				if err == nil {
-					_, err = fmt.Fprintln(cmd.OutOrStdout(), dest)
-					return err
+					if _, err := fmt.Fprintln(cmd.OutOrStdout(), dest); err != nil {
+						return err
+					}
+					removed = true
+					continue
 				}
 				if !errors.Is(err, os.ErrNotExist) {
 					return err
 				}
+			}
+			if removed {
+				return nil
 			}
 			if dirErr != nil {
 				return dirErr

@@ -18,8 +18,8 @@ import (
 )
 
 type palette struct {
-	accent, muted lipgloss.Style
-	colorMode     string
+	accent, muted, selection lipgloss.Style
+	colorMode                string
 }
 
 func (p palette) rule(width int) string {
@@ -38,7 +38,10 @@ func (p palette) choice(label string, selected bool) string {
 }
 
 func (p palette) listChoice(label string, selected bool) string {
-	return p.choice(label, selected)
+	if selected {
+		return p.selection.Render("› " + label)
+	}
+	return "  " + label
 }
 
 func (m model) palette() palette {
@@ -47,7 +50,17 @@ func (m model) palette() palette {
 		settings = m.draft
 	}
 	mode := terminal.ResolveColorMode(settings.ColorMode, m.background)
-	return palette{accent: lipgloss.NewStyle().Foreground(terminal.TerminalAccent(mode)), muted: lipgloss.NewStyle().Faint(true), colorMode: mode}
+	accent := terminal.TerminalAccent(mode)
+	bg := lipgloss.Color("#2b3644")
+	if mode == "light" {
+		bg = lipgloss.Color("#e9eef3")
+	}
+	return palette{
+		accent:    lipgloss.NewStyle().Foreground(accent),
+		muted:     lipgloss.NewStyle().Faint(true),
+		selection: lipgloss.NewStyle().Foreground(accent).Background(bg).Bold(true),
+		colorMode: mode,
+	}
 }
 func (m model) header(width int) string {
 	p := m.palette()
@@ -381,7 +394,10 @@ func (m model) columns(width int) columns {
 	return c
 }
 func (p palette) card(line string, width int, selected bool) string {
-	return fit(p.arrow(line, selected), width)
+	if selected {
+		return p.selection.Render(fit("› "+line, width))
+	}
+	return fit("  "+line, width)
 }
 func (m model) helpLine(width int) string {
 	t, p := m.locale().Text, m.palette()
@@ -623,7 +639,7 @@ func (m model) connectionView(width int) []string {
 	}
 	for i, mode := range connectionModes {
 		line := t("mode_"+mode) + " · " + t("desc_"+mode)
-		lines = append(lines, p.listChoice(line, i == m.connectChoice))
+		lines = append(lines, p.listChoice(fit(line, max(1, width-2)), i == m.connectChoice))
 	}
 	return append(lines, "", m.status(width))
 }

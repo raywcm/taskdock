@@ -5,7 +5,6 @@ import (
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
-	"github.com/charmbracelet/x/ansi"
 	"github.com/raywcm/taskdock/internal/task"
 )
 
@@ -117,7 +116,7 @@ func (m model) searchView(width int) []string {
 			state = t("running")
 		}
 		label := fmt.Sprintf("%s [%s] · %s", safe(e.label), m.entryID(e), state)
-		label = ansi.Truncate(label, max(1, width-4), "…")
+		label = fit(label, max(1, width-2))
 		lines = append(lines, p.listChoice(label, i == cursor))
 	}
 	if count == 0 {

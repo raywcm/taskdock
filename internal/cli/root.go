@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/raywcm/taskdock/internal/config"
@@ -710,6 +711,8 @@ func NewRoot() *cobra.Command {
 		if ready == nil {
 			return errors.New("missing readiness pipe")
 		}
+		// The readiness pipe is broker-internal; task children must not inherit it.
+		syscall.CloseOnExec(3)
 		defer ready.Close()
 		return daemon.Run(cmd.Context(), state, task.ID(args[0]), ready)
 	}}

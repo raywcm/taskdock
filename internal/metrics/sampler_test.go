@@ -6,6 +6,7 @@ import (
 	"github.com/raywcm/taskdock/internal/task"
 	"os"
 	"os/exec"
+	"runtime"
 	"syscall"
 	"testing"
 	"time"
@@ -56,5 +57,71 @@ func TestLiveProcessSamplesMemoryAndCPU(t *testing.T) {
 	records[0].Runtime.BrokerPID = -1
 	if len(sampler.Sample(context.Background(), records)) != 0 {
 		t.Fatal("reported reused/unrelated process")
+	}
+}
+
+func TestSampleIncludesReparentedSessionChildren(t *testing.T) {
+	ready, output, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ready.Close()
+	cmd := exec.Command("/bin/sh", "-c", `/bin/sh -c "sleep 30 &"; printf 'ready\n'; while :; do sleep 1; done`)
+	cmd.Stdout = output
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	_ = output.Close()
+	defer func() { _ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); _ = cmd.Wait() }()
+	_ = ready.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if line, err := bufio.NewReader(ready).ReadString('\n'); err != nil || line != "ready\n" {
+		t.Fatalf("task did not become ready: %q, %v", line, err)
+	}
+	id, _ := task.NewID()
+	records := []task.Record{{Spec: task.Spec{ID: id}, Health: "online", Runtime: &task.Runtime{ChildPID: cmd.Process.Pid, BrokerPID: os.Getpid()}}}
+	sample := New().Sample(context.Background(), records)[id]
+	// Root shell, its foreground sleep, and the reparented background sleep
+	// that still shares the task's session/process group.
+	if sample.ProcessCount < 3 {
+		t.Fatalf("reparented child omitted from task process count: %+v", sample)
+	}
+}
+
+func TestSampleCountsShortLivedChildCPUViaCutime(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("cutime/cstime accounting is Linux-specific")
+	}
+	ready, output, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ready.Close()
+	cmd := exec.Command("/bin/sh", "-c", `printf 'ready\n'; while :; do /bin/sh -c 'i=0; while [ $i -lt 100000 ]; do i=$((i+1)); done'; done`)
+	cmd.Stdout = output
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	_ = output.Close()
+	defer func() { _ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); _ = cmd.Wait() }()
+	_ = ready.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if line, err := bufio.NewReader(ready).ReadString('\n'); err != nil || line != "ready\n" {
+		t.Fatalf("task did not become ready: %q, %v", line, err)
+	}
+	id, _ := task.NewID()
+	records := []task.Record{{Spec: task.Spec{ID: id}, Health: "online", Runtime: &task.Runtime{ChildPID: cmd.Process.Pid, BrokerPID: os.Getpid()}}}
+	sampler := New()
+	_ = sampler.Sample(context.Background(), records)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		time.Sleep(200 * time.Millisecond)
+		sample := sampler.Sample(context.Background(), records)[id]
+		if sample.CPUAvailable && sample.CPUPercent > 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("short-lived child CPU missed: %+v", sample)
+		}
 	}
 }

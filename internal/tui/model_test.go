@@ -2311,3 +2311,28 @@ func TestRenameDialogResetsSharedInputAfterSearch(t *testing.T) {
 		}
 	}
 }
+
+func TestSelectedRowsUseSubtleBackground(t *testing.T) {
+	m := readyModel(t)
+	m.background = color.Black
+	dark := m.palette()
+	m.background = color.White
+	light := m.palette()
+	if dark.selection.GetBackground() == nil || light.selection.GetBackground() == nil {
+		t.Fatal("selected rows have no background")
+	}
+	if dark.selection.GetBackground() == light.selection.GetBackground() {
+		t.Fatal("selected row background ignores dark/light mode")
+	}
+	if dark.selection.GetForeground() != ansi.Blue || light.selection.GetForeground() != ansi.Blue {
+		t.Fatal("selected row lost unified blue accent")
+	}
+	m.background = color.Black
+	card := m.palette().card("row", 40, true)
+	if ansi.StringWidth(card) != 40 || !strings.HasPrefix(ansi.Strip(card), "› ") {
+		t.Fatalf("selected card lost width or arrow: %q", ansi.Strip(card))
+	}
+	if plain := m.palette().card("row", 40, false); plain != "  row"+strings.Repeat(" ", 35) {
+		t.Fatalf("unselected card = %q", plain)
+	}
+}

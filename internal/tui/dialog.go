@@ -55,7 +55,7 @@ func (m model) dialogBody(textWidth int, p palette) []string {
 						label += " ✓"
 					}
 				}
-				body = append(body, p.listChoice(ansi.Truncate(label, max(1, textWidth-2), "…"), i == cursor))
+				body = append(body, p.listChoice(fit(label, max(1, textWidth-2)), i == cursor))
 			}
 		}
 		body = append(body, "", p.muted.Render(t("new_group_prompt")), m.input.View(), "", t("group_picker_hint"))

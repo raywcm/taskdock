@@ -3,7 +3,7 @@
 set -eu
 
 repo=https://github.com/raywcm/taskdock
-prefix=${HOME:?HOME is not set}/.local
+prefix=
 version=latest
 
 usage() {
@@ -29,6 +29,28 @@ while [ "$#" -gt 0 ]; do
     *) usage >&2; fail "unknown argument: $1" ;;
   esac
 done
+
+if [ -z "$prefix" ]; then
+  home=${HOME:?HOME is not set}
+  while [ "$home" != "/" ] && [ "${home%/}" != "$home" ]; do
+    home=${home%/}
+  done
+  prefix=${home%/}/.local
+fi
+while [ "$prefix" != "/" ] && [ "${prefix%/}" != "$prefix" ]; do
+  prefix=${prefix%/}
+done
+case "$prefix" in /*) ;; *) prefix=$PWD/$prefix ;; esac
+bin_dir=$prefix/bin
+if [ "$prefix" = "/" ]; then
+  bin_dir=/bin
+fi
+if [ -e "$bin_dir" ] && [ ! -d "$bin_dir" ]; then
+  fail "$bin_dir is not a directory"
+fi
+if [ -d "$bin_dir/tdock" ]; then
+  fail "install destination $bin_dir/tdock is a directory"
+fi
 
 case "$(uname -s)" in
   Linux) platform=linux ;;
@@ -69,7 +91,43 @@ case "$version" in
 esac
 case "$version" in v[0-9]*.[0-9]*.[0-9]*) ;; *) fail 'use a version such as v0.6.0' ;; esac
 
-temp=$(mktemp -d "${TMPDIR:-/tmp}/tdock-install.XXXXXX")
+temp_root=${TMPDIR:-/tmp}
+cleanup_stale_temp() {
+  for stale in "$temp_root"/tdock-install.*; do
+    if [ ! -d "$stale" ] || [ -L "$stale" ]; then
+      continue
+    fi
+    rest=${stale##*/tdock-install.}
+    pid=${rest%%.*}
+    case "$pid" in ''|*[!0-9]*) continue ;; esac
+    if [ "$pid" = "$$" ]; then
+      continue
+    fi
+    if kill -0 "$pid" 2>/dev/null; then
+      continue
+    fi
+    rm -rf "$stale" 2>/dev/null || true
+  done
+}
+cleanup_stale_stage() {
+  for stale in "$bin_dir"/.tdock.*; do
+    if [ ! -e "$stale" ] && [ ! -L "$stale" ]; then
+      continue
+    fi
+    rest=${stale##*/.tdock.}
+    pid=${rest%%.*}
+    case "$pid" in ''|*[!0-9]*) continue ;; esac
+    if [ "$pid" = "$$" ]; then
+      continue
+    fi
+    if kill -0 "$pid" 2>/dev/null; then
+      continue
+    fi
+    rm -f "$stale" 2>/dev/null || true
+  done
+}
+cleanup_stale_temp
+temp=$(mktemp -d "$temp_root/tdock-install.$$.XXXXXX")
 stage=
 cleanup() {
   [ -z "$stage" ] || rm -f "$stage"
@@ -97,15 +155,18 @@ tar -xzf "$temp/$archive" -C "$temp" tdock || fail 'cannot extract tdock'
 chmod 0755 "$temp/tdock"
 "$temp/tdock" --version || fail 'the downloaded binary cannot run on this system'
 
-case "$prefix" in /*) ;; *) prefix=$PWD/$prefix ;; esac
-mkdir -p "$prefix/bin"
-stage=$(mktemp "$prefix/bin/.tdock.XXXXXX")
+mkdir -p "$bin_dir"
+cleanup_stale_stage
+if [ -d "$bin_dir/tdock" ]; then
+  fail "install destination $bin_dir/tdock is a directory"
+fi
+stage=$(mktemp "$bin_dir/.tdock.$$.XXXXXX")
 cp "$temp/tdock" "$stage"
 chmod 0755 "$stage"
-mv -f "$stage" "$prefix/bin/tdock"
+mv -f "$stage" "$bin_dir/tdock"
 stage=
-printf 'Installed %s/bin/tdock\n' "$prefix"
+printf 'Installed %s\n' "$bin_dir/tdock"
 case ":${PATH:-}:" in
-  *":$prefix/bin:"*) ;;
-  *) printf 'Add %s/bin to PATH, then run tdock.\n' "$prefix" ;;
+  *":$bin_dir:"*) ;;
+  *) printf 'Add %s to PATH, then run tdock.\n' "$bin_dir" ;;
 esac

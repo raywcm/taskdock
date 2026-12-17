@@ -1748,14 +1748,25 @@ func TestNewSessionInheritsGroupAndLiveDir(t *testing.T) {
 	if m.mode != "new" || m.input.Value() != "agents/" || m.newDir != "/tmp/live-repo" {
 		t.Fatalf("unexpected group new defaults: mode=%q value=%q dir=%q", m.mode, m.input.Value(), m.newDir)
 	}
-	// Pressing Enter with trailing "agents/" expands to "agents/session1" and carries Dir directly.
+	// Pressing Enter preserves the trailing slash so the service allocates the
+	// numbered name under its catalog lock, while carrying Dir directly.
 	var cmd tea.Cmd
 	m, cmd = press(m, tea.KeyEnter)
-	if cmd == nil || m.selected.Kind != "new" || m.selected.Name != "agents/session1" {
-		t.Fatalf("expected generated grouped session name agents/session1, got %+v", m.selected)
+	if cmd == nil || m.selected.Kind != "new" || m.selected.Name != "agents/" {
+		t.Fatalf("expected deferred grouped auto-name agents/, got %+v", m.selected)
 	}
 	if m.selected.Dir != "/tmp/live-repo" {
 		t.Fatalf("expected inherited live dir, got %q", m.selected.Dir)
+	}
+}
+
+func TestNewSessionEmptySlashPrefixStillUsesRootAutoName(t *testing.T) {
+	m := readyModel(t)
+	m, _ = press(m, 'n')
+	m.input.SetValue("///")
+	m, cmd := press(m, tea.KeyEnter)
+	if cmd == nil || m.selected.Kind != "new" || m.selected.Name != "" {
+		t.Fatalf("all-slash new name should use service root auto-name, got %+v", m.selected)
 	}
 }
 

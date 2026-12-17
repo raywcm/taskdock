@@ -1306,15 +1306,16 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			if k == "enter" {
 				name := strings.TrimSpace(m.input.Value())
-				kind := m.mode
-				if kind == "new" && strings.HasSuffix(name, "/") {
-					if prefix := strings.TrimRight(name, "/"); prefix != "" {
-						name = service.NextSessionName(m.tasks, prefix)
-					} else {
+				// Keep a trailing slash so the service picks the numbered name
+				// under its catalog lock instead of racing on a stale snapshot.
+				if m.mode == "new" && strings.HasSuffix(name, "/") {
+					if prefix := strings.TrimRight(name, "/"); prefix == "" {
 						name = ""
+					} else {
+						name = prefix + "/"
 					}
 				}
-				return m.submitName(kind, name)
+				return m.submitName(m.mode, name)
 			}
 		} else {
 			switch k {

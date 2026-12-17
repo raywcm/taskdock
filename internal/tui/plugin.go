@@ -224,7 +224,7 @@ func (m *model) closeAllKeptPlugins() {
 
 func (m *model) pruneKeptPlugins() {
 	for id, kept := range m.keptPlugins {
-		if m.settings.PluginEnabled(id) {
+		if _, ok := m.pluginByID(id); ok && m.settings.PluginEnabled(id) {
 			continue
 		}
 		if kept != nil {
@@ -444,19 +444,68 @@ func (m model) pluginView(width int, plugin config.Plugin) []string {
 	return lines
 }
 
+// legacyControlByte maps a printable ASCII key to its C0 control byte.
+func legacyControlByte(code rune) (byte, bool) {
+	switch {
+	case code == '@' || code == ' ' || code == '2':
+		return 0, true
+	case code >= 'a' && code <= 'z':
+		return byte(code - 'a' + 1), true
+	case code >= 'A' && code <= 'Z':
+		return byte(code - 'A' + 1), true
+	case code >= '[' && code <= '_':
+		return byte(code - '[' + 27), true
+	case code >= '{' && code <= '~':
+		return byte(code - '{' + 27), true
+	case code == '?' || code == '8':
+		return 0x7f, true
+	case code == '3':
+		return 27, true
+	case code == '4':
+		return 28, true
+	case code == '5':
+		return 29, true
+	case code == '6':
+		return 30, true
+	case code == '7':
+		return 31, true
+	}
+	return 0, false
+}
+
+func keyCodeForModify(k tea.Key) (int, bool) {
+	if k.Code > 0 && k.Code < utf8.MaxRune && k.Code != tea.KeyExtended {
+		return int(k.Code), true
+	}
+	if k.Text != "" {
+		r, _ := utf8.DecodeRuneInString(k.Text)
+		if r != utf8.RuneError {
+			return int(r), true
+		}
+	}
+	return 0, false
+}
+
 // encodeKeyPress translates a Bubble Tea v2 KeyPressMsg into terminal input
 // bytes suitable for writing directly to an embedded plugin PTY.
 func encodeKeyPress(msg tea.KeyPressMsg) []byte {
 	k := msg.Key()
+	shift := k.Mod&tea.ModShift != 0
+	alt := k.Mod&tea.ModAlt != 0
+	ctrl := k.Mod&tea.ModCtrl != 0
+	meta := k.Mod&tea.ModMeta != 0
 	mod := 1
-	if k.Mod&tea.ModShift != 0 {
+	if shift {
 		mod += 1
 	}
-	if k.Mod&tea.ModAlt != 0 {
+	if alt {
 		mod += 2
 	}
-	if k.Mod&tea.ModCtrl != 0 {
+	if ctrl {
 		mod += 4
+	}
+	if meta {
+		mod += 8
 	}
 	csiMod := func(final byte) []byte {
 		if mod == 1 {
@@ -470,22 +519,54 @@ func encodeKeyPress(msg tea.KeyPressMsg) []byte {
 		}
 		return []byte(fmt.Sprintf("\x1b[%d;%d~", num, mod))
 	}
+	modifyOther := func(code int) []byte {
+		return []byte(fmt.Sprintf("\x1b[27;%d;%d~", mod, code))
+	}
 
 	switch k.Code {
+	case tea.KeyEscape:
+		if mod == 1 {
+			return []byte{'\x1b'}
+		}
+		return modifyOther(27)
 	case tea.KeyEnter:
-		return []byte{'\r'}
+		if mod == 1 {
+			return []byte{'\r'}
+		}
+		if mod == 3 {
+			return []byte("\x1b\r")
+		}
+		return modifyOther(13)
 	case tea.KeyTab:
-		if k.Mod&tea.ModShift != 0 {
+		if mod == 1 {
+			return []byte{'\t'}
+		}
+		if mod == 2 {
 			return []byte("\x1b[Z")
 		}
-		return []byte{'\t'}
+		return modifyOther(9)
 	case tea.KeyBackspace:
-		return []byte{'\x7f'}
+		if mod == 1 {
+			return []byte{'\x7f'}
+		}
+		if mod == 3 {
+			return []byte("\x1b\x7f")
+		}
+		return modifyOther(127)
 	case tea.KeySpace:
-		if k.Mod&tea.ModCtrl != 0 {
+		if mod == 1 {
+			return []byte{' '}
+		}
+		if ctrl && !shift && !meta {
+			if alt {
+				return []byte{'\x1b', 0}
+			}
 			return []byte{0}
 		}
-		return []byte{' '}
+		if mod == 3 {
+			return []byte("\x1b ")
+		}
+		return modifyOther(32)
 	case tea.KeyUp:
 		return csiMod('A')
 	case tea.KeyDown:
@@ -507,13 +588,25 @@ func encodeKeyPress(msg tea.KeyPressMsg) []byte {
 	case tea.KeyPgDown:
 		return tildeMod(6)
 	case tea.KeyF1:
-		return []byte("\x1bOP")
+		if mod == 1 {
+			return []byte("\x1bOP")
+		}
+		return csiMod('P')
 	case tea.KeyF2:
-		return []byte("\x1bOQ")
+		if mod == 1 {
+			return []byte("\x1bOQ")
+		}
+		return csiMod('Q')
 	case tea.KeyF3:
-		return []byte("\x1bOR")
+		if mod == 1 {
+			return []byte("\x1bOR")
+		}
+		return csiMod('R')
 	case tea.KeyF4:
-		return []byte("\x1bOS")
+		if mod == 1 {
+			return []byte("\x1bOS")
+		}
+		return csiMod('S')
 	case tea.KeyF5:
 		return tildeMod(15)
 	case tea.KeyF6:
@@ -532,34 +625,41 @@ func encodeKeyPress(msg tea.KeyPressMsg) []byte {
 		return tildeMod(24)
 	}
 
-	if k.Mod&tea.ModCtrl != 0 {
-		code := k.Code
-		if code >= 'a' && code <= 'z' {
-			b := byte(code - 'a' + 1)
-			if k.Mod&tea.ModAlt != 0 {
-				return []byte{'\x1b', b}
+	if ctrl {
+		if !shift && !meta {
+			if b, ok := legacyControlByte(k.Code); ok {
+				if alt {
+					return []byte{'\x1b', b}
+				}
+				return []byte{b}
 			}
-			return []byte{b}
 		}
-		if code >= 'A' && code <= 'Z' {
-			b := byte(code - 'A' + 1)
-			if k.Mod&tea.ModAlt != 0 {
-				return []byte{'\x1b', b}
-			}
-			return []byte{b}
+		if code, ok := keyCodeForModify(k); ok {
+			return modifyOther(code)
 		}
+		return nil
+	}
+	if meta {
+		if code, ok := keyCodeForModify(k); ok {
+			return modifyOther(code)
+		}
+		return nil
 	}
 
 	if k.Text != "" {
-		if k.Mod&tea.ModAlt != 0 {
+		if alt {
 			return append([]byte{'\x1b'}, []byte(k.Text)...)
 		}
 		return []byte(k.Text)
 	}
-	if k.Code > 0 && k.Code < utf8.MaxRune {
+	code := k.Code
+	if shift && k.ShiftedCode != 0 {
+		code = k.ShiftedCode
+	}
+	if code > 0 && code < utf8.MaxRune {
 		var buf [utf8.UTFMax]byte
-		n := utf8.EncodeRune(buf[:], k.Code)
-		if k.Mod&tea.ModAlt != 0 {
+		n := utf8.EncodeRune(buf[:], code)
+		if alt {
 			return append([]byte{'\x1b'}, buf[:n]...)
 		}
 		return append([]byte(nil), buf[:n]...)

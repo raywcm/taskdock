@@ -730,7 +730,7 @@ func (m model) View() tea.View {
 	}
 	view := tea.NewView(content)
 	view.AltScreen = true
-	if !m.tooSmall() && (m.pluginFocused || m.settings.Mouse) {
+	if !m.tooSmall() && m.settings.Mouse {
 		view.MouseMode = tea.MouseModeCellMotion
 	}
 	return view

@@ -63,7 +63,7 @@ func (m model) tabIndexAt(width, x int) (int, bool) {
 }
 
 func (m model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
-	if m.quitting || m.tooSmall() {
+	if m.quitting || m.tooSmall() || !m.settings.Mouse {
 		return m, nil
 	}
 	// When focused inside a plugin tab, tapping the top tab bar exits focus and
@@ -86,10 +86,6 @@ func (m model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 				}
 			}
 		}
-		return m, nil
-	}
-
-	if !m.settings.Mouse {
 		return m, nil
 	}
 

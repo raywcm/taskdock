@@ -1161,9 +1161,9 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.pluginErr = nil
 					m.pluginID = ""
 				}
-			case "left", "h", "shift+tab":
+			case "shift+tab":
 				m.selectTab(m.tab - 1)
-			case "right", "l", "tab":
+			case "tab":
 				m.selectTab(m.tab + 1)
 			case ",":
 				m.selectTab(m.settingsTab())
@@ -1339,10 +1339,39 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, m.startSaveOrder()
 			case "q":
 				return m.quit()
-			case "left", "h", "shift+tab":
+			case "shift+tab":
 				m.selectTab(m.tab - 1)
-			case "right", "l", "tab":
+			case "tab":
 				m.selectTab(m.tab + 1)
+			case "right", "l":
+				if e, ok := m.currentEntry(); ok && e.hasChildren && e.collapsed {
+					m.setCollapsed(e.id, false)
+					m.cursors[tabRunning] = refreshedEntryCursor(m.sessionEntries(), e.id, m.cursors[tabRunning])
+				}
+				return m, nil
+			case "left", "h":
+				entries := m.sessionEntries()
+				if len(entries) == 0 {
+					return m, nil
+				}
+				idx := min(max(0, m.cursors[tabRunning]), len(entries)-1)
+				e := entries[idx]
+				if e.hasChildren && !e.collapsed {
+					m.setCollapsed(e.id, true)
+					m.cursors[tabRunning] = refreshedEntryCursor(m.sessionEntries(), e.id, idx)
+					m.previewOffset = 0
+					return m, nil
+				}
+				if e.indent != "" {
+					for i := idx - 1; i >= 0; i-- {
+						if isGroupHeader(entries[i]) {
+							m.cursors[tabRunning] = i
+							m.previewOffset = 0
+							break
+						}
+					}
+				}
+				return m, nil
 			case "up", "k", "down", "j", "pgup", "pgdown", "home", "end":
 				m.initial = ""
 				pageSize := max(1, m.height-8)
@@ -1358,10 +1387,10 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			case "space", " ":
 				if e, ok := m.currentEntry(); ok && e.hasChildren {
-					if m.collapsed == nil {
-						m.collapsed = make(map[task.ID]bool)
+					if !e.collapsed {
+						m.previewOffset = 0
 					}
-					m.collapsed[e.id] = !m.collapsed[e.id]
+					m.setCollapsed(e.id, !e.collapsed)
 					m.cursors[tabRunning] = refreshedEntryCursor(m.sessionEntries(), e.id, m.cursors[tabRunning])
 				}
 				return m, nil
@@ -1530,10 +1559,6 @@ func (m model) updateSettings(k string) (tea.Model, tea.Cmd) {
 	}
 	if !m.settingsEditing {
 		switch k {
-		case "left", "h":
-			m.selectTab(m.tab - 1)
-		case "right", "l":
-			m.selectTab(m.tab + 1)
 		case "enter":
 			m.settingsEditing = true
 		case "down", "j":
@@ -1585,6 +1610,17 @@ func cycle[T comparable](value T, options []T, step int) T {
 	index := max(0, slices.Index(options, value))
 	return options[(index+step+len(options))%len(options)]
 }
+func (m *model) setCollapsed(id task.ID, collapsed bool) {
+	if collapsed {
+		if m.collapsed == nil {
+			m.collapsed = make(map[task.ID]bool)
+		}
+		m.collapsed[id] = true
+		return
+	}
+	delete(m.collapsed, id)
+}
+
 func (m *model) adjustSetting(step int) {
 	switch m.settingRow {
 	case 0:

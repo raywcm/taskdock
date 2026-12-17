@@ -47,7 +47,9 @@ def main():
             x=terminal.display[selected].index('live-work')
             assert terminal.current.buffer[selected][x].bold and not terminal.current.buffer[selected][x].reverse
             wait_view(fd,terminal,lambda text:bool(re.search(r'[1-9]\d*(?:\.\d+)?%',text)) and 'MiB' in text)
-            os.write(fd,b'\x1b[C') # Sessions -> Settings
+            os.write(fd,b'\x1b[C') # Left/Right in Sessions no longer leaves the list
+            wait_view(fd,terminal,lambda text:'live-work' in text)
+            os.write(fd,b'\t') # Sessions -> Settings
             text=wait_view(fd,terminal,lambda text:'Language' in text and 'live-work' not in text)
             os.write(fd,b'\x1b[Z') # Shift+Tab -> Sessions
             wait_view(fd,terminal,lambda text:'live-work' in text)
@@ -69,7 +71,7 @@ def main():
             assert '› Settings' in terminal.display[tab_row] and terminal.current.buffer[tab_row][tab_x].bold
             assert 'live-work' not in text and 'completed-work' not in text
             assert 'RSS' not in text and '100%' not in text and 'metrics_hint' not in text
-            os.write(fd,b'\x1b[D') # Settings -> Sessions
+            os.write(fd,b'\x1b[Z') # Settings -> Sessions (Shift+Tab)
             wait_view(fd,terminal,lambda text:'live-work' in text and 'Memory' in text)
             os.write(fd,b',') # Shortcut directly focuses settings editor
             text=wait_view(fd,terminal,lambda text:'Language' in text and 'CPU / memory' in text and 'Session preview' in text and 'Quick replay' in text and 'Full history' in text)
@@ -80,7 +82,7 @@ def main():
             wait_view(fd,terminal,lambda text:'设置已保存' in text and '会话' in text)
             assert json.loads(h.cli('settings','--json').stdout)['language']=='zh-CN'
             assert 'live-work' not in '\n'.join(terminal.display), 'save unexpectedly left the settings tab'
-            os.write(fd,b'\x1b[D') # Settings -> Sessions
+            os.write(fd,b'\x1b[Z') # Settings -> Sessions (Shift+Tab)
             wait_view(fd,terminal,lambda text:'live-work' in text)
             os.write(fd,b',');wait_view(fd,terminal,lambda text:'刷新间隔' in text)
             os.write(fd,b'\x1b[B' * 2 + b'\x1b[C\r')

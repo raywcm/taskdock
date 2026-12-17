@@ -720,7 +720,7 @@ def check_plugin_tab_live_preview_and_handoff(h):
         pid, fd = h.spawn_tty(size=(30, 100))
         term = Terminal(100, 30)
         wait_view(fd, term, lambda s: "Sessions" in s and "Monitor" in s and "Settings" in s)
-        os.write(fd, b"\x1b[C")  # Sessions -> Monitor (plugin)
+        os.write(fd, b"\t")  # Sessions -> Monitor (plugin)
         # Viewport height is 30 - 4 = 26 (no wasted empty status row), width = 100.
         wait_view(fd, term, lambda s: "› Monitor" in s and "PLUGIN-OK 100x26" in s, timeout=5)
         # Enter enables in-place control; keys go straight to the plugin; Esc exits control without restarting.

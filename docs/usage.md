@@ -30,9 +30,9 @@ Run `tdock` to open the session list.
 | Key | Action |
 | --- | --- |
 | `↑/↓`, `Enter` | Select and attach natively (`H` attaches with full history) |
-| `Space` | Collapse or expand `group/name` groups and multi-window `tmux` trees |
+| `Space`, `←/→` | Collapse or expand `group/name` groups and multi-window `tmux` trees |
 | `[` / `]`, `Alt+↑/↓`, wheel | Scroll the live read-only preview pane |
-| `Tab` / `Shift+Tab`, `←/→` | Switch between **Sessions**, plugin tabs, and **Settings** |
+| `Tab` / `Shift+Tab` | Switch between **Sessions**, plugin tabs, and **Settings** |
 | `n`, `g`, `F2`/`e`, `s`, `Delete`/`x` | Create, move to group, rename, stop, or delete (stop/delete ask to confirm) |
 | `Shift+↑/↓` | Reorder sessions (persisted across terminals) |
 | `Ctrl+F` | Filter sessions by name, ID, directory, or command |

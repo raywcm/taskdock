@@ -76,7 +76,6 @@ type Options struct {
 	SuppressScrollArrowsUntil time.Time
 	IncludeTmux               bool
 	OnAlert                   func(name string)
-	VersionCheck              func(context.Context) (string, error)
 }
 type Selection struct {
 	Kind        string
@@ -111,7 +110,6 @@ type saved struct {
 type tick time.Time
 type spinnerTick struct{ gen uint64 }
 type exitRequested struct{}
-type versionChecked struct{ latest string }
 
 type groupOption struct {
 	kind    string // "group", "create", "none"
@@ -159,8 +157,6 @@ type model struct {
 	settingsEditing                      bool
 	lastTaskTab                          int
 	version                              string
-	latestVersion                        string
-	versionCheck                         func(context.Context) (string, error)
 	initial                              task.ID
 	now, lastLoad, tasksAt, tmuxAt       time.Time
 	generation                           uint64
@@ -243,7 +239,6 @@ func newModel(ctx context.Context, catalog Backend, notice error, options Option
 		settings:                  settings,
 		err:                       notice,
 		version:                   options.Version,
-		versionCheck:              options.VersionCheck,
 		initial:                   options.State.Selected,
 		now:                       time.Now(),
 		background:                options.State.Background,
@@ -776,28 +771,8 @@ func (m model) Init() tea.Cmd {
 	} else if _, ok := m.currentPlugin(); ok {
 		cmds = append(cmds, func() tea.Msg { return pluginInit{} })
 	}
-	if m.versionCheck != nil {
-		cmds = append(cmds, m.checkVersionCmd())
-	}
 	cmds = append(cmds, m.initCmds...)
 	return tea.Batch(cmds...)
-}
-
-func (m model) checkVersionCmd() tea.Cmd {
-	check := m.versionCheck
-	baseCtx := m.ctx
-	if baseCtx == nil {
-		baseCtx = context.Background()
-	}
-	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(baseCtx, 3*time.Second)
-		defer cancel()
-		latest, err := check(ctx)
-		if err != nil {
-			return versionChecked{}
-		}
-		return versionChecked{latest: latest}
-	}
 }
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	next, cmd := m.update(msg)
@@ -973,11 +948,6 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case exitRequested:
 		return m.quit()
-	case versionChecked:
-		if msg.latest != "" {
-			m.latestVersion = msg.latest
-		}
-		return m, nil
 	case checkedName:
 		m.busy = false
 		if msg.err != nil {

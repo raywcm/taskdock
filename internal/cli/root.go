@@ -28,6 +28,37 @@ import (
 
 var Version = "0.8.5-dev"
 
+// contextWriter stops waiting on a blocked stdout when the command is
+// interrupted (e.g. Ctrl-C while following logs into a stalled pipe).
+type contextWriter struct {
+	ctx context.Context
+	w   io.Writer
+}
+
+func (c contextWriter) Write(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	if c.ctx.Done() == nil {
+		return c.w.Write(p)
+	}
+	type result struct {
+		n   int
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		n, err := c.w.Write(p)
+		done <- result{n: n, err: err}
+	}()
+	select {
+	case <-c.ctx.Done():
+		return 0, c.ctx.Err()
+	case r := <-done:
+		return r.n, r.err
+	}
+}
+
 type ExitError struct {
 	Code int
 	Err  error
@@ -687,14 +718,15 @@ func NewRoot() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			_, err = cmd.OutOrStdout().Write(data)
+			_, err = contextWriter{ctx: cmd.Context(), w: cmd.OutOrStdout()}.Write(data)
 			return err
 		}
 		// Follow uses stable byte offsets per generation; no duplicate output when rotated.
+		out := contextWriter{ctx: cmd.Context(), w: cmd.OutOrStdout()}
 		if useLines {
-			return m.FollowLogsLines(cmd.Context(), args[0], raw, tail, logLines, cmd.OutOrStdout())
+			return m.FollowLogsLines(cmd.Context(), args[0], raw, tail, logLines, out)
 		}
-		return m.FollowLogs(cmd.Context(), args[0], raw, tail, cmd.OutOrStdout())
+		return m.FollowLogs(cmd.Context(), args[0], raw, tail, out)
 	}}
 	logs.Flags().BoolVar(&raw, "raw", false, "include original terminal control bytes")
 	logs.Flags().BoolVarP(&follow, "follow", "f", false, "follow output until task exit")

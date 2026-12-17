@@ -346,3 +346,257 @@ func TestFollowLogsLinesZeroPrintsNoInitialLines(t *testing.T) {
 type logWriterFunc func([]byte) (int, error)
 
 func (f logWriterFunc) Write(p []byte) (int, error) { return f(p) }
+
+func TestLogsAndFollowReadArchivedOnlyGenerations(t *testing.T) {
+	m, r, path := logTestManager(t, "archive-only", "")
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path+".2", []byte("ARCH2\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path+".1", []byte("ARCH1\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	for _, tail := range []int{0, 6, 100} {
+		all := []byte("ARCH2\nARCH1\n")
+		want := all
+		if tail > 0 && tail < len(all) {
+			want = all[len(all)-tail:]
+		}
+		got, err := m.Logs(ctx, r.Spec.Name, true, tail)
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("Logs archived-only tail %d = %q (%v), want %q", tail, got, err, want)
+		}
+	}
+	var followed bytes.Buffer
+	if err := m.FollowLogs(ctx, r.Spec.Name, true, 0, &followed); err != nil {
+		t.Fatal(err)
+	}
+	if followed.String() != "ARCH2\nARCH1\n" {
+		t.Fatalf("FollowLogs archived-only = %q", followed.String())
+	}
+}
+
+func TestLogsAndFollowBridgeMissingArchivedSlot(t *testing.T) {
+	m, r, path := logTestManager(t, "archive-gap", "CUR\n")
+	if err := os.WriteFile(path+".2", []byte("OLD2\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	got, err := m.Logs(ctx, r.Spec.Name, true, 0)
+	if err != nil || string(got) != "OLD2\nCUR\n" {
+		t.Fatalf("Logs across missing .1 = %q (%v)", got, err)
+	}
+	var followed bytes.Buffer
+	if err := m.FollowLogs(ctx, r.Spec.Name, true, 0, &followed); err != nil {
+		t.Fatal(err)
+	}
+	if followed.String() != "OLD2\nCUR\n" {
+		t.Fatalf("FollowLogs across missing .1 = %q", followed.String())
+	}
+}
+
+func TestLogsAndFollowSkipUnreadableArchivedGeneration(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses file permission checks")
+	}
+	m, r, path := logTestManager(t, "archive-unreadable", "CUR\n")
+	if err := os.WriteFile(path+".2", []byte("OLD2\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path+".1", []byte("SECRET\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path+".1", 0000); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	got, err := m.Logs(ctx, r.Spec.Name, true, 0)
+	if err != nil || string(got) != "OLD2\nCUR\n" {
+		t.Fatalf("Logs with unreadable .1 = %q (%v)", got, err)
+	}
+	var followed bytes.Buffer
+	if err := m.FollowLogs(ctx, r.Spec.Name, true, 0, &followed); err != nil {
+		t.Fatal(err)
+	}
+	if followed.String() != "OLD2\nCUR\n" {
+		t.Fatalf("FollowLogs with unreadable .1 = %q", followed.String())
+	}
+}
+
+func TestFollowDetectsInPlaceTruncation(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		initial  string
+		replaced string
+		raw      bool
+		want     string
+	}{
+		{name: "raw", initial: "0123456789", replaced: "NEW\n", raw: true, want: "0123456789NEW\n"},
+		{name: "text", initial: "\x1b[31mOLD\x1b[0m\n\x1b]0;long-title-padding", replaced: "\x1b[32mNEW\x1b[0m\n", raw: false, want: "OLD\nNEW\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, r, path := logTestManager(t, "truncate-"+tc.name, tc.initial)
+			var got bytes.Buffer
+			mutated := false
+			w := logWriterFunc(func(b []byte) (int, error) {
+				n, err := got.Write(b)
+				if mutated || got.Len() == 0 {
+					return n, err
+				}
+				mutated = true
+				f, openErr := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0600)
+				if openErr != nil {
+					return n, openErr
+				}
+				if _, writeErr := f.WriteString(tc.replaced); writeErr != nil {
+					f.Close()
+					return n, writeErr
+				}
+				if closeErr := f.Close(); closeErr != nil {
+					return n, closeErr
+				}
+				return n, err
+			})
+			if err := m.FollowLogs(context.Background(), r.Spec.Name, tc.raw, 0, w); err != nil {
+				t.Fatal(err)
+			}
+			if got.String() != tc.want {
+				t.Fatalf("FollowLogs after truncation = %q, want %q", got.String(), tc.want)
+			}
+		})
+	}
+}
+
+func TestFollowKeepsActiveDescriptorAcrossExternalReplacement(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		want   string
+		mutate func(oldPath string) error
+	}{
+		{
+			name: "rename",
+			want: "GEN1\nGEN2\n",
+			mutate: func(path string) error {
+				if err := os.Rename(path, path+".old"); err != nil {
+					return err
+				}
+				if err := os.WriteFile(path, []byte("EXTERNAL\n"), 0600); err != nil {
+					return err
+				}
+				f, err := os.OpenFile(path+".old", os.O_WRONLY|os.O_APPEND, 0600)
+				if err != nil {
+					return err
+				}
+				_, err = f.WriteString("GEN2\n")
+				if closeErr := f.Close(); err == nil {
+					err = closeErr
+				}
+				return err
+			},
+		},
+		{
+			name: "delete-recreate",
+			want: "GEN1\nEXTERNAL\n",
+			mutate: func(path string) error {
+				if err := os.Remove(path); err != nil {
+					return err
+				}
+				return os.WriteFile(path, []byte("EXTERNAL\n"), 0600)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, r, path := logTestManager(t, "external-"+tc.name, "GEN1\n")
+			var got bytes.Buffer
+			mutated := false
+			w := logWriterFunc(func(b []byte) (int, error) {
+				n, err := got.Write(b)
+				if mutated || got.Len() == 0 {
+					return n, err
+				}
+				mutated = true
+				if mutateErr := tc.mutate(path); mutateErr != nil {
+					return n, mutateErr
+				}
+				return n, err
+			})
+			if err := m.FollowLogs(context.Background(), r.Spec.Name, true, 0, w); err != nil {
+				t.Fatal(err)
+			}
+			if got.String() != tc.want {
+				t.Fatalf("FollowLogs after external %s = %q, want %q", tc.name, got.String(), tc.want)
+			}
+		})
+	}
+}
+
+func TestFollowDeleteRecreateWithArchivesDoesNotReplayHistory(t *testing.T) {
+	m, r, path := logTestManager(t, "external-delete-archives", "GEN1\n")
+	old := time.Now().Add(-time.Hour)
+	for name, content := range map[string]string{path + ".2": "OLD2\n", path + ".1": "OLD1\n"} {
+		if err := os.WriteFile(name, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(name, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var got bytes.Buffer
+	mutated := false
+	w := logWriterFunc(func(b []byte) (int, error) {
+		n, err := got.Write(b)
+		if mutated || got.Len() == 0 {
+			return n, err
+		}
+		mutated = true
+		if err := os.Remove(path); err != nil {
+			return n, err
+		}
+		if err := os.WriteFile(path, []byte("EXTERNAL\n"), 0600); err != nil {
+			return n, err
+		}
+		return n, err
+	})
+	if err := m.FollowLogs(context.Background(), r.Spec.Name, true, 0, w); err != nil {
+		t.Fatal(err)
+	}
+	if got.String() != "OLD2\nOLD1\nGEN1\nEXTERNAL\n" {
+		t.Fatalf("FollowLogs after delete/recreate with archives = %q", got.String())
+	}
+}
+
+func TestFollowAdvancesPastChmodZeroArchiveAfterRotation(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses file permission checks")
+	}
+	m, r, path := logTestManager(t, "rotate-perm", "GEN1\n")
+	t.Cleanup(func() { _ = os.Chmod(path+".1", 0600) })
+	var got bytes.Buffer
+	mutated := false
+	w := logWriterFunc(func(b []byte) (int, error) {
+		n, err := got.Write(b)
+		if mutated || got.Len() == 0 {
+			return n, err
+		}
+		mutated = true
+		if err := os.Chmod(path, 0000); err != nil {
+			return n, err
+		}
+		if err := os.Rename(path, path+".1"); err != nil {
+			return n, err
+		}
+		if err := os.WriteFile(path, []byte("GEN2\n"), 0600); err != nil {
+			return n, err
+		}
+		return n, err
+	})
+	if err := m.FollowLogs(context.Background(), r.Spec.Name, true, 0, w); err != nil {
+		t.Fatal(err)
+	}
+	if got.String() != "GEN1\nGEN2\n" {
+		t.Fatalf("FollowLogs across chmod 000 archive = %q", got.String())
+	}
+}

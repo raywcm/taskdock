@@ -3,8 +3,11 @@ package cli
 import (
 	"bytes"
 	"context"
+	"errors"
+	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -156,5 +159,78 @@ func TestPluginCLIAddListRemove(t *testing.T) {
 	}
 	if _, err := run("plugin", "rm", "demo"); err == nil {
 		t.Fatal("removing absent plugin succeeded")
+	}
+}
+
+type blockingWriter struct {
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (w *blockingWriter) Write(p []byte) (int, error) {
+	w.once.Do(func() { close(w.started) })
+	<-w.release
+	return len(p), nil
+}
+
+func TestLogsOutputCancelsWhenStdoutBlocks(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "state")
+	m, err := service.New(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	id, err := task.NewID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := task.Spec{SchemaVersion: 1, ID: id, Name: "blocked", Command: []string{"/bin/sh"}, Dir: "/tmp", CreatedAt: time.Now(), Size: task.Size{Rows: 24, Cols: 80}}
+	if err := m.Store.Create(ctx, spec); err != nil {
+		t.Fatal(err)
+	}
+	done := 0
+	if err := m.Store.SaveRuntime(ctx, task.Runtime{SchemaVersion: 1, TaskID: id, InstanceID: id, State: task.Exited, ExitCode: &done, UpdatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	path, err := m.Store.Path(id, "output.log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("blocked output\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, follow := range []bool{false, true} {
+		t.Run(map[bool]string{false: "logs", true: "follow"}[follow], func(t *testing.T) {
+			root := NewRoot()
+			out := &blockingWriter{started: make(chan struct{}), release: make(chan struct{})}
+			root.SetOut(out)
+			args := []string{"--state-dir", stateDir, "logs", "blocked", "--raw", "--tail", "0"}
+			if follow {
+				args = append(args, "-f")
+			}
+			root.SetArgs(args)
+			cmdCtx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			errCh := make(chan error, 1)
+			go func() { errCh <- root.ExecuteContext(cmdCtx) }()
+			select {
+			case <-out.started:
+			case <-time.After(2 * time.Second):
+				close(out.release)
+				t.Fatal("logs output never started")
+			}
+			cancel()
+			select {
+			case err := <-errCh:
+				close(out.release)
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("blocked logs returned %v, want context canceled", err)
+				}
+			case <-time.After(time.Second):
+				close(out.release)
+				t.Fatal("logs stayed blocked after cancellation")
+			}
+		})
 	}
 }

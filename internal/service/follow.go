@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"syscall"
 	"time"
 	"unicode/utf8"
 )
@@ -40,6 +41,7 @@ func (m *Manager) followLogs(ctx context.Context, ref string, raw bool, tail int
 		}
 	}()
 	var filter logFilter
+	var offset int64
 	write := func(data []byte) error {
 		if !raw {
 			data = filter.clean(data)
@@ -60,8 +62,11 @@ func (m *Manager) followLogs(ctx context.Context, ref string, raw bool, tail int
 				return err
 			}
 			n, err := file.Read(buf)
-			if e := write(buf[:n]); e != nil {
-				return e
+			if n > 0 {
+				offset += int64(n)
+				if e := write(buf[:n]); e != nil {
+					return e
+				}
 			}
 			if err == io.EOF {
 				return nil
@@ -70,6 +75,23 @@ func (m *Manager) followLogs(ctx context.Context, ref string, raw bool, tail int
 				return err
 			}
 		}
+	}
+	// In-place truncation keeps the same inode, so the old descriptor offset
+	// would skip the rewritten content forever. Reset parser state too.
+	truncated := func() (bool, error) {
+		info, err := file.Stat()
+		if err != nil {
+			return false, err
+		}
+		if info.Size() >= offset {
+			return false, nil
+		}
+		if _, err := file.Seek(0, io.SeekStart); err != nil {
+			return false, err
+		}
+		offset = 0
+		filter.reset()
+		return true, nil
 	}
 	first, finished := true, false
 	ticker := time.NewTicker(25 * time.Millisecond)
@@ -84,6 +106,7 @@ func (m *Manager) followLogs(ctx context.Context, ref string, raw bool, tail int
 			if err != nil {
 				return err
 			}
+			offset = 0
 			if first {
 				readTail := int64(tail)
 				var seed *logFilter
@@ -143,13 +166,28 @@ func (m *Manager) followLogs(ctx context.Context, ref string, raw bool, tail int
 					if _, err := file.Seek(info.Size(), io.SeekStart); err != nil {
 						return err
 					}
+					offset = info.Size()
 				}
 				first = file == nil && len(data) == 0
 			}
 		}
 		if file != nil {
+			wasTruncated, err := truncated()
+			if err != nil {
+				return err
+			}
+			if wasTruncated {
+				continue
+			}
 			if err := drain(); err != nil {
 				return err
+			}
+			wasTruncated, err = truncated()
+			if err != nil {
+				return err
+			}
+			if wasTruncated {
+				continue
 			}
 			opened, err := file.Stat()
 			if err != nil {
@@ -168,6 +206,7 @@ func (m *Manager) followLogs(ctx context.Context, ref string, raw bool, tail int
 				}
 				file.Close()
 				file = next
+				offset = 0
 				continue
 			}
 		}
@@ -210,10 +249,11 @@ func nextLogGeneration(path string, opened os.FileInfo) (*os.File, error) {
 	}
 
 	type gen struct {
-		file *os.File
-		info os.FileInfo
+		file  *os.File
+		info  os.FileInfo
+		level int
 	}
-	// Open newest to oldest: index 0 = current, 1 = .1, ..., logMaxArchived = .3.
+	// Open newest to oldest: level 0 = current, 1 = .1, ..., logMaxArchived = .3.
 	gens := make([]gen, 0, logMaxArchived+1)
 	closeAllExcept := func(keep *os.File) {
 		for _, g := range gens {
@@ -223,22 +263,34 @@ func nextLogGeneration(path string, opened os.FileInfo) (*os.File, error) {
 		}
 	}
 	curFile, curSnap, err := openLogSnapshot(path)
-	if err != nil || curFile == nil {
-		return nil, err
-	}
-	gens = append(gens, gen{file: curFile, info: curSnap})
-	for i := 1; i <= logMaxArchived; i++ {
-		f, info, err := openLogSnapshot(fmt.Sprintf("%s.%d", path, i))
-		if err != nil {
-			if isUnsafeLog(err) {
-				warnUnsafeLog(err)
-				continue
-			}
-			closeAllExcept(nil)
+	if err != nil {
+		if !skippableLogReadError(err) {
 			return nil, err
 		}
+		warnUnsafeLog(err)
+	} else if curFile != nil {
+		gens = append(gens, gen{file: curFile, info: curSnap, level: 0})
+	}
+	openedLevel := -1
+	for i := 1; i <= logMaxArchived; i++ {
+		archive := fmt.Sprintf("%s.%d", path, i)
+		f, info, err := openLogSnapshot(archive)
+		if err != nil {
+			if !skippableLogReadError(err) {
+				closeAllExcept(nil)
+				return nil, err
+			}
+			warnUnsafeLog(err)
+			// The opened FD may itself be this unreadable generation; stat it
+			// so rotation can still advance to the next readable file.
+			if st, statErr := os.Lstat(archive); statErr == nil && os.SameFile(opened, st) {
+				openedLevel = i
+			}
+			continue
+		}
 		if f == nil {
-			break
+			// Rotations are not atomic; keep scanning older retained slots.
+			continue
 		}
 		dup := false
 		for _, prev := range gens {
@@ -251,24 +303,57 @@ func nextLogGeneration(path string, opened os.FileInfo) (*os.File, error) {
 			f.Close()
 			continue
 		}
-		gens = append(gens, gen{file: f, info: info})
-	}
-	// If opened is still present at index idx > 0, its immediate successor is idx-1.
-	for idx := 1; idx < len(gens); idx++ {
-		if os.SameFile(opened, gens[idx].info) {
-			chosen := gens[idx-1].file
-			closeAllExcept(chosen)
-			return chosen, nil
+		gens = append(gens, gen{file: f, info: info, level: i})
+		if os.SameFile(opened, info) {
+			openedLevel = i
 		}
 	}
-	// If opened is current (rotated/recreated into same inode), nothing new.
-	if os.SameFile(opened, gens[0].info) {
+	if openedLevel > 0 {
+		// Advance to the closest readable generation newer than opened.
+		chosen := (*gen)(nil)
+		for i := range gens {
+			if gens[i].level < openedLevel && (chosen == nil || gens[i].level > chosen.level) {
+				chosen = &gens[i]
+			}
+		}
+		if chosen == nil {
+			closeAllExcept(nil)
+			return nil, nil
+		}
+		closeAllExcept(chosen.file)
+		return chosen.file, nil
+	}
+	for _, g := range gens {
+		if os.SameFile(opened, g.info) {
+			if g.level == 0 {
+				closeAllExcept(nil)
+				return nil, nil
+			}
+		}
+	}
+	// A linked file that is neither current nor a retained archive was moved
+	// externally; the active producer may still hold its original descriptor.
+	if logFileLinked(opened) {
 		closeAllExcept(nil)
 		return nil, nil
 	}
-	// Otherwise opened fell off the oldest archived slot; resume from the oldest
-	// retained generation so we deliver every byte still on disk.
+	// An unlinked FD could be an old current whose path was replaced externally,
+	// or a generation that fell off the oldest retained slot. A successor of the
+	// former is newer than every archive; resume from the path's current file.
+	// For the latter, resume from the oldest retained generation instead so
+	// still-retained bytes are not skipped.
+	if len(gens) == 0 {
+		return nil, nil
+	}
 	chosen := gens[len(gens)-1].file
+	if len(gens) == 1 || opened.ModTime().After(gens[1].info.ModTime()) {
+		chosen = gens[0].file
+	}
 	closeAllExcept(chosen)
 	return chosen, nil
+}
+
+func logFileLinked(info os.FileInfo) bool {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	return ok && stat.Nlink > 0
 }

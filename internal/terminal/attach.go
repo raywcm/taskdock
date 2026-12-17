@@ -80,6 +80,14 @@ func windowSize(input *os.File) (task.Size, image.Point) {
 	return task.Size{Rows: w.Row, Cols: w.Col}, image.Pt(int(w.Xpixel), int(w.Ypixel))
 }
 
+func currentValidSize(input *os.File) (task.Size, bool) {
+	w, err := unix.IoctlGetWinsize(int(input.Fd()), unix.TIOCGWINSZ)
+	if err != nil || w.Row == 0 || w.Col == 0 {
+		return task.Size{}, false
+	}
+	return task.Size{Rows: w.Row, Cols: w.Col}, true
+}
+
 // AttachWithOptions opens a separate tty and joins its reader before returning.
 // This prevents it from consuming input intended for the next TUI.
 func AttachWithOptions(ctx context.Context, state string, record task.Record, input, output *os.File, options AttachOptions) (AttachResult, error) {
@@ -401,7 +409,7 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 				var data []byte
 				var detach bool
 				if errors.Is(readErr, os.ErrDeadlineExceeded) {
-					data = decoder.flushEscape()
+					data = decoder.Flush()
 					readErr = nil
 				} else if n > 0 {
 					scrolls.observe(buf[:n], time.Now())
@@ -606,7 +614,10 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 		wg.Go(func() {
 			const resizeDebounce = 150 * time.Millisecond
 			runResizeLoop(attachCtx, readOnly, resizeDebounce, resize, func() {
-				cur := CurrentSize(tty)
+				cur, ok := currentValidSize(tty)
+				if !ok {
+					return
+				}
 				if cur != size {
 					resized.Store(true)
 				}

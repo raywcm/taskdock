@@ -6,6 +6,7 @@ import (
 	"image/color"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -55,6 +56,7 @@ type fakeBackend struct {
 	saveOrderErr     error
 	savedOrder       []task.ID
 	previewStreams   map[task.ID]chan protocol.PreviewMessage
+	previewMu        sync.Mutex
 	previewSubCalls  int
 	previewLastRows  int
 	previewCancelled int
@@ -102,8 +104,10 @@ func (f *fakeBackend) OpenPluginSession(ctx context.Context, plugin config.Plugi
 }
 
 func (f *fakeBackend) SubscribePreview(ctx context.Context, r task.Record, rows int) (<-chan protocol.PreviewMessage, error) {
+	f.previewMu.Lock()
 	f.previewSubCalls++
 	f.previewLastRows = rows
+	f.previewMu.Unlock()
 	ch := make(chan protocol.PreviewMessage, 4)
 	if f.previewStreams != nil {
 		if src, ok := f.previewStreams[r.Spec.ID]; ok {
@@ -112,7 +116,9 @@ func (f *fakeBackend) SubscribePreview(ctx context.Context, r task.Record, rows 
 				for {
 					select {
 					case <-ctx.Done():
+						f.previewMu.Lock()
 						f.previewCancelled++
+						f.previewMu.Unlock()
 						return
 					case msg, ok := <-src:
 						if !ok {
@@ -128,7 +134,9 @@ func (f *fakeBackend) SubscribePreview(ctx context.Context, r task.Record, rows 
 	go func() {
 		defer close(ch)
 		<-ctx.Done()
+		f.previewMu.Lock()
 		f.previewCancelled++
+		f.previewMu.Unlock()
 	}()
 	return ch, nil
 }
@@ -2034,6 +2042,54 @@ func TestGroupHeaderBlocksAttachAndRendersHorizontalPreview(t *testing.T) {
 	}
 }
 
+func TestGroupPreviewResizeRestartsWithNewRowBudget(t *testing.T) {
+	t1 := record(t, "grp/a", task.Running)
+	t2 := record(t, "grp/b", task.Running)
+	f := &fakeBackend{settings: config.Defaults(), records: []task.Record{t1, t2}}
+	f.settings.Language = "en"
+	m := newModel(context.Background(), f, nil, Options{Version: "test"})
+	m.tasks = f.records
+	m.width, m.height = 100, 24
+	m.ready = true
+	m.previewStartedOnce = true
+	idx := -1
+	for i, e := range m.sessionEntries() {
+		if isGroupHeader(e) && e.label == "grp" {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		t.Fatal("group header not found")
+	}
+	m.cursors[tabRunning] = idx
+	e, ok := m.currentEntry()
+	if !ok || !isGroupHeader(e) {
+		t.Fatalf("group header not selected: %+v", e)
+	}
+	members := m.groupMembers(e)
+	if len(members) != 2 {
+		t.Fatalf("expected 2 group members, got %d", len(members))
+	}
+	_, oldContent := m.browseHeights()
+	m.previewID = e.id
+	m.previewGroupSig = groupMemberSignature(members)
+	m.previewRows = max(12, min(40, oldContent))
+	m.previewCancel = func() {}
+
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 100})
+	m = next.(model)
+	defer m.stopPreview()
+	_, newContent := m.browseHeights()
+	wantRows := max(12, min(40, newContent))
+	if wantRows <= max(12, min(40, oldContent)) {
+		t.Fatalf("test heights do not change tile budget: old=%d new=%d", oldContent, newContent)
+	}
+	if m.previewRows != wantRows {
+		t.Fatalf("group preview kept stale row budget after resize: rows=%d want=%d", m.previewRows, wantRows)
+	}
+}
+
 func TestShiftMoveReordersGroupsAcrossTopLevelSlots(t *testing.T) {
 	now := time.Now().UTC()
 	mk := func(id, name string) task.Record {
@@ -2122,5 +2178,31 @@ func TestShiftMoveReordersGroupsAcrossTopLevelSlots(t *testing.T) {
 	}
 	if !slices.Equal(f.savedOrder, want3) {
 		t.Fatalf("persisted order = %v, want %v", f.savedOrder, want3)
+	}
+}
+
+func TestRenameDialogResetsSharedInputAfterSearch(t *testing.T) {
+	longName := "long-task-name-" + strings.Repeat("abcdefghij", 4)
+	for _, query := range []string{"q", "abc", strings.Repeat("q", 60)} {
+		m := readyModel(t)
+		m.width, m.height = 100, 28
+		m.tasks[0].Spec.Name = longName
+
+		m.openSearch()
+		m.input.SetValue(query)
+		next, _ := m.updateSearch(tea.KeyPressMsg{Code: tea.KeyEscape})
+		m = next.(model)
+
+		m, _ = press(m, 'e')
+		if m.mode != "rename" {
+			t.Fatalf("query %q: e did not open rename dialog", query)
+		}
+		got := ansi.Strip(m.input.View())
+		if !strings.Contains(got, longName[len(longName)-10:]) {
+			t.Fatalf("query %q: rename input lost prefilled tail: %q", query, got)
+		}
+		if strings.TrimSpace(strings.TrimPrefix(got, "> ")) == "" {
+			t.Fatalf("query %q: rename input rendered blank", query)
+		}
 	}
 }

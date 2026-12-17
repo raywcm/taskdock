@@ -647,15 +647,12 @@ func (s *shadowScreen) PreviewSnapshot(maxLines int) protocol.PreviewMessage {
 				lastRow = y
 			}
 		}
-		_, posY := s.e.CursorPosition()
-		curY := min(max(0, posY), max(0, height-1))
-		if lastRow >= 0 || curY > 0 || len(s.scrollback.lines) > s.scrollback.head {
-			endRow := max(lastRow, curY)
-			viewCount := endRow + 1
+		viewCount := lastRow + 1
+		if viewCount > 0 {
 			if viewCount >= maxLines {
 				start := viewCount - maxLines
 				lines = make([]string, 0, maxLines)
-				for y := start; y <= endRow; y++ {
+				for y := start; y <= lastRow; y++ {
 					lines = append(lines, rows[y].Text)
 				}
 			} else {
@@ -664,9 +661,15 @@ func (s *shadowScreen) PreviewSnapshot(maxLines int) protocol.PreviewMessage {
 				for _, line := range sb {
 					lines = append(lines, line.Text)
 				}
-				for y := 0; y <= endRow; y++ {
+				for y := 0; y <= lastRow; y++ {
 					lines = append(lines, rows[y].Text)
 				}
+			}
+		} else if len(s.scrollback.lines) > s.scrollback.head {
+			sb := s.scrollback.tailLines(maxLines)
+			lines = make([]string, 0, len(sb))
+			for _, line := range sb {
+				lines = append(lines, line.Text)
 			}
 		}
 	}

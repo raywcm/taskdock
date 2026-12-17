@@ -312,6 +312,18 @@ func TestCtrlBDDetachesAndForwardsOthers(t *testing.T) {
 	if done || string(out) != "\x02\x02x" {
 		t.Fatalf("ctrl+b passthrough failed: out=%q done=%v", out, done)
 	}
+	// A lone Ctrl+B arms the timeout and is released by Flush instead of being
+	// merged with the next key; a late 'd' stays literal rather than detaching.
+	d = EscapeDecoder{}
+	if out, done := d.Feed([]byte("\x02")); len(out) != 0 || done || !d.PendingEscape() {
+		t.Fatalf("bare ctrl+b: out=%q done=%v pending=%v", out, done, d.PendingEscape())
+	}
+	if out := d.Flush(); string(out) != "\x02" || d.PendingEscape() {
+		t.Fatalf("flushed ctrl+b: out=%q pending=%v", out, d.PendingEscape())
+	}
+	if out, done := d.Feed([]byte("d")); done || string(out) != "d" {
+		t.Fatalf("late key after bare ctrl+b: out=%q done=%v", out, done)
+	}
 	// ForwardDetach passes Ctrl+B d through unchanged.
 	fd := EscapeDecoder{ForwardDetach: true}
 	out, done = fd.Feed([]byte("\x02d"))

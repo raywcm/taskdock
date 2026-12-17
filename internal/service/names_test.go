@@ -50,6 +50,9 @@ func TestDuplicateActiveNamesAllowedAndResolveRequiresID(t *testing.T) {
 	if err := m.Rename(ctx, string(second.Spec.ID), "work"); err != nil {
 		t.Fatalf("duplicate active rename should succeed: %v", err)
 	}
+	if err := m.Rename(ctx, string(second.Spec.ID), ".."); ErrorCode(err) != CodeInvalidRequest {
+		t.Fatalf("invalid rename error = %v, want invalid_request", err)
+	}
 	updated, _ := m.Store.Load(ctx, second.Spec.ID)
 	if updated.Spec.Name != "work" {
 		t.Fatalf("rename did not update metadata: %q", updated.Spec.Name)

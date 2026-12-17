@@ -19,6 +19,7 @@ import (
 	"github.com/raywcm/taskdock/internal/daemon"
 	"github.com/raywcm/taskdock/internal/ipc"
 	"github.com/raywcm/taskdock/internal/metrics"
+	"github.com/raywcm/taskdock/internal/resource"
 	"github.com/raywcm/taskdock/internal/store"
 	"github.com/raywcm/taskdock/internal/task"
 )
@@ -315,6 +316,9 @@ func (m *Manager) CreateWindowWithPolicy(ctx context.Context, name, windowName s
 			return task.Record{}, false, ambiguousActiveNameError(name, matches, records)
 		}
 	}
+	if err := resource.CheckAdmission(); err != nil {
+		return task.Record{}, false, &Error{Code: CodeResourceExhausted, Message: err.Error()}
+	}
 	if err := m.Store.Create(ctx, spec); err != nil {
 		return task.Record{}, false, err
 	}
@@ -357,7 +361,12 @@ func (m *Manager) launch(ctx context.Context, id task.ID) error {
 		return err
 	}
 	write.Close()
-	go func() { _ = cmd.Wait() }() // Reap while a long-running TUI remains alive.
+	go func() {
+		_ = cmd.Wait()
+		// Retire eagerly when the broker disappears so OOM-killed or crashed
+		// tasks do not keep reporting "running" until the next client probe.
+		_, _ = m.retireOrphan(context.Background(), id)
+	}() // Reap while a long-running TUI remains alive.
 	cancel := context.AfterFunc(ctx, func() { read.Close() })
 	defer cancel()
 	_ = read.SetReadDeadline(time.Now().Add(task.StartupTimeout))
@@ -383,6 +392,11 @@ func (m *Manager) Rename(ctx context.Context, ref, name string) error {
 	r, err := m.Resolve(ctx, ref)
 	if err != nil {
 		return err
+	}
+	next := r.Spec
+	next.Name = name
+	if err := next.Validate(); err != nil {
+		return &Error{Code: CodeInvalidRequest, Message: err.Error()}
 	}
 	return m.Store.Rename(ctx, r.Spec.ID, name)
 }
@@ -525,13 +539,47 @@ func (m *Manager) Delete(ctx context.Context, ref string) error {
 func (m *Manager) Recover(ctx context.Context, ref string) error {
 	r, err := m.Resolve(ctx, ref)
 	if err != nil {
-		return err
+		var meta *store.MetadataError
+		if !errors.As(err, &meta) || r.Spec.ID == "" {
+			return err
+		}
+		return m.recoverUnreadableRuntime(ctx, r)
 	}
 	_, err = m.retireOrphan(ctx, r.Spec.ID)
 	if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
 		return errors.New("broker is still alive")
 	}
 	return err
+}
+
+func (m *Manager) recoverUnreadableRuntime(ctx context.Context, r task.Record) error {
+	live, err := ipc.RecoverRuntime(ctx, m.Store.Root(), r.Spec.ID)
+	if err == nil {
+		return m.Store.SaveRuntime(ctx, live)
+	}
+	release, lockErr := m.Store.BrokerLock(r.Spec.ID)
+	if errors.Is(lockErr, syscall.EWOULDBLOCK) || errors.Is(lockErr, syscall.EAGAIN) {
+		return fmt.Errorf("runtime metadata is unreadable and the live broker rejected recovery: %w", err)
+	}
+	if lockErr != nil {
+		return lockErr
+	}
+	defer release()
+	instance, err := task.NewID()
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	runtime := task.Runtime{
+		SchemaVersion: task.SchemaVersion,
+		TaskID:        r.Spec.ID,
+		InstanceID:    instance,
+		State:         task.Failed,
+		Error:         "runtime metadata was unreadable; marked failed by recover",
+		UpdatedAt:     now,
+		FinishedAt:    &now,
+	}
+	return m.Store.SaveRuntime(ctx, runtime)
 }
 
 func (m *Manager) retireOrphan(ctx context.Context, id task.ID) (task.Record, error) {

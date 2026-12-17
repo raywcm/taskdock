@@ -15,13 +15,18 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
-const logMaxArchived = 3
+const (
+	logMaxArchived = 3
+	// Bytes read before follow starts so a split escape sequence at EOF keeps
+	// its parser state when no history is printed.
+	logTailContextBytes = 64 * 1024
+)
 
 var errLogRotated = errors.New("output logs rotated during read")
 
 func (m *Manager) Logs(ctx context.Context, ref string, raw bool, tail int) ([]byte, error) {
 	if tail < 0 {
-		return nil, errors.New("tail must be non-negative")
+		return nil, &Error{Code: CodeInvalidRequest, Message: "tail must be non-negative"}
 	}
 	r, err := m.Resolve(ctx, ref)
 	if err != nil {
@@ -31,15 +36,22 @@ func (m *Manager) Logs(ctx context.Context, ref string, raw bool, tail int) ([]b
 	if err != nil {
 		return nil, err
 	}
+	var filter *logFilter
+	if !raw && tail > 0 {
+		filter = new(logFilter)
+	}
 	var data []byte
 	var cut bool
 	for attempt := range 10 {
 		if err = ctx.Err(); err != nil {
 			return nil, err
 		}
-		data, cut, err = readLogSnapshot(path, int64(tail))
+		data, cut, err = readLogSnapshot(path, int64(tail), filter)
 		if !errors.Is(err, errLogRotated) {
 			break
+		}
+		if filter != nil {
+			filter.reset()
 		}
 		if attempt >= 2 {
 			select {
@@ -52,18 +64,25 @@ func (m *Manager) Logs(ctx context.Context, ref string, raw bool, tail int) ([]b
 	if err != nil || raw {
 		return data, err
 	}
-	// A byte tail can begin midway through a UTF-8 rune. Raw logs retain
-	// those bytes, while the text view omits the partial character.
-	for cut && len(data) > 0 && !utf8.RuneStart(data[0]) {
-		data = data[1:]
+	if filter == nil {
+		filter = new(logFilter)
 	}
-	var filter logFilter
+	if cut && filter.parser == nil {
+		// A byte tail can begin midway through a UTF-8 rune when no parser
+		// context was available. Raw logs retain those bytes, while the text
+		// view omits the partial character.
+		for len(data) > 0 && !utf8.RuneStart(data[0]) {
+			data = data[1:]
+		}
+	}
 	return filter.clean(data), nil
 }
 
-// LogsLines returns the last N complete lines of retained task output.
-// Reading from the start of the bounded log ensures neither ANSI escape
-// sequences nor UTF-8 runes are split across the tail cut.
+// LogsLines returns the last N complete lines of retained task output without
+// reading the entire bounded log into memory. It grows a tail window from the
+// end of the retained stream until it covers N+1 newlines, seeding the text
+// parser just before that window so escape sequences and UTF-8 runes at the
+// cut stay intact.
 func (m *Manager) LogsLines(ctx context.Context, ref string, raw bool, lines int) ([]byte, error) {
 	if lines < 0 {
 		return nil, &Error{Code: CodeInvalidRequest, Message: "lines must be non-negative"}
@@ -71,11 +90,51 @@ func (m *Manager) LogsLines(ctx context.Context, ref string, raw bool, lines int
 	if lines == 0 {
 		return nil, nil
 	}
-	data, err := m.Logs(ctx, ref, raw, 0)
-	if err != nil {
-		return nil, err
+	const initialWindow = 4 * 1024
+	const parserContext = 64 * 1024
+	const maxWindow = 64 * 1024 * 1024
+	window := initialWindow
+	for {
+		readTail := window + parserContext
+		rawTail, err := m.Logs(ctx, ref, true, readTail)
+		if err != nil {
+			return nil, err
+		}
+		if len(rawTail) < readTail {
+			if raw {
+				return tailLinesBytes(rawTail, lines), nil
+			}
+			var filter logFilter
+			return tailLinesBytes(filter.clean(rawTail), lines), nil
+		}
+		prefixLen := len(rawTail) - window
+		if prefixLen < 0 {
+			prefixLen = 0
+		}
+		prefix, data := rawTail[:prefixLen], rawTail[prefixLen:]
+		if raw {
+			if bytes.Count(data, []byte{'\n'}) > lines {
+				return tailLinesBytes(data, lines), nil
+			}
+		} else {
+			var filter logFilter
+			if len(prefix) > 0 {
+				_ = filter.clean(prefix)
+			}
+			cleaned := filter.clean(data)
+			if bytes.Count(cleaned, []byte{'\n'}) > lines {
+				return tailLinesBytes(cleaned, lines), nil
+			}
+		}
+		if window >= maxWindow {
+			all, err := m.Logs(ctx, ref, raw, 0)
+			if err != nil {
+				return nil, err
+			}
+			return tailLinesBytes(all, lines), nil
+		}
+		window *= 2
 	}
-	return tailLinesBytes(data, lines), nil
 }
 
 func tailLinesBytes(data []byte, n int) []byte {
@@ -98,7 +157,7 @@ func tailLinesBytes(data []byte, n int) []byte {
 	return data
 }
 
-func readLogSnapshot(path string, tail int64) ([]byte, bool, error) {
+func readLogSnapshot(path string, tail int64, seed *logFilter) ([]byte, bool, error) {
 	current, currentInfo, err := openLogSnapshot(path)
 	if err != nil {
 		return nil, false, err
@@ -106,14 +165,19 @@ func readLogSnapshot(path string, tail int64) ([]byte, bool, error) {
 	if current != nil {
 		defer current.Close()
 	}
-	return readOpenedLogTail(path, tail, current, currentInfo)
+	return readOpenedLogTail(path, tail, current, currentInfo, seed)
 }
 
-func readOpenedLogTail(path string, tail int64, current *os.File, currentInfo os.FileInfo) ([]byte, bool, error) {
+func readOpenedLogTail(path string, tail int64, current *os.File, currentInfo os.FileInfo, seed *logFilter) ([]byte, bool, error) {
 	var currentSize int64
 	if current != nil {
 		currentSize = currentInfo.Size()
 		if tail > 0 && currentSize > tail {
+			if seed != nil {
+				if err := seed.parserFrom(io.NewSectionReader(current, 0, currentSize-tail)); err != nil {
+					return nil, false, err
+				}
+			}
 			data, err := io.ReadAll(io.NewSectionReader(current, currentSize-tail, tail))
 			return data, true, err
 		}
@@ -136,6 +200,10 @@ func readOpenedLogTail(path string, tail int64, current *os.File, currentInfo os
 		}
 		f, info, err := openLogSnapshot(fmt.Sprintf("%s.%d", path, i))
 		if err != nil {
+			if isUnsafeLog(err) {
+				warnUnsafeLog(err)
+				continue
+			}
 			return nil, false, err
 		}
 		if f == nil {
@@ -202,6 +270,19 @@ func readOpenedLogTail(path string, tail int64, current *os.File, currentInfo os
 			return nil, false, err
 		}
 	}
+	if seed != nil && cut {
+		// Advance the text parser over everything before the byte tail so a
+		// cut inside an escape or control string cannot leak its payload.
+		for i := len(archived) - 1; i >= 0; i-- {
+			start := starts[i]
+			if start <= 0 {
+				continue
+			}
+			if err := seed.parserFrom(io.NewSectionReader(archived[i].file, 0, start)); err != nil {
+				return nil, false, err
+			}
+		}
+	}
 	if current != nil {
 		if _, err := io.Copy(&output, io.NewSectionReader(current, 0, currentSize)); err != nil {
 			return nil, false, err
@@ -220,7 +301,7 @@ func openLogSnapshot(path string) (*os.File, os.FileInfo, error) {
 	}
 	info, err := f.Stat()
 	if err == nil && (!info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0) {
-		err = errors.New("unsafe output log")
+		err = &unsafeLogError{Path: path, Mode: info.Mode()}
 	}
 	if err != nil {
 		f.Close()
@@ -229,35 +310,87 @@ func openLogSnapshot(path string) (*os.File, os.FileInfo, error) {
 	return f, info, nil
 }
 
+type unsafeLogError struct {
+	Path string
+	Mode os.FileMode
+}
+
+func (e *unsafeLogError) Error() string {
+	return fmt.Sprintf("unsafe output log %s (mode %04o, want 0600); run chmod 600 %q to fix", e.Path, e.Mode.Perm(), e.Path)
+}
+
+func (e *unsafeLogError) ErrorCode() string { return CodePermissionDenied }
+
+func isUnsafeLog(err error) bool {
+	var unsafe *unsafeLogError
+	return errors.As(err, &unsafe)
+}
+
+func warnUnsafeLog(err error) {
+	fmt.Fprintln(os.Stderr, "TaskDock: skipping", err)
+}
+
 // Both log readers use the same streaming terminal parser. It retains partial
 // UTF-8 characters and control strings across read and rotation boundaries.
 type logFilter struct {
-	parser *ansi.Parser
-	text   []byte
+	parser  *ansi.Parser
+	text    []byte
+	discard bool
+}
+
+func (f *logFilter) initParser() {
+	if f.parser != nil {
+		return
+	}
+	// Strip control strings without buffering their payloads.
+	f.parser = new(ansi.Parser)
+	f.parser.SetParamsSize(1)
+	f.parser.SetDataSize(1)
+	f.parser.SetHandler(ansi.Handler{
+		Print: func(r rune) {
+			if !f.discard && !unicode.IsControl(r) {
+				f.text = utf8.AppendRune(f.text, r)
+			}
+		},
+		Execute: func(b byte) {
+			if !f.discard && (b == '\n' || b == '\r' || b == '\t') {
+				f.text = append(f.text, b)
+			}
+		},
+	})
+}
+
+func (f *logFilter) reset() {
+	f.parser = nil
+	f.text = nil
+	f.discard = false
+}
+
+// parserFrom advances the parser over data whose rendered text is discarded.
+func (f *logFilter) parserFrom(r io.Reader) error {
+	f.initParser()
+	f.discard = true
+	defer func() { f.discard = false }()
+	buf := make([]byte, 32*1024)
+	for {
+		n, err := r.Read(buf)
+		for _, b := range buf[:n] {
+			f.parser.Advance(b)
+		}
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
 }
 
 func (f *logFilter) clean(data []byte) []byte {
 	if len(data) == 0 {
 		return nil
 	}
-	if f.parser == nil {
-		// Strip control strings without buffering their payloads.
-		f.parser = new(ansi.Parser)
-		f.parser.SetParamsSize(1)
-		f.parser.SetDataSize(1)
-		f.parser.SetHandler(ansi.Handler{
-			Print: func(r rune) {
-				if !unicode.IsControl(r) {
-					f.text = utf8.AppendRune(f.text, r)
-				}
-			},
-			Execute: func(b byte) {
-				if b == '\n' || b == '\r' || b == '\t' {
-					f.text = append(f.text, b)
-				}
-			},
-		})
-	}
+	f.initParser()
 	f.text = make([]byte, 0, len(data))
 	for _, b := range data {
 		f.parser.Advance(b)

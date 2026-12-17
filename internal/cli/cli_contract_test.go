@@ -42,6 +42,20 @@ func TestParseStateFilter(t *testing.T) {
 	if err != nil || !f[task.Exited] || !f[task.Failed] || f[task.Running] {
 		t.Fatalf("finished alias: %+v %v", f, err)
 	}
+	f, err = parseStateFilter("active", true)
+	if err != nil || len(f) != 1 || !f[task.Running] {
+		t.Fatalf("running intersection with active: %+v %v", f, err)
+	}
+	f, err = parseStateFilter("finished", true)
+	if err != nil || f == nil || len(f) != 0 {
+		t.Fatalf("running intersection with finished should match nothing: %+v %v", f, err)
+	}
+	if f, err := parseStateFilter("", false); err != nil || f != nil {
+		t.Fatalf("unset state filter: %+v %v", f, err)
+	}
+	if _, err := parseStateFilter(" ", false); service.ErrorCode(err) != service.CodeInvalidRequest {
+		t.Fatalf("expected invalid_request for blank state filter, got %v", err)
+	}
 	if _, err := parseStateFilter("bogus", false); service.ErrorCode(err) != service.CodeInvalidRequest {
 		t.Fatalf("expected invalid_request for unknown state, got %v", err)
 	}
@@ -57,7 +71,10 @@ func TestParseWaitDuration(t *testing.T) {
 	if d, err := parseWaitDuration("0.5"); err != nil || d != 500*time.Millisecond {
 		t.Fatalf("0.5: %v %v", d, err)
 	}
-	for _, bad := range []string{"0", "-5s", "nope"} {
+	if d, err := parseWaitDuration("1us"); err != nil || d != time.Microsecond {
+		t.Fatalf("1us: %v %v", d, err)
+	}
+	for _, bad := range []string{"0", "-5s", "nope", "1e-10"} {
 		if _, err := parseWaitDuration(bad); service.ErrorCode(err) != service.CodeInvalidRequest {
 			t.Fatalf("expected invalid_request for %q, got %v", bad, err)
 		}

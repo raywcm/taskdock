@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 )
 
 // Plugin describes an external terminal tool that contributes a tab to the TUI.
@@ -101,6 +102,61 @@ func ValidatePlugin(p Plugin) error {
 	return nil
 }
 
+func checkPluginDir(dir string) error {
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("plugin directory must not be a symlink: %s", dir)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("plugin directory is not a directory: %s", dir)
+	}
+	if info.Mode().Perm()&0077 != 0 {
+		return fmt.Errorf("plugin directory must be private (0700): %s", dir)
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || int(stat.Uid) != os.Getuid() {
+		return fmt.Errorf("plugin directory belongs to another user: %s", dir)
+	}
+	return nil
+}
+
+func ensurePluginDir(dir string) error {
+	if dir == "" {
+		return errors.New("plugin directory is required")
+	}
+	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return err
+		}
+	} else if err != nil {
+		return err
+	}
+	return checkPluginDir(dir)
+}
+
+func checkPluginManifestInfo(full string, info os.FileInfo) error {
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("manifest must not be a symlink: %s", full)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("manifest is not a regular file: %s", full)
+	}
+	if info.Mode().Perm()&0077 != 0 {
+		return fmt.Errorf("manifest must be private (0600): %s", full)
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || int(stat.Uid) != os.Getuid() {
+		return fmt.Errorf("manifest belongs to another user: %s", full)
+	}
+	if info.Size() > 64*1024 {
+		return fmt.Errorf("manifest exceeds size limit: %s", full)
+	}
+	return nil
+}
+
 // SavePlugin writes a plugin manifest atomically to <dir>/<id>.json.
 func SavePlugin(dir string, p Plugin) (string, error) {
 	p.ID = strings.TrimSpace(p.ID)
@@ -111,15 +167,65 @@ func SavePlugin(dir string, p Plugin) (string, error) {
 	if err := ValidatePlugin(p); err != nil {
 		return "", err
 	}
-	if err := os.MkdirAll(dir, 0700); err != nil {
+	if err := ensurePluginDir(dir); err != nil {
 		return "", err
+	}
+	dest := filepath.Join(dir, p.ID+".json")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", err
+	}
+	var stale []string
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		full := filepath.Join(dir, name)
+		if full == dest {
+			info, lerr := os.Lstat(full)
+			if errors.Is(lerr, os.ErrNotExist) {
+				continue
+			}
+			if lerr != nil {
+				return "", lerr
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				return "", fmt.Errorf("unsafe plugin manifest path %s: manifest must not be a symlink", dest)
+			}
+			if !info.Mode().IsRegular() {
+				return "", fmt.Errorf("plugin manifest path is not a regular file: %s", dest)
+			}
+			if info.Size() > 64*1024 {
+				return "", fmt.Errorf("plugin manifest path exceeds size limit: %s", dest)
+			}
+			data, rerr := readBoundedManifest(full)
+			if rerr != nil && info.Mode().IsRegular() && info.Size() <= 64*1024 {
+				if f, err := os.OpenFile(full, os.O_RDONLY|syscall.O_NOFOLLOW, 0); err == nil {
+					data, _ = io.ReadAll(io.LimitReader(f, 64*1024+1))
+					_ = f.Close()
+				}
+			}
+			if len(data) <= 64*1024 {
+				if existingID := manifestID(data); existingID != "" && existingID != p.ID {
+					return "", fmt.Errorf("manifest path %s already declares plugin %q; refusing to overwrite", dest, existingID)
+				}
+			}
+			continue
+		}
+		data, rerr := readBoundedManifest(full)
+		if rerr != nil {
+			continue
+		}
+		if manifestID(data) == p.ID {
+			stale = append(stale, full)
+		}
 	}
 	data, err := json.MarshalIndent(p, "", "  ")
 	if err != nil {
 		return "", err
 	}
 	data = append(data, '\n')
-	dest := filepath.Join(dir, p.ID+".json")
 	tmp, err := os.CreateTemp(dir, "."+p.ID+".*.tmp")
 	if err != nil {
 		return "", err
@@ -146,45 +252,74 @@ func SavePlugin(dir string, p Plugin) (string, error) {
 		return "", err
 	}
 	cleanup = false
+	for _, old := range stale {
+		if err := os.Remove(old); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return dest, fmt.Errorf("saved %s but could not remove duplicate manifest %s: %w", dest, old, err)
+		}
+	}
 	return dest, nil
 }
 
+func manifestID(data []byte) string {
+	var manifest struct {
+		ID string `json:"id"`
+	}
+	if json.Unmarshal(data, &manifest) != nil {
+		return ""
+	}
+	return strings.TrimSpace(manifest.ID)
+}
+
 func readBoundedManifest(full string) ([]byte, error) {
-	info, err := os.Stat(full)
+	info, err := os.Lstat(full)
 	if err != nil {
 		return nil, err
 	}
-	if !info.Mode().IsRegular() || info.Size() > 64*1024 {
-		return nil, errors.New("manifest is not a bounded regular file")
+	if err := checkPluginManifestInfo(full, info); err != nil {
+		return nil, err
 	}
-	f, err := os.Open(full)
+	f, err := os.OpenFile(full, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
+	finfo, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if err := checkPluginManifestInfo(full, finfo); err != nil {
+		return nil, err
+	}
+	if !os.SameFile(info, finfo) {
+		return nil, fmt.Errorf("manifest changed while opening: %s", full)
+	}
 	data, err := io.ReadAll(io.LimitReader(f, 64*1024+1))
-	if err != nil || len(data) > 64*1024 {
-		return nil, errors.New("manifest exceeds size limit")
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > 64*1024 {
+		return nil, fmt.Errorf("manifest exceeds size limit: %s", full)
 	}
 	return data, nil
 }
 
-// RemovePlugin deletes <dir>/<id>.json, or any *.json manifest in dir with matching ID.
+// RemovePlugin deletes every readable *.json manifest in dir whose declared ID
+// matches id. Malformed, unsafe, and non-regular entries are skipped.
 func RemovePlugin(dir, id string) (string, error) {
 	id = strings.TrimSpace(id)
 	if !validPluginID(id) {
 		return "", fmt.Errorf("invalid plugin id %q", id)
 	}
-	dest := filepath.Join(dir, id+".json")
-	if err := os.Remove(dest); err == nil || !errors.Is(err, os.ErrNotExist) {
-		return dest, err
+	if err := checkPluginDir(dir); err != nil {
+		return "", err
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return "", os.ErrNotExist
+		return "", err
 	}
+	var removed []string
 	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+		if !strings.HasSuffix(entry.Name(), ".json") {
 			continue
 		}
 		full := filepath.Join(dir, entry.Name())
@@ -192,67 +327,113 @@ func RemovePlugin(dir, id string) (string, error) {
 		if rerr != nil {
 			continue
 		}
-		var p Plugin
-		if json.Unmarshal(data, &p) == nil && strings.TrimSpace(p.ID) == id {
-			if err := os.Remove(full); err != nil {
-				return "", err
+		var manifest struct {
+			ID string `json:"id"`
+		}
+		if json.Unmarshal(data, &manifest) != nil || strings.TrimSpace(manifest.ID) != id {
+			continue
+		}
+		if err := os.Remove(full); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
 			}
-			return full, nil
+			return "", err
+		}
+		removed = append(removed, full)
+	}
+	if len(removed) == 0 {
+		return "", os.ErrNotExist
+	}
+	canonical := filepath.Join(dir, id+".json")
+	for _, path := range removed {
+		if path == canonical {
+			return path, nil
 		}
 	}
-	return "", os.ErrNotExist
+	return removed[0], nil
 }
 
-// DiscoverPlugins reads all valid plugin manifests from <stateDir>/plugins
-// and (when includeUserDir is true) UserPluginsDir(), including plugins whose
-// executable is not currently found on PATH (Resolved == "").
-func DiscoverPlugins(stateDir string, includeUserDir bool) []Plugin {
+type pluginCandidate struct {
+	plugin   Plugin
+	filename string
+}
+
+// DiscoverPluginsWithIssues reads all valid plugin manifests from
+// <stateDir>/plugins and (when includeUserDir is true) UserPluginsDir(),
+// reporting skipped invalid or duplicate entries without failing discovery.
+func DiscoverPluginsWithIssues(stateDir string, includeUserDir bool) ([]Plugin, []error) {
 	dirs := make([]string, 0, 2)
 	if stateDir != "" {
 		dirs = append(dirs, filepath.Join(stateDir, "plugins"))
 	}
+	var issues []error
 	if includeUserDir {
-		if userDir, err := UserPluginsDir(); err == nil && userDir != "" {
-			if len(dirs) == 0 || dirs[0] != userDir {
-				dirs = append(dirs, userDir)
-			}
+		userDir, err := UserPluginsDir()
+		if err != nil {
+			issues = append(issues, fmt.Errorf("user plugin directory: %w", err))
+		} else if userDir != "" && (len(dirs) == 0 || dirs[len(dirs)-1] != userDir) {
+			dirs = append(dirs, userDir)
 		}
 	}
 	seen := make(map[string]bool)
 	var plugins []Plugin
 	for _, dir := range dirs {
-		entries, err := os.ReadDir(dir)
-		if err != nil {
+		if err := checkPluginDir(dir); err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				issues = append(issues, err)
+			}
 			continue
 		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			issues = append(issues, fmt.Errorf("read plugin directory %s: %w", dir, err))
+			continue
+		}
+		byID := make(map[string][]pluginCandidate)
 		for _, entry := range entries {
-			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			if !strings.HasSuffix(entry.Name(), ".json") {
 				continue
 			}
 			full := filepath.Join(dir, entry.Name())
-			data, err := readBoundedManifest(full)
-			if err != nil {
+			data, rerr := readBoundedManifest(full)
+			if rerr != nil {
+				issues = append(issues, rerr)
 				continue
 			}
 			var p Plugin
 			if err := json.Unmarshal(data, &p); err != nil {
+				issues = append(issues, fmt.Errorf("invalid plugin manifest %s: %w", full, err))
 				continue
 			}
 			p.ID = strings.TrimSpace(p.ID)
 			if len(p.Command) > 0 {
 				p.Command[0] = strings.TrimSpace(p.Command[0])
 			}
-			if ValidatePlugin(p) != nil || seen[p.ID] {
+			if err := ValidatePlugin(p); err != nil {
+				issues = append(issues, fmt.Errorf("invalid plugin manifest %s: %w", full, err))
 				continue
 			}
-			if resolved, err := exec.LookPath(p.Command[0]); err == nil {
-				p.Resolved = resolved
-			} else if !strings.ContainsRune(p.Command[0], filepath.Separator) {
-				if resolved := findExecutable(p.Command[0]); resolved != "" {
-					p.Resolved = resolved
+			p.Source = full
+			byID[p.ID] = append(byID[p.ID], pluginCandidate{plugin: p, filename: entry.Name()})
+		}
+		for id, candidates := range byID {
+			chosen := 0
+			for i, candidate := range candidates {
+				if candidate.filename == id+".json" && candidates[chosen].filename != id+".json" {
+					chosen = i
 				}
 			}
-			p.Source = full
+			for i, candidate := range candidates {
+				if i != chosen {
+					issues = append(issues, fmt.Errorf("duplicate plugin id %q: ignoring %s; using %s", id, candidate.plugin.Source, candidates[chosen].plugin.Source))
+				}
+			}
+			p := candidates[chosen].plugin
+			if seen[p.ID] {
+				continue
+			}
+			resolved := resolvePluginCommand(p)
+			p.Resolved = resolved
 			seen[p.ID] = true
 			plugins = append(plugins, p)
 		}
@@ -286,6 +467,23 @@ func DiscoverPlugins(stateDir string, includeUserDir bool) []Plugin {
 		}
 		return plugins[i].ID < plugins[j].ID
 	})
+	return plugins, issues
+}
+
+func resolvePluginCommand(p Plugin) string {
+	name := p.Command[0]
+	if resolved, err := exec.LookPath(name); err == nil {
+		return resolved
+	}
+	if !strings.ContainsRune(name, filepath.Separator) {
+		return findExecutable(name)
+	}
+	return ""
+}
+
+// DiscoverPlugins is DiscoverPluginsWithIssues without diagnostics.
+func DiscoverPlugins(stateDir string, includeUserDir bool) []Plugin {
+	plugins, _ := DiscoverPluginsWithIssues(stateDir, includeUserDir)
 	return plugins
 }
 

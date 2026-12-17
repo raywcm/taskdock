@@ -28,6 +28,9 @@ const (
 	maxScrollbackStoreBytes = config.MaxBurstLimitKB * 1024
 	maxDetachCheckpoints    = 8
 	maxDetachLagBytes       = 64 * 1024
+	maxShadowCols           = 4096
+	maxShadowRows           = 2048
+	maxShadowCells          = 512 * 1024
 )
 
 // scrollbackLog stores pre-rendered scrollback lines bounded by their actual
@@ -302,9 +305,10 @@ type shadowScreen struct {
 	emuMu           sync.Mutex
 	snapshotWaiters atomic.Int32
 	e               *vtscreen.Terminal
-	scrollback   scrollbackLog
-	checkpoints  []detachCheckpoint
-	needsAltSync bool
+	actualSize      task.Size
+	scrollback      scrollbackLog
+	checkpoints     []detachCheckpoint
+	needsAltSync    bool
 
 	mu                  sync.Mutex
 	parser              *ansi.Parser
@@ -338,10 +342,22 @@ type shadowScreen struct {
 	watchers map[chan struct{}]struct{}
 }
 
+func shadowGridSize(size task.Size) (int, int, error) {
+	if err := size.Validate(); err != nil {
+		return 0, 0, err
+	}
+	cols, rows := int(size.Cols), int(size.Rows)
+	if cols > maxShadowCols || rows > maxShadowRows || cols*rows > maxShadowCells {
+		return 0, 0, fmt.Errorf("terminal size %dx%d exceeds shadow screen limit (%d columns, %d rows, %d cells)", cols, rows, maxShadowCols, maxShadowRows, maxShadowCells)
+	}
+	return cols, rows, nil
+}
+
 func newShadowScreen(size task.Size) *shadowScreen {
-	cols := min(512, max(1, int(size.Cols)))
-	rows := min(256, max(1, int(size.Rows)))
+	cols := max(1, int(size.Cols))
+	rows := max(1, int(size.Rows))
 	s := &shadowScreen{
+		actualSize:  size,
 		scrollback:  scrollbackLog{maxBytes: maxScrollbackStoreBytes},
 		wake:        make(chan struct{}, 1),
 		stop:        make(chan struct{}),
@@ -587,7 +603,6 @@ func (s *shadowScreen) PreviewSnapshot(maxLines int) protocol.PreviewMessage {
 	if maxLines <= 0 {
 		maxLines = 40
 	}
-	maxLines = min(200, maxLines)
 	unlockEmu := s.lockEmuForSnapshot()
 	defer unlockEmu()
 	s.flushSnapshotLocked()
@@ -606,10 +621,14 @@ func (s *shadowScreen) PreviewSnapshot(maxLines int) protocol.PreviewMessage {
 	} else {
 		curY = 0
 	}
+	reportCols, reportRows := width, height
+	if s.actualSize.Cols > 0 && s.actualSize.Rows > 0 {
+		reportCols, reportRows = int(s.actualSize.Cols), int(s.actualSize.Rows)
+	}
 	msg := protocol.PreviewMessage{
 		AltScreen: s.altScreen,
-		Cols:      width,
-		Rows:      height,
+		Cols:      reportCols,
+		Rows:      reportRows,
 		CursorX:   curX,
 		CursorY:   curY,
 		HasCursor: true,
@@ -731,8 +750,9 @@ func (s *shadowScreen) writeEmulatorLocked(p []byte, endSeq uint64) {
 }
 
 func (s *shadowScreen) applyEmulatorResizeLocked(size task.Size) {
-	cols := min(512, max(1, int(size.Cols)))
-	rows := min(256, max(1, int(size.Rows)))
+	s.actualSize = size
+	cols := max(1, int(size.Cols))
+	rows := max(1, int(size.Rows))
 	if s.e.Width() == cols && s.e.Height() == rows {
 		return
 	}

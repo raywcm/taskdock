@@ -18,6 +18,8 @@ import (
 	"github.com/spf13/cobra"
 )
 
+const maxScreenLines = 4096
+
 type screenOutput struct {
 	TaskID    task.ID    `json:"task_id"`
 	Name      string     `json:"name"`
@@ -40,6 +42,9 @@ func screenCommand(open func() (*service.Manager, error)) *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if lines < 0 {
 				return &service.Error{Code: service.CodeInvalidRequest, Message: "lines must be non-negative"}
+			}
+			if lines > maxScreenLines {
+				return &service.Error{Code: service.CodeInvalidRequest, Message: fmt.Sprintf("lines must be at most %d", maxScreenLines)}
 			}
 			manager, err := open()
 			if err != nil {
@@ -116,7 +121,7 @@ func screenCommand(open func() (*service.Manager, error)) *cobra.Command {
 	}
 	command.Flags().BoolVar(&asANSI, "ansi", false, "preserve ANSI SGR styling sequences")
 	command.Flags().BoolVar(&asJSON, "json", false, "print screen snapshot as JSON")
-	command.Flags().IntVar(&lines, "lines", 0, "number of lines to capture (0 means full current screen height)")
+	command.Flags().IntVar(&lines, "lines", 0, fmt.Sprintf("number of lines to capture (0 means full current screen height, max %d)", maxScreenLines))
 	return command
 }
 

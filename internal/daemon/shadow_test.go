@@ -438,6 +438,84 @@ func TestShadowScreenTwoPhaseSnapshotViewportFirstThenFullHistory(t *testing.T) 
 	}
 }
 
+func TestShadowPreviewReportsActualSizeAndLargeLineSlice(t *testing.T) {
+	s := newShadowScreen(task.Size{Rows: 300, Cols: 600})
+	defer s.Close()
+	for i := 1; i <= 290; i++ {
+		s.Write([]byte(fmt.Sprintf("ROW-%d\r\n", i)))
+	}
+	msg := s.PreviewSnapshot(300)
+	if msg.Rows != 300 || msg.Cols != 600 {
+		t.Fatalf("reported clamped size %dx%d, want 600x300", msg.Cols, msg.Rows)
+	}
+	joined := strings.Join(msg.Lines, "\n")
+	foundFirst, foundLast := false, false
+	for _, line := range msg.Lines {
+		switch strings.TrimSpace(line) {
+		case "ROW-1":
+			foundFirst = true
+		case "ROW-290":
+			foundLast = true
+		}
+	}
+	if !foundFirst || !foundLast {
+		t.Fatalf("large line slice missing rows: %d lines: %q", len(msg.Lines), joined)
+	}
+	if len(msg.Lines) < 290 {
+		t.Fatalf("large line slice returned only %d lines", len(msg.Lines))
+	}
+}
+
+func TestShadowScreenRendersBeyondOldDimensions(t *testing.T) {
+	check := func(t *testing.T, s *shadowScreen) {
+		t.Helper()
+		top := strings.Repeat("A", 590) + "TAIL"
+		s.Write([]byte("\x1b[1;1H" + top))
+		s.Write([]byte("\x1b[300;590HROW300-EDGE"))
+		msg := s.PreviewSnapshot(300)
+		if msg.Rows != 300 || msg.Cols != 600 {
+			t.Fatalf("reported size %dx%d, want 600x300", msg.Cols, msg.Rows)
+		}
+		if len(msg.Lines) != 300 {
+			t.Fatalf("got %d lines, want 300", len(msg.Lines))
+		}
+		if !strings.Contains(msg.Lines[0], "TAIL") {
+			t.Fatalf("row 1 wrapped at old 512-column cap: %q", msg.Lines[0])
+		}
+		if !strings.Contains(msg.Lines[299], "ROW300-EDGE") {
+			t.Fatalf("row 300 missing at old 256-row cap: %q", msg.Lines[299])
+		}
+		if msg.CursorY != 299 || msg.CursorX != 599 {
+			t.Fatalf("cursor = (%d,%d), want (599,299)", msg.CursorX, msg.CursorY)
+		}
+	}
+
+	t.Run("initial", func(t *testing.T) {
+		s := newShadowScreen(task.Size{Rows: 300, Cols: 600})
+		defer s.Close()
+		check(t, s)
+	})
+	t.Run("resize", func(t *testing.T) {
+		s := newShadowScreen(task.Size{Rows: 24, Cols: 80})
+		defer s.Close()
+		s.Resize(task.Size{Rows: 300, Cols: 600})
+		check(t, s)
+	})
+}
+
+func TestShadowGridSizeLimits(t *testing.T) {
+	for _, size := range []task.Size{{Rows: 300, Cols: 600}, {Rows: 1024, Cols: 512}} {
+		if _, _, err := shadowGridSize(size); err != nil {
+			t.Fatalf("size %+v rejected: %v", size, err)
+		}
+	}
+	for _, size := range []task.Size{{Cols: 80}, {Rows: 24, Cols: 4097}, {Rows: 2049, Cols: 1}, {Rows: 1025, Cols: 512}} {
+		if _, _, err := shadowGridSize(size); err == nil {
+			t.Fatalf("size %+v accepted beyond shadow limit", size)
+		}
+	}
+}
+
 func TestShadowPreviewSnapshotAndWatch(t *testing.T) {
 	s := newShadowScreen(task.Size{Rows: 6, Cols: 40})
 	defer s.Close()

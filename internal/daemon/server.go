@@ -148,6 +148,9 @@ func Run(ctx context.Context, state string, id task.ID, ready io.Writer) (result
 	if size.Validate() != nil {
 		size = task.Size{Rows: 24, Cols: 80}
 	}
+	if _, _, err := shadowGridSize(size); err != nil {
+		return fail(err)
+	}
 	shellInitDir, _ := repository.Path(id, "shell")
 	nameFile, _ := repository.Path(id, "name")
 	process, err := (ptyprocess.Factory{}).Start(broker.SpawnOptions{Spec: record.Spec, Size: size, Env: os.Environ(), ShellInitDir: shellInitDir, NameFile: nameFile})
@@ -369,6 +372,9 @@ func (s *server) accept(listener *net.UnixListener) {
 	}
 }
 func (s *server) applyResize(size task.Size, notify bool) error {
+	if _, _, err := shadowGridSize(size); err != nil {
+		return err
+	}
 	if err := s.process.Resize(size); err != nil {
 		return err
 	}
@@ -444,6 +450,11 @@ func (s *server) serve(conn *net.UnixConn) {
 		if hello.Size == nil || hello.Size.Validate() != nil {
 			s.attachMu.Unlock()
 			reject("invalid_request", errors.New("attach requires terminal size"))
+			return
+		}
+		if _, _, err := shadowGridSize(*hello.Size); err != nil {
+			s.attachMu.Unlock()
+			reject("invalid_request", err)
 			return
 		}
 		effective, hasSize, prepErr := s.hub.PrepareAttachSize(mode, *hello.Size)
@@ -660,6 +671,10 @@ func (s *server) serve(conn *net.UnixConn) {
 			var size task.Size
 			if sub == nil || ipc.Decode(frame.Payload, &size) != nil || size.Validate() != nil {
 				reject("invalid_request", errors.New("invalid resize"))
+				return
+			}
+			if _, _, err := shadowGridSize(size); err != nil {
+				reject("invalid_request", err)
 				return
 			}
 			s.attachMu.Lock()

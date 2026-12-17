@@ -28,6 +28,9 @@ const (
 	maxScrollbackStoreBytes = config.MaxBurstLimitKB * 1024
 	maxDetachCheckpoints    = 8
 	maxDetachLagBytes       = 64 * 1024
+	maxShadowCols           = 4096
+	maxShadowRows           = 2048
+	maxShadowCells          = 512 * 1024
 )
 
 // scrollbackLog stores pre-rendered scrollback lines bounded by their actual
@@ -339,9 +342,20 @@ type shadowScreen struct {
 	watchers map[chan struct{}]struct{}
 }
 
+func shadowGridSize(size task.Size) (int, int, error) {
+	if err := size.Validate(); err != nil {
+		return 0, 0, err
+	}
+	cols, rows := int(size.Cols), int(size.Rows)
+	if cols > maxShadowCols || rows > maxShadowRows || cols*rows > maxShadowCells {
+		return 0, 0, fmt.Errorf("terminal size %dx%d exceeds shadow screen limit (%d columns, %d rows, %d cells)", cols, rows, maxShadowCols, maxShadowRows, maxShadowCells)
+	}
+	return cols, rows, nil
+}
+
 func newShadowScreen(size task.Size) *shadowScreen {
-	cols := min(512, max(1, int(size.Cols)))
-	rows := min(256, max(1, int(size.Rows)))
+	cols := max(1, int(size.Cols))
+	rows := max(1, int(size.Rows))
 	s := &shadowScreen{
 		actualSize:  size,
 		scrollback:  scrollbackLog{maxBytes: maxScrollbackStoreBytes},
@@ -737,8 +751,8 @@ func (s *shadowScreen) writeEmulatorLocked(p []byte, endSeq uint64) {
 
 func (s *shadowScreen) applyEmulatorResizeLocked(size task.Size) {
 	s.actualSize = size
-	cols := min(512, max(1, int(size.Cols)))
-	rows := min(256, max(1, int(size.Rows)))
+	cols := max(1, int(size.Cols))
+	rows := max(1, int(size.Rows))
 	if s.e.Width() == cols && s.e.Height() == rows {
 		return
 	}

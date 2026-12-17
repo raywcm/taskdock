@@ -506,10 +506,10 @@ func RecoverRuntime(ctx context.Context, state string, id task.ID) (task.Runtime
 	return result, nil
 }
 
-func Query(ctx context.Context, state string, r task.Runtime, stop bool) (task.Runtime, error) {
+func Query(ctx context.Context, state string, r task.Runtime, stop bool) (task.Runtime, []string, error) {
 	s, err := Connect(ctx, state, r, "control", nil)
 	if err != nil {
-		return task.Runtime{}, err
+		return task.Runtime{}, nil, err
 	}
 	defer s.Close()
 	cancel := context.AfterFunc(ctx, func() { s.Close() })
@@ -519,28 +519,29 @@ func Query(ctx context.Context, state string, r task.Runtime, stop bool) (task.R
 		kind = protocol.Stop
 	}
 	if err := s.Send(protocol.Frame{Kind: kind}); err != nil {
-		return task.Runtime{}, err
+		return task.Runtime{}, nil, err
 	}
 	_ = s.Conn.SetReadDeadline(time.Now().Add(Timeout))
 	f, err := protocol.Read(s.Conn)
 	if err != nil {
-		return task.Runtime{}, err
+		return task.Runtime{}, nil, err
 	}
 	if f.Kind == protocol.Error {
-		return task.Runtime{}, FrameError(f)
+		return task.Runtime{}, nil, FrameError(f)
 	}
 	if f.Kind != protocol.Pong {
-		return task.Runtime{}, errors.New("expected broker state")
+		return task.Runtime{}, nil, errors.New("expected broker state")
 	}
 	var result task.Runtime
 	if err := Decode(f.Payload, &result); err != nil {
-		return result, err
+		return result, nil, err
 	}
 	if err := result.Validate(); err != nil {
-		return result, err
+		return result, nil, err
 	}
 	if result.TaskID != r.TaskID || result.InstanceID != r.InstanceID {
-		return result, errors.New("invalid broker state identity")
+		return result, nil, errors.New("invalid broker state identity")
 	}
-	return result, nil
+	capabilities := append([]string{}, s.Welcome.Capabilities...)
+	return result, capabilities, nil
 }

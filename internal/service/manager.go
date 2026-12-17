@@ -130,7 +130,7 @@ func (m *Manager) Observe(ctx context.Context, r task.Record) task.Record {
 	}
 	probe, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 	defer cancel()
-	live, err := ipc.Query(probe, m.Store.Root(), *r.Runtime, false)
+	live, capabilities, err := ipc.Query(probe, m.Store.Root(), *r.Runtime, false)
 	if err != nil {
 		if latest, err := m.retireOrphan(ctx, r.Spec.ID); err == nil && latest.Runtime != nil {
 			latest.Health = "finished"
@@ -140,6 +140,7 @@ func (m *Manager) Observe(ctx context.Context, r task.Record) task.Record {
 		return r
 	}
 	r.Runtime = &live
+	r.BrokerCapabilities = capabilities
 	r.Health = "online"
 	if live.State.Finished() {
 		r.Health = "finished"
@@ -426,7 +427,7 @@ func (m *Manager) Stop(ctx context.Context, ref string) error {
 	if r.Runtime.State.Finished() {
 		return m.waitRetired(ctx, r.Spec.ID)
 	}
-	if _, err := ipc.Query(ctx, m.Store.Root(), *r.Runtime, true); err != nil {
+	if _, _, err := ipc.Query(ctx, m.Store.Root(), *r.Runtime, true); err != nil {
 		if _, recoveryErr := m.retireOrphan(ctx, r.Spec.ID); recoveryErr == nil || errors.Is(recoveryErr, os.ErrNotExist) {
 			return m.waitRetired(ctx, r.Spec.ID)
 		} else if !errors.Is(recoveryErr, syscall.EWOULDBLOCK) && !errors.Is(recoveryErr, syscall.EAGAIN) {

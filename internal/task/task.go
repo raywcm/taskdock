@@ -188,10 +188,11 @@ func (r Runtime) Validate() error {
 
 // Record contains a disk snapshot. It is not proof that the broker is currently alive.
 type Record struct {
-	Spec      Spec       `json:"spec"`
-	Runtime   *Runtime   `json:"runtime,omitempty"`
-	Health    string     `json:"health,omitempty"`
-	Resources *Resources `json:"resources,omitempty"`
+	Spec               Spec       `json:"spec"`
+	Runtime            *Runtime   `json:"runtime,omitempty"`
+	Health             string     `json:"health,omitempty"`
+	Resources          *Resources `json:"resources,omitempty"`
+	BrokerCapabilities []string   `json:"-"`
 }
 
 // AwaitingBroker gives a newly spawned broker time to take its lock if the

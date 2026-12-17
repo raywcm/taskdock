@@ -298,7 +298,11 @@ func (m model) entryText(e sessionEntry, c columns) string {
 	if d := sessionDir(r); d != "" {
 		dir = displayPath(d)
 	}
-	return c.render(prefix+safe(e.label), sessionCommand(r), dir, m.entryID(e), duration(elapsed(r, m.now)), cpu, mem)
+	name := prefix + safe(e.label)
+	if brokerOutdated(r) {
+		name += " " + m.locale().Text("version_outdated")
+	}
+	return c.render(name, sessionCommand(r), dir, m.entryID(e), duration(elapsed(r, m.now)), cpu, mem)
 }
 
 func (m model) rowText(r task.Record, c columns, selected bool) string {
@@ -578,11 +582,7 @@ func (m model) settingsView(width int) []string {
 		})
 	}
 	version := t("version") + "  v" + strings.TrimPrefix(m.version, "v")
-	versionLine := p.muted.Render(version)
-	if versionOutdated(m.version, m.latestVersion) {
-		versionLine += "  " + p.accent.Bold(true).Render(t("version_outdated"))
-	}
-	lines := []string{m.header(width), "", m.tabs(width), p.rule(width), versionLine, ""}
+	lines := []string{m.header(width), "", m.tabs(width), p.rule(width), p.muted.Render(version), ""}
 	labelWidth := min(24, max(10, width/2))
 	valueWidth := max(1, width-labelWidth-3)
 	visible := max(1, m.height-len(lines)-2)

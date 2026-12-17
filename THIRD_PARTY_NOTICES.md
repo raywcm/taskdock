@@ -16,7 +16,7 @@ tools are not linked into TaskDock. Regenerate after changing Go dependencies;
 | `charm.land/lipgloss/v2` | `v2.0.0` | [LICENSE](licenses/charm.land_lipgloss_v2@v2.0.0/LICENSE) |
 | `github.com/atotto/clipboard` | `v0.1.4` | [LICENSE](licenses/github.com_atotto_clipboard@v0.1.4/LICENSE) |
 | `github.com/charmbracelet/colorprofile` | `v0.4.3` | [LICENSE](licenses/github.com_charmbracelet_colorprofile@v0.4.3/LICENSE) |
-| `github.com/charmbracelet/ultraviolet` | `v0.0.0-20261008173134-6b8d4baf91b4` | [LICENSE](licenses/github.com_charmbracelet_ultraviolet@v0.0.0-20261008173134-6b8d4baf91b4/LICENSE) |
+| `github.com/charmbracelet/ultraviolet` | `v0.0.0-20261204153200-39a299002c94` | [LICENSE](licenses/github.com_charmbracelet_ultraviolet@v0.0.0-20261204153200-39a299002c94/LICENSE) |
 | `github.com/charmbracelet/x/term` | `v0.2.2` | [LICENSE](licenses/github.com_charmbracelet_x_term@v0.2.2/LICENSE) |
 | `github.com/charmbracelet/x/termios` | `v0.1.1` | [LICENSE](licenses/github.com_charmbracelet_x_termios@v0.1.1/LICENSE) |
 | `github.com/charmbracelet/x/windows` | `v0.2.2` | [LICENSE](licenses/github.com_charmbracelet_x_windows@v0.2.2/LICENSE) |

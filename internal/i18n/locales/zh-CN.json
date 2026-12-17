@@ -32,6 +32,7 @@
     "stop": "历史",
     "settings": "设置",
     "version": "版本",
+    "version_outdated": "版本过期",
     "detach_short": "返回",
     "loading": "正在加载会话…",
     "empty_tmux": "暂无 tmux 会话。",

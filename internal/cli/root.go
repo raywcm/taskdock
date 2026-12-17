@@ -201,6 +201,7 @@ func NewRoot() *cobra.Command {
 						SyncOutput:                syncOutput,
 						SuppressScrollArrowsUntil: suppressScrollArrowsUntil,
 						IncludeTmux:               includeTmux,
+						VersionCheck:              checkLatestVersion,
 					})
 					notice = nil
 					conflict = nil

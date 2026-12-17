@@ -66,8 +66,12 @@ func NewRoot() *cobra.Command {
 	}
 	var root *cobra.Command
 	open := openStore
-	root = &cobra.Command{Use: "tdock", Short: "Independent terminal task manager", Version: Version, Args: cobra.NoArgs, SilenceUsage: true, SilenceErrors: true,
+	root = &cobra.Command{Use: "tdock", Short: "Independent terminal task manager", Args: cobra.NoArgs, SilenceUsage: true, SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if showVersion, _ := cmd.Flags().GetBool("version"); showVersion {
+				_, err := fmt.Fprintf(cmd.OutOrStdout(), "TaskDock v%s\n", Version)
+				return err
+			}
 			input, ok := cmd.InOrStdin().(*os.File)
 			if !ok || !term.IsTerminal(int(input.Fd())) {
 				return errors.New("TUI requires a terminal; use tdock ls --json")
@@ -293,21 +297,30 @@ func NewRoot() *cobra.Command {
 	root.SetIn(os.Stdin)
 	root.SetOut(os.Stdout)
 	root.SetErr(os.Stderr)
-	root.SetVersionTemplate("TaskDock v{{.Version}}\n")
+	root.Flags().BoolP("version", "v", false, "version for tdock")
 	root.PersistentPreRunE = func(cmd *cobra.Command, args []string) error {
+		if showVersion, _ := cmd.Flags().GetBool("version"); showVersion {
+			return nil
+		}
 		switch cmd.Name() {
 		case "tdock", "new-session", "attach-session":
 		default:
 			return nil
 		}
+		manager, err := openStore()
+		if err != nil {
+			return err
+		}
 		id := task.ID(os.Getenv("TDOCK_SESSION"))
-		if id.Validate() != nil {
-			// Old sessions lack the marker. Check the current process ancestry
-			// against this catalog without connecting to or resizing any task.
-			manager, err := openStore()
-			if err != nil {
-				return err
+		if id.Validate() == nil {
+			r, loadErr := manager.Store.Load(cmd.Context(), id)
+			if loadErr != nil || r.Runtime == nil || r.Runtime.State != task.Running {
+				id = ""
 			}
+		}
+		if id == "" || id.Validate() != nil {
+			// Old or stale sessions do not identify a live task. Check the
+			// current process ancestry against this catalog instead.
 			records, err := manager.Store.List(cmd.Context())
 			if err != nil {
 				return err
@@ -325,6 +338,9 @@ func NewRoot() *cobra.Command {
 	var listJSON, listRunning, listResources bool
 	var listState string
 	list := &cobra.Command{Use: "list-sessions", Aliases: []string{"ls"}, Short: "List tasks and live broker health", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, args []string) error {
+		if cmd.Flags().Changed("state") && strings.TrimSpace(listState) == "" {
+			return &service.Error{Code: service.CodeInvalidRequest, Message: "empty --state filter"}
+		}
 		stateFilter, err := parseStateFilter(listState, listRunning)
 		if err != nil {
 			return err
@@ -340,7 +356,7 @@ func NewRoot() *cobra.Command {
 		for _, warning := range warnings {
 			fmt.Fprintln(cmd.ErrOrStderr(), "TaskDock:", warning)
 		}
-		if len(stateFilter) > 0 {
+		if stateFilter != nil {
 			filtered := make([]task.Record, 0, len(records))
 			for _, r := range records {
 				if matchesStateFilter(r, stateFilter) {
@@ -385,6 +401,9 @@ func NewRoot() *cobra.Command {
 	var name, windowName, dir, ifExists string
 	var detached, newJSON, reuse bool
 	create := &cobra.Command{Use: "new-session [flags] [command [args...]]", Aliases: []string{"new"}, Short: "Start a persistent task (default: your shell)", Args: cobra.ArbitraryArgs, RunE: func(cmd *cobra.Command, args []string) error {
+		if cmd.Flags().Changed("name") && name == "" {
+			return &service.Error{Code: service.CodeInvalidRequest, Message: "session name cannot be empty"}
+		}
 		m, err := open()
 		if err != nil {
 			return err
@@ -582,7 +601,7 @@ func NewRoot() *cobra.Command {
 				if code == service.CodeAmbiguous {
 					_ = json.NewEncoder(cmd.OutOrStdout()).Encode(hasSessionOutput{
 						Exists:  true,
-						Running: true,
+						Running: false,
 						State:   "ambiguous",
 						Reason:  service.CodeAmbiguous,
 					})
@@ -654,6 +673,9 @@ func NewRoot() *cobra.Command {
 		useLines := cmd.Flags().Changed("lines")
 		if useLines && logLines < 0 {
 			return &service.Error{Code: service.CodeInvalidRequest, Message: "lines must be non-negative"}
+		}
+		if tail < 0 {
+			return &service.Error{Code: service.CodeInvalidRequest, Message: "tail must be non-negative"}
 		}
 		if !follow {
 			var data []byte
@@ -738,6 +760,29 @@ func NewRoot() *cobra.Command {
 	root.AddCommand(sendInputCommand(openStore))
 	root.AddCommand(screenCommand(openStore))
 	root.AddCommand(waitCommand(openStore))
+	root.SetHelpCommand(&cobra.Command{
+		Use:   "help [command]",
+		Short: "Help about any command",
+		Long:  `Help provides help for any command in the application.`,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			target := cmd.Root()
+			for _, name := range args {
+				var next *cobra.Command
+				for _, child := range target.Commands() {
+					if child.Name() == name || slices.Contains(child.Aliases, name) {
+						next = child
+						break
+					}
+				}
+				if next == nil {
+					return fmt.Errorf("unknown help topic %q", name)
+				}
+				target = next
+			}
+			target.InitDefaultHelpFlag()
+			return target.Help()
+		},
+	})
 	configureLocalization(root, &stateDir)
 	return root
 }
@@ -783,47 +828,53 @@ func parseStateFilter(raw string, runningOnly bool) (map[task.State]bool, error)
 	if raw == "" && !runningOnly {
 		return nil, nil
 	}
-	allowed := make(map[task.State]bool)
-	if runningOnly {
-		allowed[task.Running] = true
-	}
 	if strings.TrimSpace(raw) == "" {
-		return allowed, nil
+		if !runningOnly {
+			return nil, &service.Error{Code: service.CodeInvalidRequest, Message: "empty --state filter"}
+		}
+		return map[task.State]bool{task.Running: true}, nil
 	}
+	states := make(map[task.State]bool)
 	for _, part := range strings.Split(raw, ",") {
 		token := strings.ToLower(strings.TrimSpace(part))
 		switch token {
 		case "":
 			continue
 		case "running":
-			allowed[task.Running] = true
+			states[task.Running] = true
 		case "starting":
-			allowed[task.Starting] = true
+			states[task.Starting] = true
 		case "stopping":
-			allowed[task.Stopping] = true
+			states[task.Stopping] = true
 		case "exited":
-			allowed[task.Exited] = true
+			states[task.Exited] = true
 		case "failed":
-			allowed[task.Failed] = true
+			states[task.Failed] = true
 		case "active":
-			allowed[task.Starting] = true
-			allowed[task.Running] = true
-			allowed[task.Stopping] = true
+			states[task.Starting] = true
+			states[task.Running] = true
+			states[task.Stopping] = true
 		case "finished":
-			allowed[task.Exited] = true
-			allowed[task.Failed] = true
+			states[task.Exited] = true
+			states[task.Failed] = true
 		default:
 			return nil, &service.Error{Code: service.CodeInvalidRequest, Message: fmt.Sprintf("unknown state filter %q (expected running, exited, failed, starting, stopping, active, or finished)", part)}
 		}
 	}
-	if len(allowed) == 0 {
+	if len(states) == 0 {
 		return nil, &service.Error{Code: service.CodeInvalidRequest, Message: "empty --state filter"}
 	}
-	return allowed, nil
+	if runningOnly {
+		if !states[task.Running] {
+			return map[task.State]bool{}, nil
+		}
+		return map[task.State]bool{task.Running: true}, nil
+	}
+	return states, nil
 }
 
 func matchesStateFilter(r task.Record, filter map[task.State]bool) bool {
-	if len(filter) == 0 {
+	if filter == nil {
 		return true
 	}
 	return filter[effectiveState(r)]

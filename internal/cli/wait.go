@@ -43,7 +43,11 @@ func parseWaitDuration(raw string) (time.Duration, error) {
 	if err != nil || math.IsNaN(secs) || math.IsInf(secs, 0) || secs <= 0 {
 		return 0, &service.Error{Code: service.CodeInvalidRequest, Message: fmt.Sprintf("invalid duration %q (use e.g. 5s, 2m, or seconds)", raw)}
 	}
-	return time.Duration(secs * float64(time.Second)), nil
+	d := time.Duration(secs * float64(time.Second))
+	if d <= 0 {
+		return 0, &service.Error{Code: service.CodeInvalidRequest, Message: fmt.Sprintf("duration %q is too small", raw)}
+	}
+	return d, nil
 }
 
 func normalizeScreenText(lines []string) string {
@@ -152,6 +156,9 @@ func waitCommand(open func() (*service.Manager, error)) *cobra.Command {
 				if latest := manager.Observe(context.Background(), record); latest.Runtime != nil && latest.Runtime.State.Finished() {
 					return finishExited(latest, latest.Runtime.ExitCode, latest.Runtime.Signal)
 				}
+				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					return emitWaitTimeout(manager, record, emit)
+				}
 				return wrapBrokerConnectError(err)
 			}
 			defer session.Close()
@@ -207,22 +214,7 @@ func waitCommand(open func() (*service.Manager, error)) *cobra.Command {
 				select {
 				case <-ctx.Done():
 					if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-						latest := manager.Observe(context.Background(), record)
-						state := task.Running
-						if latest.Runtime != nil && latest.Runtime.State != "" {
-							state = latest.Runtime.State
-						}
-						_ = emit(waitResult{
-							TaskID:   record.Spec.ID,
-							Name:     record.Spec.Name,
-							State:    state,
-							Reason:   "timeout",
-							TimedOut: true,
-						})
-						return &ExitError{
-							Code: 124,
-							Err:  &service.Error{Code: service.CodeTimeout, Message: "timed out waiting for session"},
-						}
+						return emitWaitTimeout(manager, record, emit)
 					}
 					return ctx.Err()
 				case <-idleCh:
@@ -291,6 +283,25 @@ func settleFinished(manager *service.Manager, record task.Record) task.Record {
 	return manager.Observe(context.Background(), record)
 }
 
+func emitWaitTimeout(manager *service.Manager, record task.Record, emit func(waitResult) error) error {
+	latest := manager.Observe(context.Background(), record)
+	state := task.Running
+	if latest.Runtime != nil && latest.Runtime.State != "" {
+		state = latest.Runtime.State
+	}
+	_ = emit(waitResult{
+		TaskID:   record.Spec.ID,
+		Name:     record.Spec.Name,
+		State:    state,
+		Reason:   "timeout",
+		TimedOut: true,
+	})
+	return &ExitError{
+		Code: 124,
+		Err:  &service.Error{Code: service.CodeTimeout, Message: "timed out waiting for session"},
+	}
+}
+
 func waitExitByPolling(
 	ctx context.Context,
 	manager *service.Manager,
@@ -304,17 +315,7 @@ func waitExitByPolling(
 		select {
 		case <-ctx.Done():
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				_ = emit(waitResult{
-					TaskID:   record.Spec.ID,
-					Name:     record.Spec.Name,
-					State:    task.Running,
-					Reason:   "timeout",
-					TimedOut: true,
-				})
-				return &ExitError{
-					Code: 124,
-					Err:  &service.Error{Code: service.CodeTimeout, Message: "timed out waiting for session"},
-				}
+				return emitWaitTimeout(manager, record, emit)
 			}
 			return ctx.Err()
 		case <-ticker.C:

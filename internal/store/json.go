@@ -90,6 +90,15 @@ func (s *JSON) Create(ctx context.Context, spec task.Spec) error {
 	return nil
 }
 
+type MetadataError struct {
+	Path string
+	Err  error
+}
+
+func (e *MetadataError) Error() string     { return fmt.Sprintf("invalid metadata %s: %v", e.Path, e.Err) }
+func (e *MetadataError) Unwrap() error     { return e.Err }
+func (e *MetadataError) ErrorCode() string { return "invalid_metadata" }
+
 func (s *JSON) Load(ctx context.Context, id task.ID) (task.Record, error) {
 	var record task.Record
 	if err := ctx.Err(); err != nil {
@@ -102,27 +111,32 @@ func (s *JSON) Load(ctx context.Context, id task.ID) (task.Record, error) {
 	if err := checkPrivateDir(dir); err != nil {
 		return record, err
 	}
-	if err := readJSON(filepath.Join(dir, "spec.json"), &record.Spec); err != nil {
-		return record, err
+	specPath := filepath.Join(dir, "spec.json")
+	if err := readJSON(specPath, &record.Spec); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return record, err
+		}
+		return record, &MetadataError{Path: specPath, Err: err}
 	}
 	if err := record.Spec.ValidateStored(); err != nil {
-		return record, err
+		return record, &MetadataError{Path: specPath, Err: err}
 	}
 	if record.Spec.ID != id {
-		return record, errors.New("spec ID does not match its directory")
+		return record, &MetadataError{Path: specPath, Err: errors.New("spec ID does not match its directory")}
 	}
+	runtimePath := filepath.Join(dir, "runtime.json")
 	var runtime task.Runtime
-	if err := readJSON(filepath.Join(dir, "runtime.json"), &runtime); err != nil {
+	if err := readJSON(runtimePath, &runtime); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return record, nil
 		}
-		return record, err
+		return record, &MetadataError{Path: runtimePath, Err: err}
 	}
 	if err := runtime.Validate(); err != nil {
-		return record, err
+		return record, &MetadataError{Path: runtimePath, Err: err}
 	}
 	if runtime.TaskID != id {
-		return record, errors.New("runtime task ID mismatch")
+		return record, &MetadataError{Path: runtimePath, Err: errors.New("runtime task ID mismatch")}
 	}
 	record.Runtime = &runtime
 	return record, nil

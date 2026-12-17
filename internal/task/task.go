@@ -156,6 +156,7 @@ type Runtime struct {
 	AlertAt       *time.Time    `json:"alert_at,omitempty"`
 	CurrentDir    string        `json:"current_dir,omitempty"`
 	Title         string        `json:"title,omitempty"`
+	OOMKills      int64         `json:"oom_kills,omitempty"`
 }
 
 func (r Runtime) Validate() error {

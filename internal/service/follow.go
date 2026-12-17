@@ -11,15 +11,19 @@ import (
 )
 
 func (m *Manager) FollowLogs(ctx context.Context, ref string, raw bool, tail int, w io.Writer) error {
-	return m.FollowLogsLines(ctx, ref, raw, tail, 0, w)
+	return m.followLogs(ctx, ref, raw, tail, false, 0, w)
 }
 
 func (m *Manager) FollowLogsLines(ctx context.Context, ref string, raw bool, tail, lines int, w io.Writer) error {
-	if tail < 0 {
-		return &Error{Code: CodeInvalidRequest, Message: "tail must be non-negative"}
-	}
 	if lines < 0 {
 		return &Error{Code: CodeInvalidRequest, Message: "lines must be non-negative"}
+	}
+	return m.followLogs(ctx, ref, raw, tail, true, lines, w)
+}
+
+func (m *Manager) followLogs(ctx context.Context, ref string, raw bool, tail int, useLines bool, lines int, w io.Writer) error {
+	if tail < 0 {
+		return &Error{Code: CodeInvalidRequest, Message: "tail must be non-negative"}
 	}
 	r, err := m.Resolve(ctx, ref)
 	if err != nil {
@@ -82,15 +86,23 @@ func (m *Manager) FollowLogsLines(ctx context.Context, ref string, raw bool, tai
 			}
 			if first {
 				readTail := int64(tail)
-				if lines > 0 {
+				var seed *logFilter
+				switch {
+				case useLines && lines == 0:
+					// Sync the text parser state at EOF without printing history.
+					readTail = logTailContextBytes
+				case useLines:
 					readTail = 0
+				case !raw && tail > 0:
+					seed = &filter
 				}
-				data, cut, err := readOpenedLogTail(path, readTail, file, info)
+				data, cut, err := readOpenedLogTail(path, readTail, file, info, seed)
 				if errors.Is(err, errLogRotated) {
 					if file != nil {
 						file.Close()
 						file = nil
 					}
+					filter.reset()
 					select {
 					case <-ctx.Done():
 						return ctx.Err()
@@ -101,24 +113,28 @@ func (m *Manager) FollowLogsLines(ctx context.Context, ref string, raw bool, tai
 				if err != nil {
 					return err
 				}
-				if !raw && cut {
+				if !useLines && !raw && cut && filter.parser == nil {
 					for len(data) > 0 && !utf8.RuneStart(data[0]) {
 						data = data[1:]
 					}
 				}
-				if lines > 0 {
-					if !raw {
-						data = filter.clean(data)
-					}
-					data = tailLinesBytes(data, lines)
-					if len(data) > 0 {
-						n, err := w.Write(data)
-						if err != nil {
-							return err
+				if useLines {
+					if lines > 0 {
+						if !raw {
+							data = filter.clean(data)
 						}
-						if n != len(data) {
-							return io.ErrShortWrite
+						data = tailLinesBytes(data, lines)
+						if len(data) > 0 {
+							n, err := w.Write(data)
+							if err != nil {
+								return err
+							}
+							if n != len(data) {
+								return io.ErrShortWrite
+							}
 						}
+					} else if !raw {
+						filter.clean(data)
 					}
 				} else if err := write(data); err != nil {
 					return err
@@ -214,6 +230,10 @@ func nextLogGeneration(path string, opened os.FileInfo) (*os.File, error) {
 	for i := 1; i <= logMaxArchived; i++ {
 		f, info, err := openLogSnapshot(fmt.Sprintf("%s.%d", path, i))
 		if err != nil {
+			if isUnsafeLog(err) {
+				warnUnsafeLog(err)
+				continue
+			}
 			closeAllExcept(nil)
 			return nil, err
 		}

@@ -2,9 +2,14 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/raywcm/taskdock/internal/service"
+	"github.com/raywcm/taskdock/internal/task"
 )
 
 func TestEmptyJSONCatalog(t *testing.T) {
@@ -37,10 +42,27 @@ func TestConnectionFlagsAreMutuallyExclusive(t *testing.T) {
 }
 
 func TestNestedInteractiveCommandsAreRejectedButManagementIsAllowed(t *testing.T) {
-	t.Setenv("TDOCK_SESSION", "77f1540e63fbc1cf04cc0d1eaf90040c")
+	stateDir := filepath.Join(t.TempDir(), "state")
+	m, err := service.New(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	id, err := task.NewID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := task.Spec{SchemaVersion: 1, ID: id, Name: "inner", Command: []string{"/bin/sh"}, Dir: "/tmp", CreatedAt: time.Now(), Size: task.Size{Rows: 24, Cols: 80}}
+	if err := m.Store.Create(ctx, spec); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Store.SaveRuntime(ctx, task.Runtime{SchemaVersion: 1, TaskID: id, InstanceID: id, State: task.Running, UpdatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TDOCK_SESSION", string(id))
 	for _, args := range [][]string{nil, {"new", "-d"}, {"attach", "test"}} {
 		root := NewRoot()
-		root.SetArgs(append([]string{"--state-dir", filepath.Join(t.TempDir(), "state")}, args...))
+		root.SetArgs(append([]string{"--state-dir", stateDir}, args...))
 		if err := root.Execute(); err == nil || !strings.Contains(err.Error(), "already inside") {
 			t.Fatalf("nested %v accepted: %v", args, err)
 		}
@@ -48,9 +70,56 @@ func TestNestedInteractiveCommandsAreRejectedButManagementIsAllowed(t *testing.T
 	root := NewRoot()
 	var output bytes.Buffer
 	root.SetOut(&output)
-	root.SetArgs([]string{"--state-dir", filepath.Join(t.TempDir(), "state"), "ls", "--json"})
+	root.SetArgs([]string{"--state-dir", stateDir, "ls", "--json"})
 	if err := root.Execute(); err != nil {
 		t.Fatal("nested management rejected", err)
+	}
+
+	// A stale TDOCK_SESSION that names no live task in this state dir must not block.
+	t.Setenv("TDOCK_SESSION", "0123456789abcdef0123456789abcdef")
+	root = NewRoot()
+	root.SetArgs([]string{"--state-dir", filepath.Join(t.TempDir(), "other"), "attach", "missing"})
+	if err := root.Execute(); err == nil || strings.Contains(err.Error(), "already inside") {
+		t.Fatalf("stale TDOCK_SESSION blocked interactive command: %v", err)
+	}
+}
+
+func TestCLIEdgeCaseValidation(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "state")
+	cases := []struct {
+		args []string
+		want string
+	}{
+		{[]string{"rename", "x", "newname", "extra"}, "too many arguments"},
+		{[]string{"rename", "x"}, "missing NAME"},
+		{[]string{"attach", "x", "extra"}, "too many arguments"},
+		{[]string{"attach"}, "a session target is required"},
+		{[]string{"help", "bogus"}, "unknown help topic"},
+		{[]string{"--version", "extra"}, ""},
+	}
+	for _, tc := range cases {
+		root := NewRoot()
+		root.SetArgs(append([]string{"--state-dir", stateDir}, tc.args...))
+		err := root.Execute()
+		if err == nil {
+			t.Fatalf("%v unexpectedly succeeded", tc.args)
+		}
+		if tc.want != "" && !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%v error = %q, want %q", tc.args, err, tc.want)
+		}
+	}
+	root := NewRoot()
+	root.SetArgs([]string{"--state-dir", stateDir, "new", "-d", "-s", "", "--", "/bin/true"})
+	if err := root.Execute(); service.ErrorCode(err) != service.CodeInvalidRequest {
+		t.Fatalf("empty -s error = %v, want invalid_request", err)
+	}
+}
+
+func TestLogsRejectsNegativeTailEvenWithLines(t *testing.T) {
+	root := NewRoot()
+	root.SetArgs([]string{"--state-dir", filepath.Join(t.TempDir(), "state"), "logs", "x", "--lines", "1", "--tail", "-1"})
+	if err := root.Execute(); service.ErrorCode(err) != service.CodeInvalidRequest {
+		t.Fatalf("expected invalid_request for negative --tail with --lines, got %v", err)
 	}
 }
 

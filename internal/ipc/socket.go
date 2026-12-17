@@ -50,15 +50,81 @@ func checkPrivateDir(dir string) error {
 	return nil
 }
 
+type SocketDirError struct {
+	Dir string
+	Err error
+}
+
+func (e *SocketDirError) Error() string {
+	return fmt.Sprintf("socket directory %s must be 0700 and owned by uid %d: %v", e.Dir, os.Getuid(), e.Err)
+}
+func (e *SocketDirError) ErrorCode() string { return "permission_denied" }
+func (e *SocketDirError) Unwrap() error     { return e.Err }
+
+type socketCandidate struct {
+	base        string
+	parent      string
+	privateBase bool
+}
+
+func socketCandidates(state string) ([]socketCandidate, error) {
+	var out []socketCandidate
+	seen := make(map[string]bool)
+	add := func(c socketCandidate) {
+		if c.parent != "" && !seen[c.parent] {
+			seen[c.parent] = true
+			out = append(out, c)
+		}
+	}
+	if xdg := os.Getenv("XDG_RUNTIME_DIR"); xdg != "" {
+		if !filepath.IsAbs(xdg) {
+			return nil, errors.New("XDG_RUNTIME_DIR must be absolute")
+		}
+		add(socketCandidate{base: xdg, parent: filepath.Join(xdg, "tdock"), privateBase: true})
+	}
+	if tmp := os.Getenv("TMPDIR"); tmp != "" && filepath.IsAbs(tmp) {
+		add(socketCandidate{base: tmp, parent: filepath.Join(tmp, "tdock"), privateBase: true})
+	}
+	add(socketCandidate{base: state, parent: filepath.Join(state, "run", "tdock"), privateBase: true})
+	add(socketCandidate{base: "/tmp", parent: fmt.Sprintf("/tmp/tdock-%d", os.Getuid())})
+	return out, nil
+}
+
+func socketName(parent, state string, id task.ID) (string, error) {
+	hash := sha256.Sum256([]byte(filepath.Clean(state)))
+	dir := filepath.Join(parent, fmt.Sprintf("%x", hash[:6]))
+	name := filepath.Join(dir, string(id)+".sock")
+	if len(name) > 100 {
+		return "", errors.New("Unix socket path exceeds portable 100-byte limit; shorten XDG_RUNTIME_DIR or TMPDIR")
+	}
+	return name, nil
+}
+
 func SocketPath(state string, id task.ID) (string, error) {
-	preferred, err := socketPath(state, id, "tdock", true)
+	if err := id.Validate(); err != nil {
+		return "", err
+	}
+	candidates, err := socketCandidates(state)
 	if err != nil {
 		return "", err
 	}
-	if _, err := os.Lstat(preferred); err == nil {
-		return preferred, nil
-	} else if !os.IsNotExist(err) {
-		return "", err
+	// Prefer an existing live socket in any candidate directory.
+	for _, c := range candidates {
+		name, err := socketName(c.parent, state, id)
+		if err != nil {
+			continue
+		}
+		if c.privateBase {
+			if err := checkPrivateDir(c.base); err != nil {
+				continue
+			}
+		}
+		if err := checkPrivateDir(c.parent); err != nil {
+			continue
+		}
+		if _, err := os.Lstat(name); err == nil {
+			return name, nil
+		}
 	}
 	// Only look in existing private legacy directories. Never create the old
 	// namespace for a fresh installation, and never follow a legacy symlink.
@@ -72,7 +138,53 @@ func SocketPath(state string, id task.ID) (string, error) {
 			return legacy, nil
 		}
 	}
-	return preferred, nil
+	var lastErr error
+	var lastDir string
+	for _, c := range candidates {
+		name, err := socketName(c.parent, state, id)
+		if err != nil {
+			if lastErr == nil {
+				lastErr = err
+				lastDir = c.parent
+			}
+			continue
+		}
+		dir := filepath.Dir(name)
+		if c.privateBase {
+			if err := PrivateDir(c.base); err != nil {
+				if lastErr == nil {
+					lastErr = err
+					lastDir = c.parent
+				}
+				fmt.Fprintf(os.Stderr, "TaskDock: socket directory %s unusable (%v); trying fallback\n", c.parent, err)
+				continue
+			}
+		}
+		if err := PrivateDir(c.parent); err != nil {
+			if lastErr == nil {
+				lastErr = err
+				lastDir = c.parent
+			}
+			fmt.Fprintf(os.Stderr, "TaskDock: socket directory %s unusable (%v); trying fallback\n", c.parent, err)
+			continue
+		}
+		if err := PrivateDir(dir); err != nil {
+			if lastErr == nil {
+				lastErr = err
+				lastDir = c.parent
+			}
+			fmt.Fprintf(os.Stderr, "TaskDock: socket directory %s unusable (%v); trying fallback\n", c.parent, err)
+			continue
+		}
+		return name, nil
+	}
+	if lastDir == "" && len(candidates) > 0 {
+		lastDir = candidates[0].parent
+	}
+	if lastErr == nil {
+		lastErr = errors.New("no usable socket directory")
+	}
+	return "", &SocketDirError{Dir: lastDir, Err: lastErr}
 }
 
 func socketPath(state string, id task.ID, namespace string, create bool) (string, error) {
@@ -325,6 +437,74 @@ func FrameError(frame protocol.Frame) error {
 		return err
 	}
 	return &RemoteError{Code: message.Code, Message: message.Message}
+}
+
+// RecoverRuntime asks a live broker for its current runtime using only the
+// task ID, which is useful when runtime.json is unreadable on disk.
+func RecoverRuntime(ctx context.Context, state string, id task.ID) (task.Runtime, error) {
+	name, err := SocketPath(state, id)
+	if err != nil {
+		return task.Runtime{}, err
+	}
+	conn, err := (&net.Dialer{Timeout: Timeout}).DialContext(ctx, "unix", name)
+	if err != nil {
+		return task.Runtime{}, err
+	}
+	u := conn.(*net.UnixConn)
+	fail := func(err error) (task.Runtime, error) {
+		u.Close()
+		return task.Runtime{}, err
+	}
+	cancel := context.AfterFunc(ctx, func() { u.Close() })
+	defer cancel()
+	if err := Authenticate(u); err != nil {
+		return fail(err)
+	}
+	_ = u.SetDeadline(time.Now().Add(Timeout))
+	s := &Session{Conn: u, Encoder: protocol.NewEncoder(u)}
+	hello := protocol.HelloMessage{TaskID: id, Mode: "control", Recover: true}
+	if err := s.sendWithTimeout(JSON(protocol.Hello, hello), Timeout); err != nil {
+		return fail(err)
+	}
+	frame, err := protocol.Read(u)
+	if err != nil {
+		return fail(err)
+	}
+	if frame.Kind == protocol.Error {
+		return fail(FrameError(frame))
+	}
+	if frame.Kind != protocol.Welcome {
+		return fail(errors.New("expected broker welcome"))
+	}
+	var welcome protocol.WelcomeMessage
+	if err := Decode(frame.Payload, &welcome); err != nil {
+		return fail(err)
+	}
+	if welcome.TaskID != id || welcome.InstanceID.Validate() != nil {
+		return fail(errors.New("broker identity mismatch"))
+	}
+	_ = u.SetDeadline(time.Now().Add(Timeout))
+	if err := s.Send(protocol.Frame{Kind: protocol.Ping}); err != nil {
+		return fail(err)
+	}
+	pong, err := protocol.Read(u)
+	if err != nil {
+		return fail(err)
+	}
+	if pong.Kind == protocol.Error {
+		return fail(FrameError(pong))
+	}
+	if pong.Kind != protocol.Pong {
+		return fail(errors.New("expected broker state"))
+	}
+	var result task.Runtime
+	if err := Decode(pong.Payload, &result); err != nil {
+		return fail(err)
+	}
+	if err := result.Validate(); err != nil || result.TaskID != id {
+		return fail(errors.New("invalid broker state identity"))
+	}
+	return result, nil
 }
 
 func Query(ctx context.Context, state string, r task.Runtime, stop bool) (task.Runtime, error) {

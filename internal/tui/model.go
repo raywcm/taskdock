@@ -314,7 +314,7 @@ func newModel(ctx context.Context, catalog Backend, notice error, options Option
 		m.nameKind = "new"
 		m.conflictName = options.NameConflict.Name
 		m.proposedName = options.NameConflict.Suggestion
-		m.input.SetValue(m.conflictName)
+		m.setInputValue(m.conflictName)
 		m.mode = "name-conflict"
 		m.err = nil
 	}
@@ -1292,7 +1292,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			m.mode = m.nameKind
 			m.input.SetWidth(m.dialogInputWidth())
-			m.input.SetValue(m.conflictName)
+			m.setInputValue(m.conflictName)
 			return m, m.input.Focus()
 		}
 		if m.mode == "new" || m.mode == "rename" {
@@ -1431,8 +1431,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 					m.mode = "new"
 					m.newDir = dir
 					m.input.SetWidth(m.dialogInputWidth())
-					m.input.SetValue(prefix)
-					m.input.CursorEnd()
+					m.setInputValue(prefix)
 					return m, m.input.Focus()
 				}
 			case "enter", "H":
@@ -1499,11 +1498,11 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if k == "e" || k == "f2" {
 					m.mode = "rename"
 					m.input.SetWidth(m.dialogInputWidth())
+					name := r.Spec.Name
 					if e.tmuxRename != "" {
-						m.input.SetValue(e.tmuxRename)
-					} else {
-						m.input.SetValue(r.Spec.Name)
+						name = e.tmuxRename
 					}
+					m.setInputValue(name)
 					return m, m.input.Focus()
 				}
 				if k == "x" || k == "delete" {
@@ -1738,10 +1737,19 @@ func (m model) openGroupPicker(r task.Record) (tea.Model, tea.Cmd) {
 	m.err = nil
 	m.message = ""
 	m.groupCursor = 0
-	m.input.SetValue("")
 	m.input.SetWidth(max(4, min(68, m.width-6)-9))
+	m.setInputValue("")
 	m.mode = "group"
 	return m, m.input.Focus()
+}
+
+// setInputValue resets the shared textinput before filling a dialog. SetValue
+// keeps the previous cursor and horizontal offsets when the old position still
+// fits the new value, which can hide the rest of a prefilled name.
+func (m *model) setInputValue(value string) {
+	m.input.SetValue("")
+	m.input.SetValue(value)
+	m.input.CursorEnd()
 }
 
 func (m model) updateGroup(msg tea.Msg) (tea.Model, tea.Cmd) {

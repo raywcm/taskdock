@@ -12,8 +12,8 @@ import (
 func (m *model) openSearch() tea.Cmd {
 	m.mode = "search"
 	m.searchCursor = 0
-	m.input.SetValue("")
 	m.input.SetWidth(max(4, min(68, m.width-12)))
+	m.setInputValue("")
 	return m.input.Focus()
 }
 

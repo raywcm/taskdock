@@ -9,6 +9,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/raywcm/taskdock/internal/resource"
 	"github.com/raywcm/taskdock/internal/task"
 	"golang.org/x/sys/unix"
 )
@@ -69,6 +70,9 @@ func (s *JSON) RetireOrphan(ctx context.Context, id task.ID, now time.Time) (tas
 	} else {
 		runtime = *record.Runtime
 		runtime.Error = "broker disappeared; child session may need manual inspection"
+		if runtime.OOMKills > 0 && resource.OOMKillCount() > runtime.OOMKills {
+			runtime.Error = "OOM killed: broker disappeared after cgroup oom_kill; child session may need manual inspection"
+		}
 	}
 	finished := now.UTC()
 	runtime.State = task.Failed

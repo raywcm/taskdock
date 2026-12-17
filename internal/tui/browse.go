@@ -325,7 +325,8 @@ func (m *model) reconcilePreview(prev model) tea.Cmd {
 			return nil
 		}
 		sig := groupMemberSignature(members)
-		if m.previewID == e.id && m.previewGroupSig == sig && (m.previewCancel != nil || m.previewPending) {
+		tileRows := max(12, min(40, previewContent))
+		if m.previewID == e.id && m.previewGroupSig == sig && m.previewRows == tileRows && (m.previewCancel != nil || m.previewPending) {
 			return nil
 		}
 		debounce := prev.tab == tabRunning && prev.previewID != "" && prev.previewID != e.id
@@ -341,7 +342,6 @@ func (m *model) reconcilePreview(prev model) tea.Cmd {
 		}
 		m.previewID = e.id
 		m.previewGroupSig = sig
-		tileRows := max(12, min(40, previewContent))
 		m.previewRows = tileRows
 		m.previewErr = nil
 		m.previewLoading = false

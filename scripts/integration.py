@@ -30,6 +30,25 @@ ENV['TERM'] = 'xterm-256color'
 ENV['GORACE'] = 'atexit_sleep_ms=0 halt_on_error=1'
 
 
+def runtime_socket(state, task):
+    """Locate a task socket across the per-user runtime directory candidates."""
+    digest = hashlib.sha256(str(pathlib.Path(state).resolve()).encode()).hexdigest()[:12]
+    name = task + '.sock'
+    candidates = []
+    for base, ns in ((os.environ.get('XDG_RUNTIME_DIR'), 'tdock'), (os.environ.get('TMPDIR'), 'tdock')):
+        if base:
+            candidates.append(pathlib.Path(base) / ns / digest / name)
+    candidates.append(pathlib.Path(state) / 'run' / 'tdock' / digest / name)
+    candidates.append(pathlib.Path(f'/tmp/tdock-{os.getuid()}') / digest / name)
+    candidates.append(pathlib.Path(f'/tmp/mtask-{os.getuid()}') / digest / name)
+    if os.environ.get('XDG_RUNTIME_DIR'):
+        candidates.append(pathlib.Path(os.environ['XDG_RUNTIME_DIR']) / 'mtask' / digest / name)
+    for path in candidates:
+        if path.exists():
+            return path
+    return candidates[3]
+
+
 def until(check, seconds=5):
     end = time.monotonic() + seconds
     while time.monotonic() < end:
@@ -128,10 +147,7 @@ class Harness:
     def socket(self, ref, mode='attach', identity=None):
         record = self.show(ref)
         task = record['spec']['id']
-        digest = hashlib.sha256(str(self.state.resolve()).encode()).hexdigest()[:12]
-        path = pathlib.Path(f'/tmp/tdock-{os.getuid()}')/digest/(task+'.sock')
-        if not path.exists():
-            path = pathlib.Path(f'/tmp/mtask-{os.getuid()}')/digest/(task+'.sock')
+        path = runtime_socket(self.state, task)
         assert path.stat().st_mode & 0o777 == 0o600
         assert path.parent.stat().st_mode & 0o777 == 0o700
         conn = socket.socket(socket.AF_UNIX)

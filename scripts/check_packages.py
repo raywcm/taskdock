@@ -38,6 +38,7 @@ def deb(package):
                 assert 'usr/share/doc/tdock/THIRD_PARTY_NOTICES.md' in members
                 assert len([n for n in members if n.startswith('usr/share/doc/tdock/licenses/') and members[n].isfile()]) == NOTICE_COUNT
                 assert 'usr/share/doc/tdock/docs/archive/architecture-a0.md' in members
+                assert 'usr/share/doc/tdock/docs/releases/v0.10.27.md' in members
                 check_elf(archive.extractfile(members['usr/bin/tdock']).read(),arch)
                 found=True
     assert found
@@ -74,6 +75,7 @@ def rpm(package):
         if name=='TRAILER!!!':break
     assert found
     assert {'usr/share/doc/tdock/LICENSE','usr/share/doc/tdock/THIRD_PARTY_NOTICES.md'} <= names
+    assert 'usr/share/doc/tdock/docs/releases/v0.10.27.md' in names
     assert 'usr/share/doc/tdock/docs/development-log.md' not in names
     assert 'usr/share/doc/tdock/README.zh-CN.md' not in names
     assert len([n for n in names if n.startswith('usr/share/doc/tdock/licenses/')]) == NOTICE_COUNT
@@ -93,6 +95,7 @@ def main():
             assert {'tdock','install.sh','README.md','LICENSE','THIRD_PARTY_NOTICES.md'} <= names
             assert len([m for m in archive.getmembers() if m.name.startswith('licenses/') and m.isfile()]) == NOTICE_COUNT
             assert 'docs/archive/architecture-a0.md' in names
+            assert 'docs/releases/v0.10.27.md' in names
             assert 'docs/development-log.md' not in names
             assert 'README.zh-CN.md' not in names
         checked+=1

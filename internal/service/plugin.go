@@ -94,6 +94,7 @@ type livePluginSession struct {
 	sigMu   sync.Mutex
 	reaping bool
 	once    sync.Once
+	done    chan struct{}
 }
 
 func (s *livePluginSession) signal(sig syscall.Signal) {
@@ -149,6 +150,7 @@ func (s *livePluginSession) Close() error {
 		s.signal(syscall.SIGTERM)
 		_ = s.proc.Close()
 	})
+	<-s.done
 	return nil
 }
 
@@ -192,6 +194,7 @@ func (m *Manager) OpenPluginSession(ctx context.Context, plugin config.Plugin, c
 		cancel: cancel,
 		frames: make(chan protocol.PreviewMessage, 1),
 		resize: make(chan task.Size, 1),
+		done:   make(chan struct{}),
 	}
 	bgReply := osc11Reply(colorMode, bg)
 
@@ -210,16 +213,23 @@ func (m *Manager) OpenPluginSession(ctx context.Context, plugin config.Plugin, c
 				defer close(waited)
 				_, _ = proc.Wait()
 			}()
+			session := proc.PID()
+			killSession := func() {
+				// Sweep twice so a child forked during the first scan cannot
+				// outlive the cleanup.
+				_ = ptyprocess.SignalSession(session, syscall.SIGKILL)
+				_ = ptyprocess.SignalSession(session, syscall.SIGKILL)
+			}
 			select {
 			case <-waited:
+				// The leader may exit promptly while descendants that ignored
+				// TERM/HUP remain in its session.
+				killSession()
 			case <-time.After(200 * time.Millisecond):
-				select {
-				case <-waited:
-				default:
-					_ = ptyprocess.SignalSession(proc.PID(), syscall.SIGKILL)
-					<-waited
-				}
+				killSession()
+				<-waited
 			}
+			close(sess.done)
 		}()
 
 		stop := context.AfterFunc(sctx, func() {

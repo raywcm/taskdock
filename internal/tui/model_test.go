@@ -1596,17 +1596,45 @@ func TestPluginKeepAliveAndFocusedMouseForwarding(t *testing.T) {
 	if m.View().MouseMode != tea.MouseModeNone {
 		t.Fatalf("unfocused plugin enabled mouse mode with Mouse=false: %v", m.View().MouseMode)
 	}
-	// Focus plugin: MouseModeCellMotion is enabled and clicks/wheels forward as SGR.
+	// Keyboard focus must not override Mouse=false.
 	m, _ = press(m, tea.KeyEnter)
+	if !m.pluginFocused {
+		t.Fatal("Enter did not focus plugin")
+	}
+	if m.View().MouseMode != tea.MouseModeNone {
+		t.Fatalf("focused plugin enabled mouse mode with Mouse=false: %v", m.View().MouseMode)
+	}
+	next, clickCmd := m.Update(tea.MouseClickMsg{X: 5, Y: 4, Button: tea.MouseLeft})
+	m = next.(model)
+	if clickCmd != nil {
+		t.Fatal("click forwarded while Mouse=false")
+	}
+	next, wheelCmd := m.Update(tea.MouseWheelMsg{X: 2, Y: 6, Button: tea.MouseWheelDown})
+	m = next.(model)
+	if wheelCmd != nil {
+		t.Fatal("wheel forwarded while Mouse=false")
+	}
+	// Mouse off also ignores tab-bar clicks while focused.
+	next, tabClickCmd := m.Update(tea.MouseClickMsg{X: 0, Y: 2, Button: tea.MouseLeft})
+	m = next.(model)
+	if tabClickCmd != nil || !m.pluginFocused || m.tab == tabRunning {
+		t.Fatalf("tab click handled while Mouse=false: focused=%v tab=%d", m.pluginFocused, m.tab)
+	}
+	if len(sess.written) != 0 {
+		t.Fatalf("mouse input forwarded while Mouse=false: %q", sess.written)
+	}
+
+	// With Mouse=true, focused plugin enables capture and forwards clicks/wheels as SGR.
+	m.settings.Mouse = true
 	if m.View().MouseMode != tea.MouseModeCellMotion {
 		t.Fatalf("focused plugin did not enable MouseModeCellMotion: %v", m.View().MouseMode)
 	}
 	// Click inside plugin body (screen Y=4 -> plugin row 1, X=5 -> col 6).
-	next, clickCmd := m.Update(tea.MouseClickMsg{X: 5, Y: 4, Button: tea.MouseLeft})
+	next, clickCmd = m.Update(tea.MouseClickMsg{X: 5, Y: 4, Button: tea.MouseLeft})
 	m = next.(model)
 	runCmd(clickCmd)
 	// Wheel down inside plugin body (screen Y=6 -> plugin row 3, X=2 -> col 3).
-	next, wheelCmd := m.Update(tea.MouseWheelMsg{X: 2, Y: 6, Button: tea.MouseWheelDown})
+	next, wheelCmd = m.Update(tea.MouseWheelMsg{X: 2, Y: 6, Button: tea.MouseWheelDown})
 	m = next.(model)
 	runCmd(wheelCmd)
 	// Click in header row (Y=0) is outside plugin viewport and must be ignored.
@@ -1619,11 +1647,16 @@ func TestPluginKeepAliveAndFocusedMouseForwarding(t *testing.T) {
 		t.Fatalf("unexpected forwarded SGR mouse sequences: %q", sess.written)
 	}
 
-	// Esc exits focus and restores MouseModeNone when Mouse=false.
+	// Esc exits focus; turning Mouse off restores MouseModeNone.
 	m, _ = press(m, tea.KeyEscape)
-	if m.View().MouseMode != tea.MouseModeNone {
-		t.Fatalf("Esc did not disable MouseMode: %v", m.View().MouseMode)
+	if m.pluginFocused {
+		t.Fatal("Esc did not exit plugin focus")
 	}
+	m.settings.Mouse = false
+	if m.View().MouseMode != tea.MouseModeNone {
+		t.Fatalf("Mouse=false did not disable MouseMode: %v", m.View().MouseMode)
+	}
+	m.settings.Mouse = true
 
 	// Leaving a keep-alive plugin tab stashes the session instead of closing it.
 	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyTab, Mod: tea.ModShift})
@@ -2334,5 +2367,48 @@ func TestSelectedRowsUseSubtleBackground(t *testing.T) {
 	}
 	if plain := m.palette().card("row", 40, false); plain != "  row"+strings.Repeat(" ", 35) {
 		t.Fatalf("unselected card = %q", plain)
+	}
+}
+
+func TestPruneKeptPluginsRequiresManifestAndEnabledSetting(t *testing.T) {
+	plugin := config.Plugin{
+		ID:        "metra",
+		Title:     "Monitor",
+		Command:   []string{"metra"},
+		Order:     10,
+		KeepAlive: true,
+	}
+	f := &fakeBackend{settings: config.Defaults()}
+
+	// A kept session whose manifest was removed is closed even though settings
+	// still consider unknown plugin IDs enabled by default.
+	removed := &fakePluginSession{ch: make(chan protocol.PreviewMessage, 4)}
+	cancelRemoved := false
+	pool := NewPluginPool()
+	pool.kept["metra"] = &keptPlugin{
+		session: removed,
+		cancel:  func() { cancelRemoved = true },
+		ch:      removed.ch,
+	}
+	m := newModel(context.Background(), f, nil, Options{Version: "0.10.27-test", PluginPool: pool})
+	if !removed.closed || !cancelRemoved {
+		t.Fatalf("removed keep-alive plugin kept running: closed=%v cancel=%v", removed.closed, cancelRemoved)
+	}
+	if len(m.keptPlugins) != 0 || len(pool.kept) != 0 {
+		t.Fatalf("removed keep-alive plugin retained: model=%d pool=%d", len(m.keptPlugins), len(pool.kept))
+	}
+
+	// An existing enabled manifest keeps its pooled session.
+	present := &fakePluginSession{ch: make(chan protocol.PreviewMessage, 4)}
+	pool2 := NewPluginPool()
+	pool2.kept["metra"] = &keptPlugin{session: present, ch: present.ch}
+	m2 := newModel(context.Background(), f, nil, Options{
+		Version:    "0.10.27-test",
+		Plugins:    []config.Plugin{plugin},
+		PluginPool: pool2,
+	})
+	defer m2.closeAllKeptPlugins()
+	if present.closed || len(m2.keptPlugins) != 1 {
+		t.Fatalf("existing keep-alive plugin pruned: closed=%v kept=%d", present.closed, len(m2.keptPlugins))
 	}
 }

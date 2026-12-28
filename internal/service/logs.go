@@ -200,14 +200,15 @@ func readOpenedLogTail(path string, tail int64, current *os.File, currentInfo os
 		}
 		f, info, err := openLogSnapshot(fmt.Sprintf("%s.%d", path, i))
 		if err != nil {
-			if isUnsafeLog(err) {
+			if skippableLogReadError(err) {
 				warnUnsafeLog(err)
 				continue
 			}
 			return nil, false, err
 		}
 		if f == nil {
-			break
+			// A missing retained slot is a gap; older generations are still valid.
+			continue
 		}
 		// Detect rotation between opens (duplicate inode with current or an earlier archive).
 		if current != nil && os.SameFile(info, currentInfo) {
@@ -227,15 +228,26 @@ func readOpenedLogTail(path string, tail int64, current *os.File, currentInfo os
 	}
 	if len(archived) > 0 {
 		now, err := os.Lstat(path)
-		if errors.Is(err, os.ErrNotExist) {
-			// Mid-rotation rename window: retry once active log path is restored.
-			return nil, false, errLogRotated
-		}
-		if err != nil {
-			return nil, false, err
-		}
-		if current == nil || !os.SameFile(now, currentInfo) {
-			return nil, false, errLogRotated
+		if current == nil {
+			// Archived-only reads are valid while current is absent, but a
+			// current appearing mid-read means the snapshot raced rotation.
+			if err == nil {
+				return nil, false, errLogRotated
+			}
+			if !errors.Is(err, os.ErrNotExist) {
+				return nil, false, err
+			}
+		} else {
+			if errors.Is(err, os.ErrNotExist) {
+				// Mid-rotation rename window: retry once active log path is restored.
+				return nil, false, errLogRotated
+			}
+			if err != nil {
+				return nil, false, err
+			}
+			if !os.SameFile(now, currentInfo) {
+				return nil, false, errLogRotated
+			}
 		}
 	}
 
@@ -324,6 +336,10 @@ func (e *unsafeLogError) ErrorCode() string { return CodePermissionDenied }
 func isUnsafeLog(err error) bool {
 	var unsafe *unsafeLogError
 	return errors.As(err, &unsafe)
+}
+
+func skippableLogReadError(err error) bool {
+	return isUnsafeLog(err) || errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.ELOOP)
 }
 
 func warnUnsafeLog(err error) {

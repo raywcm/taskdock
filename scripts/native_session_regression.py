@@ -696,6 +696,7 @@ def check_browse_live_preview_without_resize(h):
 def check_plugin_tab_live_preview_and_handoff(h):
     plugins_dir = h.state / "plugins"
     plugins_dir.mkdir(parents=True, exist_ok=True)
+    plugins_dir.chmod(0o700)
     plugin_script = "\n".join([
         "import fcntl, os, struct, sys, termios, tty",
         "r, c = struct.unpack('HHHH', fcntl.ioctl(1, termios.TIOCGWINSZ, b'\\x00'*8))[:2]",
@@ -716,6 +717,7 @@ def check_plugin_tab_live_preview_and_handoff(h):
         "command": [sys.executable, "-c", plugin_script],
         "order": 10,
     }))
+    manifest.chmod(0o600)
     try:
         pid, fd = h.spawn_tty(size=(30, 100))
         term = Terminal(100, 30)

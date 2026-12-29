@@ -69,14 +69,16 @@ type server struct {
 
 func Run(ctx context.Context, state string, id task.ID, ready io.Writer) (result error) {
 	announced := false
-	announce := func(r Ready) {
-		if !announced {
-			_ = json.NewEncoder(ready).Encode(r)
-			announced = true
-			if c, ok := ready.(io.Closer); ok {
-				_ = c.Close()
-			}
+	announce := func(r Ready) error {
+		if announced {
+			return nil
 		}
+		announced = true
+		err := json.NewEncoder(ready).Encode(r)
+		if c, ok := ready.(io.Closer); ok {
+			_ = c.Close()
+		}
+		return err
 	}
 	defer func() {
 		if !announced {
@@ -84,7 +86,7 @@ func Run(ctx context.Context, state string, id task.ID, ready io.Writer) (result
 			if result != nil {
 				message = result.Error()
 			}
-			announce(Ready{Error: message})
+			_ = announce(Ready{Error: message})
 		}
 	}()
 	repository, err := store.Open(state)
@@ -228,7 +230,11 @@ func Run(ctx context.Context, state string, id task.ID, ready io.Writer) (result
 	}()
 	acceptDone := make(chan struct{})
 	go func() { defer close(acceptDone); s.accept(listener) }()
-	announce(Ready{Runtime: ptr(s.snapshot())})
+	if err := announce(Ready{Runtime: ptr(s.snapshot())}); err != nil {
+		// The creator abandoned startup; tear the task down instead of leaving
+		// an unowned session running.
+		s.requestStop()
+	}
 
 	stopping := false
 	stopRequest := s.stop

@@ -19,6 +19,7 @@ import (
 	"github.com/raywcm/taskdock/internal/daemon"
 	"github.com/raywcm/taskdock/internal/ipc"
 	"github.com/raywcm/taskdock/internal/metrics"
+	"github.com/raywcm/taskdock/internal/ptyprocess"
 	"github.com/raywcm/taskdock/internal/resource"
 	"github.com/raywcm/taskdock/internal/store"
 	"github.com/raywcm/taskdock/internal/task"
@@ -362,8 +363,10 @@ func (m *Manager) launch(ctx context.Context, id task.ID) error {
 		return err
 	}
 	write.Close()
+	exited := make(chan struct{})
 	go func() {
 		_ = cmd.Wait()
+		close(exited)
 		// Retire eagerly when the broker disappears so OOM-killed or crashed
 		// tasks do not keep reporting "running" until the next client probe.
 		_, _ = m.retireOrphan(context.Background(), id)
@@ -373,15 +376,84 @@ func (m *Manager) launch(ctx context.Context, id task.ID) error {
 	_ = read.SetReadDeadline(time.Now().Add(task.StartupTimeout))
 	var ready daemon.Ready
 	if err := json.NewDecoder(io.LimitReader(read, 16*1024)).Decode(&ready); err != nil {
+		if abortErr := m.abortLaunch(cmd, id, exited); abortErr != nil {
+			return fmt.Errorf("broker readiness is uncertain: %w (abort cleanup: %v)", err, abortErr)
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return fmt.Errorf("broker readiness is uncertain: %w", err)
 	}
 	if ready.Error != "" {
 		return errors.New(ready.Error)
 	}
 	if ready.Runtime == nil || ready.Runtime.TaskID != id {
+		_ = m.abortLaunch(cmd, id, exited)
 		return errors.New("invalid broker readiness identity")
 	}
-	return ready.Runtime.Validate()
+	if err := ready.Runtime.Validate(); err != nil {
+		_ = m.abortLaunch(cmd, id, exited)
+		return err
+	}
+	return nil
+}
+
+func (m *Manager) abortLaunch(cmd *exec.Cmd, id task.ID, exited <-chan struct{}) error {
+	if cmd.Process == nil {
+		return nil
+	}
+	_ = cmd.Process.Signal(syscall.SIGTERM)
+	timer := time.NewTimer(1500 * time.Millisecond)
+	select {
+	case <-exited:
+		timer.Stop()
+		return m.finishAbortedLaunch(id)
+	case <-timer.C:
+	}
+	if r, err := m.Store.Load(context.Background(), id); err == nil && r.Runtime != nil && r.Runtime.ChildPID > 0 {
+		_ = ptyprocess.SignalSession(r.Runtime.ChildPID, syscall.SIGKILL)
+	}
+	_ = cmd.Process.Kill()
+	timer = time.NewTimer(1500 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-exited:
+		return m.finishAbortedLaunch(id)
+	case <-timer.C:
+		return errors.New("broker did not exit after interruption")
+	}
+}
+
+// finishAbortedLaunch records a failed terminal state after the broker has
+// exited, so an interrupted create cannot leave a phantom running task.
+func (m *Manager) finishAbortedLaunch(id task.ID) error {
+	ctx := context.Background()
+	record, err := m.Store.Load(ctx, id)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if record.Runtime != nil && record.Runtime.State.Finished() {
+		return nil
+	}
+	var runtime task.Runtime
+	if record.Runtime != nil {
+		runtime = *record.Runtime
+	} else {
+		instance, err := task.NewID()
+		if err != nil {
+			return err
+		}
+		runtime = task.Runtime{SchemaVersion: task.SchemaVersion, TaskID: id, InstanceID: instance}
+	}
+	now := time.Now().UTC()
+	runtime.State = task.Failed
+	runtime.Error = "session startup was interrupted before broker readiness"
+	runtime.UpdatedAt = now
+	runtime.FinishedAt = &now
+	return m.Store.SaveRuntime(ctx, runtime)
 }
 
 func (m *Manager) Rename(ctx context.Context, ref, name string) error {

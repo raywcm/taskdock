@@ -48,6 +48,21 @@ func TestClearTerminalAndResetModesMain(t *testing.T) {
 	if strings.Contains(mainBuf.String(), "\x1b[2J") || strings.Contains(mainBuf.String(), "\x1b[?1049l") {
 		t.Fatalf("ResetModesMain should not erase screen or leave alt screen: %q", mainBuf.String())
 	}
+	for _, seq := range []string{"\x1b[20l", "\x1b[?6l", "\x1b[r"} {
+		if !strings.Contains(mainBuf.String(), seq) {
+			t.Fatalf("ResetModesMain missing mode reset %q: %q", seq, mainBuf.String())
+		}
+	}
+
+	var detachBuf bytes.Buffer
+	if err := ResetModes(&detachBuf); err != nil {
+		t.Fatal(err)
+	}
+	for _, seq := range []string{"\x1b[20l", "\x1b[?6l", "\x1b[r", "\x1b[?1049l"} {
+		if !strings.Contains(detachBuf.String(), seq) {
+			t.Fatalf("ResetModes missing mode reset %q: %q", seq, detachBuf.String())
+		}
+	}
 
 	var clearBuf bytes.Buffer
 	if err := ClearTerminal(&clearBuf); err != nil {

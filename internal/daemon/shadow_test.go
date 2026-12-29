@@ -898,3 +898,19 @@ func TestShadowSplitOpKeepsAccurateScrollbackByteSeq(t *testing.T) {
 	}
 	s.emuMu.Unlock()
 }
+
+func TestShadowReplaysLNMModeInSnapshots(t *testing.T) {
+	s := newShadowScreen(task.Size{Rows: 8, Cols: 40})
+	defer s.Close()
+
+	s.Write([]byte("\x1b[20hAB\nCD"))
+	snap := string(s.AttachSnapshot())
+	if !strings.Contains(snap, "\x1b[20h") {
+		t.Fatalf("attach snapshot did not restore LNM (CSI 20h): %q", snap)
+	}
+	s.Write([]byte("\x1b[20l"))
+	resync := string(s.ResyncSnapshot())
+	if !strings.Contains(resync, "\x1b[20l") || strings.Contains(resync, "\x1b[20h") {
+		t.Fatalf("resync snapshot did not reset LNM after CSI 20l: %q", resync)
+	}
+}

@@ -25,7 +25,7 @@ def main():
             h.finished(stopped)
             before = h.show(live)['runtime']
             for page in ('list', 'settings', 'dialog'):
-                for method in ('ctrl-c', 'SIGINT', 'SIGTERM', 'SIGHUP'):
+                for method in ('ctrl-c', 'SIGINT', 'SIGTERM', 'SIGHUP', 'SIGQUIT'):
                     terminal = Terminal()
                     terminal.feed(b'OUTER-SHELL-KEEP\r\nPROMPT> ')
                     shell = list(terminal.main.display)
@@ -42,7 +42,11 @@ def main():
                     else:
                         os.kill(pid, getattr(signal, method))
                     wait_view(fd, terminal, lambda text: not terminal.alternate)
-                    terminal.feed(drain(fd, .1))
+                    def termios_restored():
+                        terminal.feed(drain(fd, .05))
+                        s = termios.tcgetattr(fd)
+                        return bool(s[3] & termios.ICANON and s[3] & termios.ECHO)
+                    until(termios_restored, 5)
                     settings = termios.tcgetattr(fd)
                     assert h.join(pid, on_output=terminal.feed) == 0, (page, method, 'interruption treated as failure')
                     assert not terminal.alternate, (page, method, 'alternate screen retained')

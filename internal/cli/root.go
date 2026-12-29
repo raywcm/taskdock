@@ -481,11 +481,7 @@ func NewRoot() *cobra.Command {
 			}
 			return &service.Error{Code: service.CodeInvalidRequest, Message: fmt.Sprintf("--if-exists=%s requires -s or --name", policy)}
 		}
-		if len(args) == 0 {
-			args = []string{defaultShell()}
-		} else if len(args) == 1 && cmd.ArgsLenAtDash() < 0 {
-			args = []string{defaultShell(), "-c", args[0]}
-		}
+		args = normalizeCreateArgs(args)
 		cwd := dir
 		if cwd == "" {
 			var dirErr error

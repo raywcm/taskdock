@@ -252,6 +252,40 @@ func TestNormalizeCreateArgsSingleArgAfterDash(t *testing.T) {
 	}
 }
 
+func TestNewSingleArgAfterDashRunsThroughShell(t *testing.T) {
+	base := isolateCLI(t)
+	t.Setenv("SHELL", "/bin/sh")
+	state := filepath.Join(base, "state")
+	out, err := runTestCLI(t, "--state-dir", state, "new", "-d", "-s", "q", "--", "sleep 30")
+	if err != nil {
+		t.Fatalf("new failed: %v (output %q)", err, out)
+	}
+	manager, err := service.New(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stopAndDeleteAll(t, manager)
+	records, err := manager.Store.List(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, record := range records {
+		if record.Spec.Name == "q" {
+			want := []string{"/bin/sh", "-c", "sleep 30"}
+			if len(record.Spec.Command) != len(want) {
+				t.Fatalf("command = %v, want %v", record.Spec.Command, want)
+			}
+			for i := range want {
+				if record.Spec.Command[i] != want[i] {
+					t.Fatalf("command = %v, want %v", record.Spec.Command, want)
+				}
+			}
+			return
+		}
+	}
+	t.Fatal("q task was not created")
+}
+
 func TestEmptyStringFlagsRejected(t *testing.T) {
 	stateDir := filepath.Join(t.TempDir(), "state")
 	for _, args := range [][]string{

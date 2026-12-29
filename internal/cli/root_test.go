@@ -234,3 +234,35 @@ func TestLogsOutputCancelsWhenStdoutBlocks(t *testing.T) {
 		})
 	}
 }
+
+func TestNormalizeCreateArgsSingleArgAfterDash(t *testing.T) {
+	t.Setenv("SHELL", "/bin/zsh")
+	got := normalizeCreateArgs([]string{"echo hi"})
+	want := []string{"/bin/zsh", "-c", "echo hi"}
+	if len(got) != len(want) {
+		t.Fatalf("normalizeCreateArgs = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("normalizeCreateArgs = %v, want %v", got, want)
+		}
+	}
+	if got := normalizeCreateArgs([]string{"make", "test"}); len(got) != 2 || got[0] != "make" || got[1] != "test" {
+		t.Fatalf("multi-arg command changed: %v", got)
+	}
+}
+
+func TestEmptyStringFlagsRejected(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "state")
+	for _, args := range [][]string{
+		{"--state-dir=", "ls"},
+		{"--state-dir", stateDir, "wait", "x", "--idle", ""},
+		{"--state-dir", stateDir, "wait", "x", "--timeout", ""},
+	} {
+		root := NewRoot()
+		root.SetArgs(args)
+		if err := root.Execute(); service.ErrorCode(err) != service.CodeInvalidRequest {
+			t.Fatalf("%v error = %v, want invalid_request", args, err)
+		}
+	}
+}

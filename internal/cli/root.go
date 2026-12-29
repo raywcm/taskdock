@@ -350,6 +350,9 @@ func NewRoot() *cobra.Command {
 	root.SetErr(os.Stderr)
 	root.Flags().BoolP("version", "v", false, "version for tdock")
 	root.PersistentPreRunE = func(cmd *cobra.Command, args []string) error {
+		if cmd.Flags().Changed("state-dir") && strings.TrimSpace(stateDir) == "" {
+			return &service.Error{Code: service.CodeInvalidRequest, Message: "--state-dir cannot be empty"}
+		}
 		if showVersion, _ := cmd.Flags().GetBool("version"); showVersion {
 			return nil
 		}
@@ -937,6 +940,20 @@ func matchesStateFilter(r task.Record, filter map[task.State]bool) bool {
 	}
 	return filter[effectiveState(r)]
 }
+
+// normalizeCreateArgs turns the command part of `new` into argv. A single
+// argument is a shell command string and runs via `$SHELL -c`, whether or
+// not it followed `--`; multiple arguments run directly as argv.
+func normalizeCreateArgs(args []string) []string {
+	if len(args) == 0 {
+		return []string{defaultShell()}
+	}
+	if len(args) == 1 {
+		return []string{defaultShell(), "-c", args[0]}
+	}
+	return args
+}
+
 func defaultShell() string {
 	shell := os.Getenv("SHELL")
 	if shell == "" {

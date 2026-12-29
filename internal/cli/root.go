@@ -938,13 +938,15 @@ func matchesStateFilter(r task.Record, filter map[task.State]bool) bool {
 }
 
 // normalizeCreateArgs turns the command part of `new` into argv. A single
-// argument is a shell command string and runs via `$SHELL -c`, whether or
-// not it followed `--`; multiple arguments run directly as argv.
+// argument containing whitespace or shell syntax is a shell command string
+// and runs via `$SHELL -c`, whether or not it followed `--`. A single plain
+// executable name or path (e.g. `/bin/bash`) and multiple arguments run
+// directly as argv, so an interactive shell keeps its prompt.
 func normalizeCreateArgs(args []string) []string {
 	if len(args) == 0 {
 		return []string{defaultShell()}
 	}
-	if len(args) == 1 {
+	if len(args) == 1 && strings.ContainsAny(args[0], " \t\n|&;<>$`\"'(){}[]*?~#") {
 		return []string{defaultShell(), "-c", args[0]}
 	}
 	return args

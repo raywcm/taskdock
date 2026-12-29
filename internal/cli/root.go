@@ -112,6 +112,9 @@ func NewRoot() *cobra.Command {
 			if !ok || !term.IsTerminal(int(output.Fd())) {
 				return errors.New("TUI requires a terminal; use tdock ls --json")
 			}
+			if termName := strings.TrimSpace(os.Getenv("TERM")); termName == "" || strings.EqualFold(termName, "dumb") {
+				return &service.Error{Code: service.CodeInvalidRequest, Message: "TUI requires a capable terminal (TERM is unset or dumb); use tdock ls --json"}
+			}
 			manager, err := open()
 			if err != nil {
 				return err

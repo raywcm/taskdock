@@ -292,7 +292,7 @@ var trackedPrivateModes = map[int]bool{
 
 // resyncModeReset clears interactive terminal modes on full resync snapshots
 // before writeModesLocked re-enables only the currently active modes.
-const resyncModeReset = "\x1b[?9l\x1b[?1000l\x1b[?1001l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l\x1b[?2004l\x1b[?1l\x1b>\x1b[0 q"
+const resyncModeReset = "\x1b[?9l\x1b[?1000l\x1b[?1001l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l\x1b[?2004l\x1b[?1l\x1b>\x1b[20l\x1b[0 q"
 
 // shadowScreen observes PTY output passively inside the broker daemon.
 // It never intercepts or alters live passthrough bytes and never sends replies
@@ -328,6 +328,7 @@ type shadowScreen struct {
 	cursorStyle         int // -1 = unset
 	keypadApp           bool
 	insertMode          bool
+	lineFeedNewLn       bool
 	modes               map[int]bool
 	mainPen             uv.Style
 	savedMainPen        uv.Style
@@ -837,8 +838,13 @@ func (s *shadowScreen) newModeParser() *ansi.Parser {
 				if more {
 					return
 				}
-				if cmd.Prefix() == 0 && mode == 4 {
-					s.insertMode = set
+				if cmd.Prefix() == 0 {
+					switch mode {
+					case 4:
+						s.insertMode = set
+					case 20:
+						s.lineFeedNewLn = set
+					}
 					return
 				}
 				if cmd.Prefix() != '?' {
@@ -900,6 +906,7 @@ func (s *shadowScreen) resetModes() {
 	s.cursorStyle = -1
 	s.keypadApp = false
 	s.insertMode = false
+	s.lineFeedNewLn = false
 	s.mainPen = uv.Style{}
 	s.savedMainPen = uv.Style{}
 	s.altPen = uv.Style{}
@@ -1291,7 +1298,7 @@ func (s *shadowScreen) renderDeltaLocked(sinceSbSeq uint64, maxBytes int) ([]byt
 	b.Grow(est)
 	// Repaint in place from row 1 col 1 without ED 2 or ED 3 so the client's
 	// existing native scrollback buffer stays completely intact.
-	b.WriteString("\x1b[?2026h\x1b]8;;\x1b\\\x1b[?7h\x1b[4l\x1b[?6l\x1b[?25l\x1b[0m\x1b[r\x1b[H")
+	b.WriteString("\x1b[?2026h\x1b]8;;\x1b\\\x1b[?7h\x1b[4l\x1b[20l\x1b[?6l\x1b[?25l\x1b[0m\x1b[r\x1b[H")
 	emitEnd := endRow
 	if len(newSbRows) > 0 || customScroll {
 		// Emit all height viewport rows after newSbRows so the terminal scrolls
@@ -1411,7 +1418,7 @@ func (s *shadowScreen) renderLocked(fullReset bool, maxBytes int) []byte {
 		}
 		// Enter alt screen (?1049h -> DECSC) BEFORE ?6l/?7h/4l so the saved
 		// main-screen cursor and modes stay untouched for delta resume after detach.
-		b.WriteString("\x1b[?2026h\x1b[?1049h\x1b]8;;\x1b\\\x1b[?7h\x1b[4l\x1b[?6l\x1b[?25l\x1b[0m\x1b[r\x1b[H\x1b[2J")
+		b.WriteString("\x1b[?2026h\x1b[?1049h\x1b]8;;\x1b\\\x1b[?7h\x1b[4l\x1b[20l\x1b[?6l\x1b[?25l\x1b[0m\x1b[r\x1b[H\x1b[2J")
 		prevJoined := false
 		for y := 0; y < height; y++ {
 			row := rows[y]
@@ -1499,11 +1506,11 @@ func (s *shadowScreen) renderMainFrameLocked(fullReset bool, sbRows []vtscreen.S
 	}
 	b.Grow(est)
 	if fullReset {
-		b.WriteString("\x1b[?2026h\x1b]8;;\x1b\\\x1b[?7h\x1b[4l\x1b[?6l\x1b[?1049l\x1b[?25l\x1b[0m\x1b[r\x1b[H\x1b[2J\x1b[3J")
+		b.WriteString("\x1b[?2026h\x1b]8;;\x1b\\\x1b[?7h\x1b[4l\x1b[20l\x1b[?6l\x1b[?1049l\x1b[?25l\x1b[0m\x1b[r\x1b[H\x1b[2J\x1b[3J")
 	} else {
 		// Do NOT emit ?6l here: DECOM reset homes the cursor to (1,1) and would
 		// overwrite the attach banner that the client just wrote above this frame.
-		b.WriteString("\x1b[?2026h\x1b]8;;\x1b\\\x1b[?7h\x1b[4l\x1b[?25l\x1b[0m")
+		b.WriteString("\x1b[?2026h\x1b]8;;\x1b\\\x1b[?7h\x1b[4l\x1b[20l\x1b[?25l\x1b[0m")
 	}
 	row0RunEnd := 0
 	for row0RunEnd < endRow && rows[row0RunEnd].Wrapped {
@@ -1639,6 +1646,9 @@ func (s *shadowScreen) writeModesLocked(b *bytes.Buffer) {
 	}
 	if s.insertMode {
 		b.WriteString("\x1b[4h")
+	}
+	if s.lineFeedNewLn {
+		b.WriteString("\x1b[20h")
 	}
 	if s.keypadApp {
 		b.WriteString("\x1b=")

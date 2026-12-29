@@ -131,6 +131,7 @@ type Terminal struct {
 	autoWrap      bool
 	insertMode    bool
 	lineFeedNewLn bool
+	tabStops      []bool
 
 	onScroll              func(ScrollbackLine)
 	onClearScrollback     func()
@@ -155,6 +156,7 @@ func NewTerminal(width, height int, onScroll func(ScrollbackLine), onClearScroll
 		main:                  &main,
 		alt:                   &alt,
 		autoWrap:              true,
+		tabStops:              defaultTabStops(width),
 		onScroll:              onScroll,
 		onClearScrollback:     onClearScrollback,
 		onBreakScrollbackWrap: onBreakScrollbackWrap,
@@ -403,11 +405,7 @@ func (t *Terminal) handleControl(b byte) {
 		}
 		s.atPhantom = false
 	case ansi.HT:
-		next := (s.curX/8 + 1) * 8
-		if next >= s.width {
-			next = s.width - 1
-		}
-		s.curX = next
+		s.curX = t.nextTabStop(s.curX, 1, s.width)
 		s.atPhantom = false
 	case ansi.LF, ansi.VT, ansi.FF:
 		s.lines[s.curY].wrapCols = 0
@@ -441,6 +439,8 @@ func (t *Terminal) handleEsc(cmd ansi.Cmd) {
 		t.scr.lines[t.scr.curY].wrapCols = 0
 		t.index()
 		t.scr.curX = 0
+	case 'H': // HTS
+		t.setTabStop(t.scr.curX)
 	case 'M': // RI
 		t.reverseIndex()
 	case 'c': // RIS
@@ -458,6 +458,7 @@ func (t *Terminal) fullReset() {
 	t.autoWrap = true
 	t.insertMode = false
 	t.lineFeedNewLn = false
+	t.tabStops = defaultTabStops(w)
 	t.lastGrapheme = ""
 	t.lastWidth = 0
 	if t.onBreakScrollbackWrap != nil {
@@ -639,20 +640,20 @@ func (t *Terminal) handleCsi(cmd ansi.Cmd, params ansi.Params) {
 		s.atPhantom = false
 	case 'I': // CHT
 		n, _, _ := params.Param(0, 1)
-		n = max(1, n)
-		next := (s.curX/8 + n) * 8
-		s.curX = min(s.width-1, next)
+		s.curX = t.nextTabStop(s.curX, max(1, n), s.width)
 		s.atPhantom = false
 	case 'Z': // CBT
 		n, _, _ := params.Param(0, 1)
-		n = max(1, n)
-		prev := ((s.curX - 1) / 8) * 8
-		if s.curX == 0 {
-			prev = 0
-		}
-		prev -= (n - 1) * 8
-		s.curX = max(0, prev)
+		s.curX = t.prevTabStop(s.curX, max(1, n))
 		s.atPhantom = false
+	case 'g': // TBC
+		n, _, _ := params.Param(0, 0)
+		switch n {
+		case 0:
+			t.clearTabStop(s.curX)
+		case 3:
+			t.clearAllTabStops()
+		}
 	case 'J': // ED
 		n, _, _ := params.Param(0, 0)
 		t.eraseDisplay(n)
@@ -883,8 +884,7 @@ func (t *Terminal) eraseDisplay(n int) {
 		if s == t.main && t.onBreakScrollbackWrap != nil {
 			t.onBreakScrollbackWrap()
 		}
-	case 3: // clear viewport and scrollback
-		t.clearScreen(s)
+	case 3: // clear scrollback only (matches xterm and tmux; leaves viewport intact)
 		if s == t.main && t.onClearScrollback != nil {
 			t.onClearScrollback()
 		}
@@ -935,6 +935,90 @@ func (t *Terminal) Resize(width, height int) {
 	}
 	t.reflowMain(width, height)
 	resizeAltScreen(t.alt, width, height)
+	t.resizeTabStops(width)
+}
+
+func defaultTabStops(width int) []bool {
+	stops := make([]bool, max(1, width))
+	for x := 8; x < len(stops); x += 8 {
+		stops[x] = true
+	}
+	return stops
+}
+
+func (t *Terminal) resizeTabStops(width int) {
+	if width <= len(t.tabStops) {
+		return
+	}
+	oldLen := len(t.tabStops)
+	next := make([]bool, width)
+	copy(next, t.tabStops)
+	for x := ((oldLen + 7) / 8) * 8; x < width; x += 8 {
+		if x > 0 {
+			next[x] = true
+		}
+	}
+	t.tabStops = next
+}
+
+func (t *Terminal) setTabStop(col int) {
+	if col < 0 {
+		return
+	}
+	if col >= len(t.tabStops) {
+		t.resizeTabStops(col + 1)
+	}
+	t.tabStops[col] = true
+}
+
+func (t *Terminal) clearTabStop(col int) {
+	if col >= 0 && col < len(t.tabStops) {
+		t.tabStops[col] = false
+	}
+}
+
+func (t *Terminal) clearAllTabStops() {
+	clear(t.tabStops)
+}
+
+func (t *Terminal) nextTabStop(curX, count, width int) int {
+	if width <= 1 {
+		return 0
+	}
+	x := curX
+	for range count {
+		found := false
+		limit := min(width, len(t.tabStops))
+		for col := x + 1; col < limit; col++ {
+			if t.tabStops[col] {
+				x = col
+				found = true
+				break
+			}
+		}
+		if !found {
+			return width - 1
+		}
+	}
+	return x
+}
+
+func (t *Terminal) prevTabStop(curX, count int) int {
+	x := curX
+	for range count {
+		found := false
+		for col := min(x-1, len(t.tabStops)-1); col >= 0; col-- {
+			if t.tabStops[col] {
+				x = col
+				found = true
+				break
+			}
+		}
+		if !found {
+			return 0
+		}
+	}
+	return x
 }
 
 func resizeAltScreen(s *termScreen, width, height int) {
@@ -1072,7 +1156,7 @@ func (t *Terminal) reflowMain(newCols, newRows int) {
 			if target >= newCols {
 				newCurX = newCols - 1
 				newCurY = len(out)
-				newAtPhantom = s.atPhantom && ((extra == 0 && col == newCols) || (newCols == s.width && target == newCols))
+				newAtPhantom = (extra == 0 && col == newCols) || (s.atPhantom && newCols == s.width && target == newCols)
 			} else {
 				newCurX = target
 				newCurY = len(out)

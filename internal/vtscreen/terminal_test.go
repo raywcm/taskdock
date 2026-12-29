@@ -272,3 +272,51 @@ func TestTerminalGraphemeClusterAcrossChunkBoundaries(t *testing.T) {
 		t.Fatalf("split grapheme corrupted across byte boundaries: got %q, want %q", got, input)
 	}
 }
+
+func TestTerminalED3PreservesViewportAndClearsScrollbackOnly(t *testing.T) {
+	cleared := false
+	term := NewTerminal(40, 4, nil, func() { cleared = true }, nil)
+	term.Write([]byte("LINE-1\r\nLINE-2\r\nLINE-3"))
+	term.Write([]byte("\x1b[3J"))
+	if !cleared {
+		t.Fatal("CSI 3J did not invoke onClearScrollback")
+	}
+	if term.RenderMainRow(0).Text != "LINE-1" || term.RenderMainRow(1).Text != "LINE-2" || term.RenderMainRow(2).Text != "LINE-3" {
+		t.Fatalf("CSI 3J erased visible viewport: %q %q %q", term.RenderMainRow(0).Text, term.RenderMainRow(1).Text, term.RenderMainRow(2).Text)
+	}
+}
+
+func TestTerminalReflowWidenRestoresPhantomWrapPosition(t *testing.T) {
+	term := NewTerminal(80, 6, nil, nil, nil)
+	term.Write([]byte("\x1b[2J\x1b[H" + strings.Repeat("A", 160)))
+	term.Resize(79, 6)
+	term.Resize(80, 6)
+	term.Write([]byte("Z"))
+
+	if got := term.RenderMainRow(0).Text; got != strings.Repeat("A", 80) {
+		t.Fatalf("row 0 corrupted after narrow/widen reflow: len=%d", len(got))
+	}
+	if got := term.RenderMainRow(1).Text; got != strings.Repeat("A", 80) {
+		t.Fatalf("row 1 last char overwritten after narrow/widen reflow: tail=%q", got[max(0, len(got)-5):])
+	}
+	if got := term.RenderMainRow(2).Text; got != "Z" {
+		t.Fatalf("row 2 = %q, want %q", got, "Z")
+	}
+}
+
+func TestTerminalCustomTabStopsHTSAndTBC(t *testing.T) {
+	term := NewTerminal(80, 4, nil, nil, nil)
+	term.Write([]byte("\x1b[3g\x1b[1;11H\x1bH\r\tY"))
+	if x, _ := term.CursorPosition(); x != 11 {
+		t.Fatalf("after custom tab stop at col 10 and printing Y, cursor x = %d, want 11", x)
+	}
+	if got := term.RenderMainRow(0).Text; got != "          Y" {
+		t.Fatalf("row 0 = %q, want 10 spaces + Y", got)
+	}
+
+	term2 := NewTerminal(80, 4, nil, nil, nil)
+	term2.Write([]byte("\x1b[3g\r\tY"))
+	if got := term2.RenderMainRow(0).Text; len(got) != 80 || got[79] != 'Y' {
+		t.Fatalf("tab with no stops did not jump to right margin: len=%d tail=%q", len(got), got[max(0, len(got)-4):])
+	}
+}

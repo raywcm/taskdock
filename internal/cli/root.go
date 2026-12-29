@@ -357,6 +357,9 @@ func NewRoot() *cobra.Command {
 	root.SetErr(os.Stderr)
 	root.Flags().BoolP("version", "v", false, "version for tdock")
 	root.PersistentPreRunE = func(cmd *cobra.Command, args []string) error {
+		if cmd.Flags().Changed("state-dir") && strings.TrimSpace(stateDir) == "" {
+			return &service.Error{Code: service.CodeInvalidRequest, Message: "--state-dir cannot be empty"}
+		}
 		if showVersion, _ := cmd.Flags().GetBool("version"); showVersion {
 			return nil
 		}
@@ -485,11 +488,7 @@ func NewRoot() *cobra.Command {
 			}
 			return &service.Error{Code: service.CodeInvalidRequest, Message: fmt.Sprintf("--if-exists=%s requires -s or --name", policy)}
 		}
-		if len(args) == 0 {
-			args = []string{defaultShell()}
-		} else if len(args) == 1 && cmd.ArgsLenAtDash() < 0 {
-			args = []string{defaultShell(), "-c", args[0]}
-		}
+		args = normalizeCreateArgs(args)
 		cwd := dir
 		if cwd == "" {
 			var dirErr error
@@ -944,6 +943,22 @@ func matchesStateFilter(r task.Record, filter map[task.State]bool) bool {
 	}
 	return filter[effectiveState(r)]
 }
+
+// normalizeCreateArgs turns the command part of `new` into argv. A single
+// argument containing whitespace or shell syntax is a shell command string
+// and runs via `$SHELL -c`, whether or not it followed `--`. A single plain
+// executable name or path (e.g. `/bin/bash`) and multiple arguments run
+// directly as argv, so an interactive shell keeps its prompt.
+func normalizeCreateArgs(args []string) []string {
+	if len(args) == 0 {
+		return []string{defaultShell()}
+	}
+	if len(args) == 1 && strings.ContainsAny(args[0], " \t\n|&;<>$`\"'(){}[]*?~#") {
+		return []string{defaultShell(), "-c", args[0]}
+	}
+	return args
+}
+
 func defaultShell() string {
 	shell := os.Getenv("SHELL")
 	if shell == "" {

@@ -71,6 +71,11 @@ func waitCommand(open func() (*service.Manager, error)) *cobra.Command {
 		Short: "Block until a session exits or its rendered screen stays idle",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			for _, flag := range []struct{ name, raw string }{{"idle", idleRaw}, {"timeout", timeoutRaw}} {
+				if cmd.Flags().Changed(flag.name) && strings.TrimSpace(flag.raw) == "" {
+					return &service.Error{Code: service.CodeInvalidRequest, Message: "--" + flag.name + " cannot be empty"}
+				}
+			}
 			idleDur, err := parseWaitDuration(idleRaw)
 			if err != nil {
 				return err

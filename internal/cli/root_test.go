@@ -234,3 +234,72 @@ func TestLogsOutputCancelsWhenStdoutBlocks(t *testing.T) {
 		})
 	}
 }
+
+func TestNormalizeCreateArgsSingleArgAfterDash(t *testing.T) {
+	t.Setenv("SHELL", "/bin/zsh")
+	got := normalizeCreateArgs([]string{"echo hi"})
+	want := []string{"/bin/zsh", "-c", "echo hi"}
+	if len(got) != len(want) {
+		t.Fatalf("normalizeCreateArgs = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("normalizeCreateArgs = %v, want %v", got, want)
+		}
+	}
+	if got := normalizeCreateArgs([]string{"make", "test"}); len(got) != 2 || got[0] != "make" || got[1] != "test" {
+		t.Fatalf("multi-arg command changed: %v", got)
+	}
+	if got := normalizeCreateArgs([]string{"/bin/bash"}); len(got) != 1 || got[0] != "/bin/bash" {
+		t.Fatalf("single executable path changed: %v", got)
+	}
+}
+
+func TestNewSingleArgAfterDashRunsThroughShell(t *testing.T) {
+	base := isolateCLI(t)
+	t.Setenv("SHELL", "/bin/sh")
+	state := filepath.Join(base, "state")
+	out, err := runTestCLI(t, "--state-dir", state, "new", "-d", "-s", "q", "--", "sleep 30")
+	if err != nil {
+		t.Fatalf("new failed: %v (output %q)", err, out)
+	}
+	manager, err := service.New(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stopAndDeleteAll(t, manager)
+	records, err := manager.Store.List(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, record := range records {
+		if record.Spec.Name == "q" {
+			want := []string{"/bin/sh", "-c", "sleep 30"}
+			if len(record.Spec.Command) != len(want) {
+				t.Fatalf("command = %v, want %v", record.Spec.Command, want)
+			}
+			for i := range want {
+				if record.Spec.Command[i] != want[i] {
+					t.Fatalf("command = %v, want %v", record.Spec.Command, want)
+				}
+			}
+			return
+		}
+	}
+	t.Fatal("q task was not created")
+}
+
+func TestEmptyStringFlagsRejected(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "state")
+	for _, args := range [][]string{
+		{"--state-dir=", "ls"},
+		{"--state-dir", stateDir, "wait", "x", "--idle", ""},
+		{"--state-dir", stateDir, "wait", "x", "--timeout", ""},
+	} {
+		root := NewRoot()
+		root.SetArgs(args)
+		if err := root.Execute(); service.ErrorCode(err) != service.CodeInvalidRequest {
+			t.Fatalf("%v error = %v, want invalid_request", args, err)
+		}
+	}
+}

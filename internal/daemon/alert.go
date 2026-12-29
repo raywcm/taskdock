@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // alertScanner detects terminal attention signals and OSC 7 working-directory
@@ -22,6 +23,7 @@ import (
 //   - OSC 7;file://host/path
 type alertScanner struct {
 	state       uint8 // 0=normal, 1=after ESC, 2=in OSC, 3=in OSC after ESC, 4=in DCS/APC/PM/SOS, 5=in string after ESC
+	utf8Rem     uint8 // remaining UTF-8 continuation bytes so 0x9c inside UTF-8 is not treated as C1 ST
 	oscLen      int
 	oscOverflow bool
 	oscBuf      [1024]byte
@@ -44,12 +46,37 @@ func (a *alertScanner) scanEvents(p []byte) (alerted bool, cwd string, title str
 				title = parsed
 				hasTitle = true
 			}
+		} else if parsed, ok := parseOSCTitle(trimIncompleteUTF8(raw)); ok {
+			title = parsed
+			hasTitle = true
 		}
 		a.state = 0
+		a.utf8Rem = 0
 		a.oscLen = 0
 		a.oscOverflow = false
 	}
 	for _, b := range p {
+		// Track UTF-8 multi-byte sequences so continuation byte 0x9c inside a
+		// valid UTF-8 character (e.g. '月' = E6 9C 88) is never mistaken for
+		// an 8-bit C1 String Terminator (ST = 0x9c).
+		bareC1ST := false
+		if b < 0x80 {
+			a.utf8Rem = 0
+		} else if b <= 0xbf {
+			if a.utf8Rem > 0 {
+				a.utf8Rem--
+			} else if b == 0x9c {
+				bareC1ST = true
+			}
+		} else if b >= 0xc2 && b <= 0xdf {
+			a.utf8Rem = 1
+		} else if b >= 0xe0 && b <= 0xef {
+			a.utf8Rem = 2
+		} else if b >= 0xf0 && b <= 0xf4 {
+			a.utf8Rem = 3
+		} else {
+			a.utf8Rem = 0
+		}
 		switch a.state {
 		case 0:
 			switch b {
@@ -75,6 +102,10 @@ func (a *alertScanner) scanEvents(p []byte) (alerted bool, cwd string, title str
 				a.state = 0
 			}
 		case 2:
+			if bareC1ST {
+				finishOSC()
+				continue
+			}
 			switch b {
 			case 0x07:
 				finishOSC()
@@ -89,6 +120,10 @@ func (a *alertScanner) scanEvents(p []byte) (alerted bool, cwd string, title str
 				}
 			}
 		case 3:
+			if bareC1ST {
+				finishOSC()
+				continue
+			}
 			switch b {
 			case '\\':
 				finishOSC()
@@ -113,10 +148,16 @@ func (a *alertScanner) scanEvents(p []byte) (alerted bool, cwd string, title str
 				a.oscOverflow = false
 			}
 		case 4:
-			if b == 0x1b {
+			if bareC1ST {
+				a.state = 0
+			} else if b == 0x1b {
 				a.state = 5
 			}
 		case 5:
+			if bareC1ST {
+				a.state = 0
+				continue
+			}
 			switch b {
 			case '\\':
 				a.state = 0
@@ -132,6 +173,21 @@ func (a *alertScanner) scanEvents(p []byte) (alerted bool, cwd string, title str
 		}
 	}
 	return alerted, cwd, title, hasTitle
+}
+
+// trimIncompleteUTF8 strips up to 3 trailing bytes if a fixed-size buffer
+// truncated a multi-byte UTF-8 sequence mid-rune.
+func trimIncompleteUTF8(b []byte) []byte {
+	for trim := 1; trim <= 3 && trim <= len(b); trim++ {
+		i := len(b) - trim
+		if utf8.RuneStart(b[i]) {
+			if !utf8.FullRune(b[i:]) {
+				return b[:i]
+			}
+			return b
+		}
+	}
+	return b
 }
 
 // parseOSCTitle extracts dynamic window titles emitted via OSC 0 or OSC 2

@@ -503,6 +503,8 @@ def test_slow_and_malformed_clients(h):
     conn,kind,_=h.socket(task,'control')
     assert kind==2
     conn.sendall(b'MT\x01\x03\xff\xff\xff\xff')
+    err_kind,err_payload=receive(conn)
+    assert err_kind==8 and b'invalid_request' in err_payload,(err_kind,err_payload)
     try:
         assert conn.recv(1)==b''
     except ConnectionResetError:pass

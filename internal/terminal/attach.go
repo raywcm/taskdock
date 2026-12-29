@@ -574,7 +574,13 @@ func attachOnce(ctx context.Context, state string, record task.Record, input, ou
 						if notice.Size != nil {
 							curSize = *notice.Size
 						}
-						if notice.DeltaEpoch > 0 {
+						if notice.Resync {
+							curEpoch = notice.DeltaEpoch
+							seq = notice.Seq
+							skip = notice.SnapshotBytes
+							vpLeft = 0
+							needBackfillPrelude = false
+						} else if notice.DeltaEpoch > 0 {
 							curEpoch = notice.DeltaEpoch
 						}
 						wasOwner := sizeOwner.Swap(notice.SizeOwner)

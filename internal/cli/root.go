@@ -80,10 +80,17 @@ func FormatError(err error) string {
 		return ""
 	}
 	if code := service.ErrorCode(err); code != "" {
-		msg := strings.TrimPrefix(err.Error(), code+": ")
+		msg := strings.TrimSpace(strings.TrimPrefix(err.Error(), code+": "))
+		if msg == "" || msg == code {
+			return fmt.Sprintf("[%s] request failed", code)
+		}
 		return fmt.Sprintf("[%s] %s", code, msg)
 	}
-	return err.Error()
+	msg := strings.TrimSpace(err.Error())
+	if msg == "" {
+		return "unknown error"
+	}
+	return msg
 }
 
 func NewRoot() *cobra.Command {

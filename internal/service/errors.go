@@ -13,6 +13,8 @@ const (
 	CodeResourceExhausted = "resource_exhausted"
 	CodePermissionDenied  = "permission_denied"
 	CodeInvalidMetadata   = "invalid_metadata"
+	CodeUnreachable       = "unreachable"
+	CodeInternal          = "internal"
 )
 
 // Error pairs a stable machine-readable code with a human-readable message.

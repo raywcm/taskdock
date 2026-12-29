@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -136,7 +137,7 @@ func waitCommand(open func() (*service.Manager, error)) *cobra.Command {
 			if record.Runtime != nil && record.Runtime.State.Finished() {
 				return finishExited(record, record.Runtime.ExitCode, record.Runtime.Signal)
 			}
-			if record.Runtime == nil || record.Health != "online" {
+			if record.Runtime == nil {
 				return &service.Error{Code: service.CodeNotRunning, Message: "session is not running"}
 			}
 
@@ -145,6 +146,16 @@ func waitCommand(open func() (*service.Manager, error)) *cobra.Command {
 			if timeoutDur > 0 {
 				ctx, cancel = context.WithTimeout(ctx, timeoutDur)
 				defer cancel()
+			}
+
+			if record.Health == "unreachable" {
+				if !waitIdle {
+					return waitExitByPolling(ctx, manager, record, finishExited, emit)
+				}
+				return &service.Error{Code: service.CodeUnreachable, Message: "session broker is unreachable"}
+			}
+			if record.Health != "online" {
+				return &service.Error{Code: service.CodeNotRunning, Message: "session is not running"}
 			}
 
 			session, err := ipc.ConnectPreview(ctx, manager.Store.Root(), *record.Runtime, 0)
@@ -182,9 +193,11 @@ func waitCommand(open func() (*service.Manager, error)) *cobra.Command {
 					switch frame.Kind {
 					case protocol.Preview:
 						var msg protocol.PreviewMessage
-						if ipc.Decode(frame.Payload, &msg) == nil {
-							events <- event{preview: &msg}
+						if err := ipc.Decode(frame.Payload, &msg); err != nil || msg.Cols <= 0 || msg.Rows <= 0 {
+							events <- event{err: &service.Error{Code: service.CodeInternal, Message: "broker returned an invalid preview snapshot"}}
+							return
 						}
+						events <- event{preview: &msg}
 					case protocol.Exit:
 						var msg protocol.ExitMessage
 						if ipc.Decode(frame.Payload, &msg) == nil {
@@ -218,10 +231,33 @@ func waitCommand(open func() (*service.Manager, error)) *cobra.Command {
 					}
 					return ctx.Err()
 				case <-idleCh:
+					latest := manager.Observe(ctx, record)
+					if ctx.Err() != nil {
+						if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+							return emitWaitTimeout(manager, record, emit)
+						}
+						return ctx.Err()
+					}
+					if latest.Runtime != nil && latest.Runtime.State.Finished() {
+						return finishExited(latest, latest.Runtime.ExitCode, latest.Runtime.Signal)
+					}
+					// For sub-500ms idle windows, broker preview coalescing (100ms) can
+					// delay screen frames longer than idleDur; verify real PTY silence
+					// via LastOutputAt before declaring idle.
+					if idleDur < 500*time.Millisecond && latest.Runtime != nil && latest.Runtime.LastOutputAt != nil {
+						if since := time.Since(*latest.Runtime.LastOutputAt); since < idleDur {
+							idleTimer.Reset(max(10*time.Millisecond, idleDur-since))
+							continue
+						}
+					}
+					state := task.Running
+					if latest.Runtime != nil && latest.Runtime.State != "" {
+						state = latest.Runtime.State
+					}
 					res := waitResult{
 						TaskID: record.Spec.ID,
 						Name:   record.Spec.Name,
-						State:  task.Running,
+						State:  state,
 						Reason: "idle",
 					}
 					return emit(res)
@@ -274,7 +310,13 @@ func waitCommand(open func() (*service.Manager, error)) *cobra.Command {
 
 func settleFinished(manager *service.Manager, record task.Record) task.Record {
 	for range 10 {
-		latest := manager.Observe(context.Background(), record)
+		current := record
+		if fresh, err := manager.Store.Load(context.Background(), record.Spec.ID); err == nil {
+			current = fresh
+		} else if errors.Is(err, os.ErrNotExist) {
+			return record
+		}
+		latest := manager.Observe(context.Background(), current)
 		if latest.Runtime != nil && latest.Runtime.State.Finished() {
 			return latest
 		}
@@ -319,9 +361,22 @@ func waitExitByPolling(
 			}
 			return ctx.Err()
 		case <-ticker.C:
-			latest := manager.Observe(ctx, record)
+			fresh, loadErr := manager.Store.Load(ctx, record.Spec.ID)
+			if loadErr != nil {
+				if errors.Is(loadErr, os.ErrNotExist) {
+					return &service.Error{Code: service.CodeNotRunning, Message: "session was deleted"}
+				}
+				return loadErr
+			}
+			latest := manager.Observe(ctx, fresh)
 			if latest.Runtime != nil && latest.Runtime.State.Finished() {
 				return finishExited(latest, latest.Runtime.ExitCode, latest.Runtime.Signal)
+			}
+			if ctx.Err() != nil {
+				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					return emitWaitTimeout(manager, latest, emit)
+				}
+				return ctx.Err()
 			}
 		}
 	}

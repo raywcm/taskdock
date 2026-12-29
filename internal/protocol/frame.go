@@ -43,23 +43,33 @@ type Frame struct {
 	Payload []byte
 }
 
+var ErrInvalidFrame = errors.New("invalid protocol frame")
+
 // Header: "MT" (2) | version (1) | kind (1) | payload length, big endian (4).
 // Validate length before allocating, including when reading from an untrusted socket.
 func Read(r io.Reader) (Frame, error) {
 	var h [8]byte
 	if _, err := io.ReadFull(r, h[:]); err != nil {
+		if errors.Is(err, io.ErrUnexpectedEOF) {
+			return Frame{}, fmt.Errorf("%w: truncated frame header", ErrInvalidFrame)
+		}
 		return Frame{}, err
 	}
 	if h[0] != 'M' || h[1] != 'T' || h[2] != Version {
-		return Frame{}, errors.New("unsupported protocol header")
+		return Frame{}, fmt.Errorf("%w: unsupported protocol header", ErrInvalidFrame)
 	}
 	kind, size := Kind(h[3]), binary.BigEndian.Uint32(h[4:])
 	if err := validate(kind, uint64(size)); err != nil {
 		return Frame{}, err
 	}
 	f := Frame{Kind: kind, Payload: make([]byte, int(size))}
-	_, err := io.ReadFull(r, f.Payload)
-	return f, err
+	if _, err := io.ReadFull(r, f.Payload); err != nil {
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return Frame{}, fmt.Errorf("%w: truncated frame payload", ErrInvalidFrame)
+		}
+		return Frame{}, err
+	}
+	return f, nil
 }
 
 // Encoder serializes output and lifecycle frames onto one connection. After any
@@ -88,14 +98,14 @@ func (e *Encoder) Write(f Frame) error {
 
 func validate(kind Kind, size uint64) error {
 	if kind < Hello || kind > Preview {
-		return fmt.Errorf("unknown frame kind: %d", kind)
+		return fmt.Errorf("%w: unknown frame kind: %d", ErrInvalidFrame, kind)
 	}
 	limit := uint64(MaxControlPayload)
 	if kind == Input || kind == Output || kind == GuardedInput || kind == Expand || kind == Preview {
 		limit = MaxPayload
 	}
 	if size > limit {
-		return fmt.Errorf("frame exceeds payload limit %d", limit)
+		return fmt.Errorf("%w: frame exceeds payload limit %d", ErrInvalidFrame, limit)
 	}
 	return nil
 }
@@ -174,11 +184,14 @@ func ValidAttachMode(mode string) bool {
 }
 
 type NoticeMessage struct {
-	Type       string     `json:"type"` // "role" or "refresh"
-	SizeOwner  bool       `json:"size_owner,omitempty"`
-	Writers    int        `json:"writers,omitempty"`
-	Size       *task.Size `json:"size,omitempty"`
-	DeltaEpoch uint64     `json:"delta_epoch,omitempty"`
+	Type          string     `json:"type"` // "role" or "refresh"
+	SizeOwner     bool       `json:"size_owner,omitempty"`
+	Writers       int        `json:"writers,omitempty"`
+	Size          *task.Size `json:"size,omitempty"`
+	DeltaEpoch    uint64     `json:"delta_epoch,omitempty"`
+	Resync        bool       `json:"resync,omitempty"`
+	Seq           uint64     `json:"seq,omitempty"`
+	SnapshotBytes uint64     `json:"snapshot_bytes,omitempty"`
 }
 
 type ErrorMessage struct {

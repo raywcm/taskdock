@@ -83,6 +83,9 @@ func screenCommand(open func() (*service.Manager, error)) *cobra.Command {
 					if err := ipc.Decode(frame.Payload, &snap); err != nil {
 						return err
 					}
+					if snap.Cols <= 0 || snap.Rows <= 0 {
+						return &service.Error{Code: service.CodeInternal, Message: "broker returned an invalid preview snapshot"}
+					}
 					got = true
 				case protocol.Error:
 					return ipc.FrameError(frame)

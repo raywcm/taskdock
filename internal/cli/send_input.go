@@ -3,12 +3,14 @@ package cli
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"slices"
 
 	"github.com/raywcm/taskdock/internal/ipc"
 	"github.com/raywcm/taskdock/internal/protocol"
 	"github.com/raywcm/taskdock/internal/service"
+	"github.com/raywcm/taskdock/internal/task"
 	"github.com/spf13/cobra"
 )
 
@@ -50,7 +52,9 @@ func sendInputCommand(open func() (*service.Manager, error)) *cobra.Command {
 		}
 		targetPID := pid
 		if targetPID == 0 && !slices.Contains(session.Welcome.Capabilities, protocol.AutoPIDInputCapability) {
-			if record.Runtime.ChildPID > 0 {
+			if samples := manager.Resources(cmd.Context(), []task.Record{record}); samples[record.Spec.ID].ForegroundPID > 0 {
+				targetPID = samples[record.Spec.ID].ForegroundPID
+			} else if record.Runtime.ChildPID > 0 {
 				targetPID = record.Runtime.ChildPID
 			} else {
 				return &service.Error{Code: service.CodeInvalidRequest, Message: "this broker requires an explicit --pid"}
@@ -70,6 +74,15 @@ func sendInputCommand(open func() (*service.Manager, error)) *cobra.Command {
 				}
 				switch frame.Kind {
 				case protocol.Pong:
+					if len(frame.Payload) > 0 {
+						var runtime task.Runtime
+						if err := ipc.Decode(frame.Payload, &runtime); err != nil {
+							return &service.Error{Code: service.CodeInternal, Message: fmt.Sprintf("broker returned invalid pong payload: %v", err)}
+						}
+						if err := runtime.Validate(); err != nil {
+							return &service.Error{Code: service.CodeInternal, Message: fmt.Sprintf("broker returned invalid pong payload: %v", err)}
+						}
+					}
 					return nil
 				case protocol.Error:
 					return ipc.FrameError(frame)

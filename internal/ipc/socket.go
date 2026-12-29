@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -28,8 +29,21 @@ const (
 
 type RemoteError struct{ Code, Message string }
 
-func (e *RemoteError) Error() string     { return e.Code + ": " + e.Message }
-func (e *RemoteError) ErrorCode() string { return e.Code }
+func (e *RemoteError) Error() string {
+	code := strings.TrimSpace(e.Code)
+	msg := strings.TrimSpace(e.Message)
+	switch {
+	case code != "" && msg != "":
+		return code + ": " + msg
+	case code != "":
+		return code
+	case msg != "":
+		return msg
+	default:
+		return "broker returned an empty error"
+	}
+}
+func (e *RemoteError) ErrorCode() string { return strings.TrimSpace(e.Code) }
 
 func PrivateDir(dir string) error {
 	if err := os.MkdirAll(dir, 0700); err != nil {
@@ -247,7 +261,11 @@ func JSON(kind protocol.Kind, value any) protocol.Frame {
 	return protocol.Frame{Kind: kind, Payload: b}
 }
 func Decode(data []byte, value any) error {
-	d := json.NewDecoder(bytes.NewReader(data))
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return errors.New("expected non-null JSON value")
+	}
+	d := json.NewDecoder(bytes.NewReader(trimmed))
 	if err := d.Decode(value); err != nil {
 		return err
 	}
@@ -433,9 +451,20 @@ func connectWithOptions(ctx context.Context, state string, r task.Runtime, mode 
 func FrameError(frame protocol.Frame) error {
 	var message protocol.ErrorMessage
 	if err := Decode(frame.Payload, &message); err != nil {
-		return err
+		return fmt.Errorf("broker returned malformed error frame: %w", err)
 	}
-	return &RemoteError{Code: message.Code, Message: message.Message}
+	code := strings.TrimSpace(message.Code)
+	msg := strings.TrimSpace(message.Message)
+	if code == "" && msg == "" {
+		return errors.New("broker returned an empty error frame")
+	}
+	if code == "" {
+		return fmt.Errorf("broker error (missing code): %s", msg)
+	}
+	if msg == "" {
+		return &RemoteError{Code: code, Message: "broker error"}
+	}
+	return &RemoteError{Code: code, Message: msg}
 }
 
 // RecoverRuntime asks a live broker for its current runtime using only the

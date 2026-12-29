@@ -1,6 +1,9 @@
 package daemon
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestAlertScanner(t *testing.T) {
 	cases := []struct {
@@ -70,5 +73,31 @@ func TestAlertScannerExtractsAgentTitlesAndFiltersShellPrompts(t *testing.T) {
 		if alerted || !hasTitle || title != "" {
 			t.Fatalf("expected generic title %q to clear title, got alerted=%v hasTitle=%v title=%q", seq, alerted, hasTitle, title)
 		}
+	}
+}
+
+func TestAlertScannerHandlesOversizedOSCTitleAndC1ST(t *testing.T) {
+	var s alertScanner
+	// First set a short title, then send a >1024-byte OSC 2 title.
+	_, _, title, hasTitle := s.scanEvents([]byte("\x1b]2;OLDTITLE\x07"))
+	if !hasTitle || title != "OLDTITLE" {
+		t.Fatalf("expected OLDTITLE, got hasTitle=%v title=%q", hasTitle, title)
+	}
+	longBody := strings.Repeat("A", 2000)
+	_, _, title, hasTitle = s.scanEvents([]byte("\x1b]2;" + longBody + "\x07"))
+	if !hasTitle || len([]rune(title)) != 120 || title != strings.Repeat("A", 120) {
+		t.Fatalf("expected oversized OSC title to update and truncate to 120 runes, got hasTitle=%v len=%d title=%q", hasTitle, len([]rune(title)), title)
+	}
+
+	// 8-bit C1 ST (0x9c) must terminate DCS so subsequent BEL and OSC titles are not swallowed.
+	alerted, _, title, hasTitle := s.scanEvents([]byte("\x1bPq\x9c\x07\x1b]2;AfterDCS\x9c"))
+	if !alerted || !hasTitle || title != "AfterDCS" {
+		t.Fatalf("expected C1 ST to terminate DCS and OSC cleanly, got alerted=%v hasTitle=%v title=%q", alerted, hasTitle, title)
+	}
+
+	// Continuation byte 0x9c inside valid UTF-8 ('月' = E6 9C 88) must NOT terminate OSC early.
+	_, _, title, hasTitle = s.scanEvents([]byte("\x1b]2;12月总结\x9c"))
+	if !hasTitle || title != "12月总结" {
+		t.Fatalf("expected UTF-8 title containing 0x9c continuation byte to stay intact, got hasTitle=%v title=%q", hasTitle, title)
 	}
 }

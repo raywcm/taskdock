@@ -66,7 +66,7 @@ func TestSampleIncludesReparentedSessionChildren(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ready.Close()
-	cmd := exec.Command("/bin/sh", "-c", `/bin/sh -c "sleep 30 &"; printf 'ready\n'; while :; do sleep 1; done`)
+	cmd := exec.Command("/bin/sh", "-c", `/bin/sh -c "sleep 30 >/dev/null 2>&1 &"; sleep 30 >/dev/null 2>&1 & printf 'ready\n'; wait`)
 	cmd.Stdout = output
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
@@ -80,11 +80,20 @@ func TestSampleIncludesReparentedSessionChildren(t *testing.T) {
 	}
 	id, _ := task.NewID()
 	records := []task.Record{{Spec: task.Spec{ID: id}, Health: "online", Runtime: &task.Runtime{ChildPID: cmd.Process.Pid, BrokerPID: os.Getpid()}}}
-	sample := New().Sample(context.Background(), records)[id]
-	// Root shell, its foreground sleep, and the reparented background sleep
-	// that still shares the task's session/process group.
-	if sample.ProcessCount < 3 {
-		t.Fatalf("reparented child omitted from task process count: %+v", sample)
+	sampler := New()
+	deadline := time.Now().Add(3 * time.Second)
+	var sample task.Resources
+	for {
+		sample = sampler.Sample(context.Background(), records)[id]
+		// Root shell, its direct child sleep, and the reparented background
+		// sleep that still shares the task's session/process group.
+		if sample.ProcessCount >= 3 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("reparented child omitted from task process count: %+v", sample)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }
 

@@ -15,7 +15,7 @@ import (
 func processes(ctx context.Context) (map[int]process, error) {
 	ctx, cancel := context.WithTimeout(ctx, 700*time.Millisecond)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "/bin/ps", "-U", strconv.Itoa(os.Getuid()), "-o", "pid=,ppid=,time=,rss=,lstart=,pgid=,tpgid=,ucomm=")
+	cmd := exec.CommandContext(ctx, "/bin/ps", "-U", strconv.Itoa(os.Getuid()), "-o", "pid=,ppid=,time=,rss=,lstart=,pgid=,tpgid=,sess=,ucomm=")
 	cmd.Env = append(os.Environ(), "LC_ALL=C")
 	data, err := cmd.Output()
 	if err != nil {
@@ -28,7 +28,7 @@ func parseProcesses(data []byte) map[int]process {
 	scanner := bufio.NewScanner(bytes.NewReader(data))
 	for scanner.Scan() {
 		fields := strings.Fields(scanner.Text())
-		if len(fields) < 12 {
+		if len(fields) < 13 {
 			continue
 		}
 		pid, e1 := strconv.Atoi(fields[0])
@@ -40,7 +40,8 @@ func parseProcesses(data []byte) map[int]process {
 		}
 		group, _ := strconv.Atoi(fields[9])
 		foreground, _ := strconv.Atoi(fields[10])
-		result[pid] = process{pid: pid, parent: parent, group: group, foreground: foreground, command: strings.Join(fields[11:], " "), identity: strings.Join(fields[4:9], " "), cpu: cpu, memory: memory * 1024}
+		session, _ := strconv.Atoi(fields[11])
+		result[pid] = process{pid: pid, parent: parent, group: group, session: session, foreground: foreground, command: strings.Join(fields[12:], " "), identity: strings.Join(fields[4:9], " "), cpu: cpu, memory: memory * 1024}
 	}
 	return result
 }
@@ -72,7 +73,7 @@ func cpuTime(value string) (float64, error) {
 func processAt(ctx context.Context, pid int) (process, bool) {
 	ctx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "/bin/ps", "-p", strconv.Itoa(pid), "-o", "pid=,ppid=,time=,rss=,lstart=,pgid=,tpgid=,ucomm=")
+	cmd := exec.CommandContext(ctx, "/bin/ps", "-p", strconv.Itoa(pid), "-o", "pid=,ppid=,time=,rss=,lstart=,pgid=,tpgid=,sess=,ucomm=")
 	cmd.Env = append(os.Environ(), "LC_ALL=C")
 	data, err := cmd.Output()
 	if err != nil {

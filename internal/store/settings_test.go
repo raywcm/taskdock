@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/raywcm/taskdock/internal/config"
@@ -189,5 +190,77 @@ func TestUpdateSettingsDisableShowTmuxAndShowPreviewPersists(t *testing.T) {
 	reloaded, err := s.Settings()
 	if err != nil || reloaded.ShowTmux || reloaded.ShowPreview {
 		t.Fatalf("disabled ShowTmux/ShowPreview did not persist across reload: %+v %v", reloaded, err)
+	}
+}
+
+func TestUpdateSettingsRepairsInvalidFieldAndPreservesUnknownKeys(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(s.Root(), "settings.json")
+	if err := os.WriteFile(path, []byte(`{"schema_version":1,"language":"en","refresh_seconds":3,"custom_flag":"keep-me"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := s.UpdateSettings(t.Context(), func(cur config.Settings) (config.Settings, error) {
+		return config.With(cur, "refresh", "2")
+	})
+	if err != nil || updated.RefreshSeconds != 2 {
+		t.Fatalf("UpdateSettings failed to repair invalid refresh_seconds: %+v %v", updated, err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil || !strings.Contains(string(raw), `"custom_flag": "keep-me"`) {
+		t.Fatalf("repaired settings lost unknown key: %q %v", raw, err)
+	}
+}
+
+func TestStoreRefusesReplacedSymlinkRootAndSweepsPendingFiles(t *testing.T) {
+	base := t.TempDir()
+	statePath := filepath.Join(base, "state")
+	s, err := Open(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale := filepath.Join(s.Root(), ".pending-crashed-123")
+	if err := os.WriteFile(stale, []byte("junk"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveSettings(t.Context(), config.Defaults()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(stale); !os.IsNotExist(err) {
+		t.Fatalf("stale pending file was not cleaned up: %v", err)
+	}
+
+	evilTarget := filepath.Join(base, "evil.json")
+	if err := os.WriteFile(evilTarget, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	settingsPath := filepath.Join(s.Root(), "settings.json")
+	if err := os.Remove(settingsPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(evilTarget, settingsPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveSettings(t.Context(), config.Defaults()); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("SaveSettings did not reject symlink settings.json: %v", err)
+	}
+
+	evilDir := filepath.Join(base, "evil-dir")
+	if err := os.MkdirAll(evilDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(statePath, statePath+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(evilDir, statePath); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveSettings(t.Context(), config.Defaults()); err == nil {
+		t.Fatal("SaveSettings wrote through symlinked state root")
+	}
+	if _, err := os.Stat(filepath.Join(evilDir, "settings.json")); !os.IsNotExist(err) {
+		t.Fatalf("evil dir received settings.json: %v", err)
 	}
 }

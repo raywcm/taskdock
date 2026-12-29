@@ -35,4 +35,20 @@ func TestUIStateCollapsePersistenceRoundTrip(t *testing.T) {
 	if !got["group:agents"] || !got["tmux:work"] || got["group:empty"] || len(got) != 2 {
 		t.Fatalf("collapsed round-trip mismatch: %+v", got)
 	}
+
+	// Concurrent TUI 1 collapses group:g1, TUI 2 collapses group:g2: both persist.
+	if err := s.MergeUIState(ctx, map[task.ID]bool{"group:g1": true}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MergeUIState(ctx, map[task.ID]bool{"group:g2": true}, nil); err != nil {
+		t.Fatal(err)
+	}
+	merged, err := s.LoadUIState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := merged.CollapsedMap()
+	if !m["group:g1"] || !m["group:g2"] || !m["group:agents"] {
+		t.Fatalf("MergeUIState clobbered concurrent collapse state: %+v", m)
+	}
 }

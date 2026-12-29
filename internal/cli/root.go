@@ -123,10 +123,12 @@ func NewRoot() *cobra.Command {
 				viewState.Collapsed = uiState.CollapsedMap()
 			}
 			saveCollapsed := func(st tui.State) {
-				pruned := pruneCollapsedState(st)
+				if len(st.CollapsedChanges) == 0 {
+					return
+				}
 				saveCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 				defer cancel()
-				_ = manager.Store.SaveUIState(saveCtx, pruned)
+				_ = manager.Store.MergeUIState(saveCtx, st.CollapsedChanges, collapsedKeepFunc(st))
 			}
 			var conflict *task.Spec
 			var nameConflict *service.NameConflictError
@@ -250,6 +252,7 @@ func NewRoot() *cobra.Command {
 					}
 					viewState = action.State
 					saveCollapsed(viewState)
+					viewState.CollapsedChanges = nil
 					switch action.Kind {
 
 					case "attach":
@@ -277,11 +280,17 @@ func NewRoot() *cobra.Command {
 					case "new":
 						shell := defaultShell()
 						name := action.Name
-						dir := workingDir()
+						dir, dirErr := workingDir()
 						if action.Dir != "" {
 							if info, statErr := os.Stat(action.Dir); statErr == nil && info.IsDir() {
 								dir = action.Dir
+								dirErr = nil
 							}
+						}
+						if dirErr != nil {
+							releaseSync(action.SyncHeld)
+							notice = dirErr
+							continue
 						}
 						r, err := manager.Create(cmd.Context(), name, []string{shell}, dir, terminal.CurrentSize(input), true)
 						if err != nil {
@@ -292,6 +301,13 @@ func NewRoot() *cobra.Command {
 								nameConflict = collision
 							}
 							continue
+						}
+						if g, after, ok := strings.Cut(r.Spec.Name, "/"); ok && strings.TrimSpace(g) != "" && strings.TrimSpace(after) != "" {
+							gid := task.ID("group:" + g)
+							delete(viewState.Collapsed, gid)
+							saveCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+							_ = manager.Store.MergeUIState(saveCtx, map[task.ID]bool{gid: false}, nil)
+							cancel()
 						}
 						if lastAttached != "" && lastAttached != r.Spec.ID {
 							prevAttached = lastAttached
@@ -466,7 +482,11 @@ func NewRoot() *cobra.Command {
 		}
 		cwd := dir
 		if cwd == "" {
-			cwd = workingDir()
+			var dirErr error
+			cwd, dirErr = workingDir()
+			if dirErr != nil {
+				return dirErr
+			}
 		}
 		cwd, err = filepath.Abs(cwd)
 		if err != nil {
@@ -921,12 +941,12 @@ func defaultShell() string {
 	}
 	return shell
 }
-func workingDir() string {
+func workingDir() (string, error) {
 	dir, err := os.Getwd()
 	if err != nil {
-		return "/"
+		return "", &service.Error{Code: service.CodeInvalidRequest, Message: fmt.Sprintf("current working directory is unavailable (%v); pass -c DIR", err)}
 	}
-	return dir
+	return dir, nil
 }
 
 func attachCreated(ctx context.Context, m *service.Manager, r task.Record, input, output *os.File, noStatus, fromTUI, syncOutput, syncHeld bool) (terminal.AttachResult, error) {
@@ -963,12 +983,9 @@ func attachCreated(ctx context.Context, m *service.Manager, r task.Record, input
 	return result, err
 }
 
-func pruneCollapsedState(st tui.State) map[task.ID]bool {
-	if len(st.Collapsed) == 0 {
-		return nil
-	}
+func collapsedKeepFunc(st tui.State) func(task.ID) bool {
 	if len(st.Tasks) == 0 && len(st.TmuxSessions) == 0 {
-		return st.Collapsed
+		return nil
 	}
 	validGroups := make(map[task.ID]bool)
 	for _, r := range st.Tasks {
@@ -983,22 +1000,15 @@ func pruneCollapsedState(st tui.State) map[task.ID]bool {
 	for _, s := range st.TmuxSessions {
 		validTmux[task.ID("tmux:"+s.Name)] = true
 	}
-	out := make(map[task.ID]bool, len(st.Collapsed))
-	for id, v := range st.Collapsed {
-		if !v {
-			continue
-		}
+	return func(id task.ID) bool {
 		raw := string(id)
 		switch {
 		case strings.HasPrefix(raw, "group:"):
-			if len(st.Tasks) == 0 || validGroups[id] {
-				out[id] = true
-			}
+			return len(st.Tasks) == 0 || validGroups[id]
 		case strings.HasPrefix(raw, "tmux:"):
-			if len(st.TmuxSessions) == 0 || validTmux[id] {
-				out[id] = true
-			}
+			return len(st.TmuxSessions) == 0 || validTmux[id]
+		default:
+			return true
 		}
 	}
-	return out
 }

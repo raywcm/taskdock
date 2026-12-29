@@ -2368,8 +2368,11 @@ func TestSelectedRowsUseSubtleBackground(t *testing.T) {
 	if dark.selection.GetBackground() == light.selection.GetBackground() {
 		t.Fatal("selected row background ignores dark/light mode")
 	}
-	if dark.selection.GetForeground() != ansi.Blue || light.selection.GetForeground() != ansi.Blue {
-		t.Fatal("selected row lost unified blue accent")
+	if dark.selection.GetForeground() == ansi.Blue {
+		t.Fatal("dark selected row should use high-contrast foreground instead of low-contrast ANSI blue")
+	}
+	if light.selection.GetForeground() != ansi.Blue {
+		t.Fatal("light selected row lost unified blue accent")
 	}
 	m.background = color.Black
 	card := m.palette().card("row", 40, true)
@@ -2421,5 +2424,50 @@ func TestPruneKeptPluginsRequiresManifestAndEnabledSetting(t *testing.T) {
 	defer m2.closeAllKeptPlugins()
 	if present.closed || len(m2.keptPlugins) != 1 {
 		t.Fatalf("existing keep-alive plugin pruned: closed=%v kept=%d", present.closed, len(m2.keptPlugins))
+	}
+}
+
+func TestSafePreservesBackslashAndQuotesWhileEscapingControls(t *testing.T) {
+	if got := safe(`a\b"q`); got != `a\b"q` {
+		t.Fatalf("safe double-escaped literal chars: got %q, want %q", got, `a\b"q`)
+	}
+	if got := safe("ok\x1b[31m\n\t"); got != `ok\x1b[31m\n\t` {
+		t.Fatalf("safe did not escape control bytes: got %q", got)
+	}
+}
+
+func TestReorderPreservesFinishedTaskSlotsAndRenameExpandsGroup(t *testing.T) {
+	fin := record(t, "finished-first", task.Exited)
+	a := record(t, "alpha", task.Running)
+	b := record(t, "beta", task.Running)
+	g1 := record(t, "grp/one", task.Running)
+	f := &fakeBackend{
+		records:  []task.Record{fin, a, b, g1},
+		settings: config.Settings{Language: "en", RefreshSeconds: 2},
+	}
+	m := newModel(context.Background(), f, nil, Options{Version: "0.10.27-test"})
+	m.width, m.height = 100, 24
+	next, _ := m.Update(m.startLoad()())
+	m = next.(model)
+	m.setCollapsed("group:grp", true)
+
+	// Shift+Down on alpha swaps alpha and beta while keeping finished-first at index 0.
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyDown, Mod: tea.ModShift})
+	m = next.(model)
+	want := []task.ID{fin.Spec.ID, b.Spec.ID, a.Spec.ID, g1.Spec.ID}
+	if !slices.Equal(m.taskIDs(), want) {
+		t.Fatalf("reordering pushed finished task: got %v, want %v", m.taskIDs(), want)
+	}
+
+	// Renaming alpha into collapsed group "grp/alpha2" expands group:grp and records delta.
+	m.target = a.Spec.ID
+	m.targetName = a.Spec.Name
+	next, _ = m.submitName("rename", "grp/alpha2")
+	m = next.(model)
+	if m.collapsed["group:grp"] || m.collapsedChanges["group:grp"] != false {
+		t.Fatalf("renaming into collapsed group did not expand it: collapsed=%v changes=%v", m.collapsed, m.collapsedChanges)
+	}
+	if m.initial != a.Spec.ID {
+		t.Fatalf("rename did not preserve focus target: got %q want %q", m.initial, a.Spec.ID)
 	}
 }

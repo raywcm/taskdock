@@ -412,6 +412,9 @@ func (s *server) serve(conn *net.UnixConn) {
 	_ = conn.SetReadDeadline(time.Now().Add(ipc.Timeout))
 	frame, err := protocol.Read(conn)
 	if err != nil {
+		if errors.Is(err, protocol.ErrInvalidFrame) {
+			reject("invalid_request", err)
+		}
 		return
 	}
 	var hello protocol.HelloMessage
@@ -550,12 +553,25 @@ func (s *server) serve(conn *net.UnixConn) {
 		go func() {
 			defer close(outputDone)
 			defer conn.Close()
+			prepareFrame := func(kind protocol.Kind, data []byte) protocol.Frame {
+				if kind == protocol.Notice {
+					var notice protocol.NoticeMessage
+					if ipc.Decode(data, &notice) == nil {
+						s.attachMu.Lock()
+						size := s.size
+						s.attachMu.Unlock()
+						notice.Size = &size
+						return ipc.JSON(protocol.Notice, notice)
+					}
+				}
+				return protocol.Frame{Kind: kind, Payload: data}
+			}
 			finish := func() {
 				select {
 				case <-s.finished:
 					// Preserve queued final bytes before Exit.
 					for kind, data := sub.TakeFrame(); len(data) > 0; kind, data = sub.TakeFrame() {
-						if wire.SendWithTimeout(protocol.Frame{Kind: kind, Payload: data}, 2*time.Second) != nil {
+						if wire.SendWithTimeout(prepareFrame(kind, data), 2*time.Second) != nil {
 							return
 						}
 					}
@@ -585,7 +601,7 @@ func (s *server) serve(conn *net.UnixConn) {
 					return
 				case <-sub.OutputReady:
 					kind, data := sub.TakeFrame()
-					if len(data) > 0 && wire.SendStream(protocol.Frame{Kind: kind, Payload: data}) != nil {
+					if len(data) > 0 && wire.SendStream(prepareFrame(kind, data)) != nil {
 						return
 					}
 				case notice := <-sub.Notices:
@@ -624,6 +640,9 @@ func (s *server) serve(conn *net.UnixConn) {
 		}
 		frame, err := protocol.Read(conn)
 		if err != nil {
+			if errors.Is(err, protocol.ErrInvalidFrame) {
+				reject("invalid_request", err)
+			}
 			return
 		}
 		switch frame.Kind {
@@ -638,6 +657,9 @@ func (s *server) serve(conn *net.UnixConn) {
 			pidOK := request.PID == 0 || checker.ForegroundPID(request.PID)
 			allowed := (sub == nil || s.hub.CanInput(sub)) && pidOK
 			pending := request.Idle && s.draft.pending
+			if !pending && allowed {
+				s.alertNs.Store(0)
+			}
 			s.attachMu.Unlock()
 			if pending {
 				reject("input_pending", errors.New("input draft is pending; submit or cancel it before delivery"))
@@ -796,6 +818,9 @@ func (s *server) servePreview(conn *net.UnixConn, wire *ipc.Session, current tas
 		for {
 			frame, err := protocol.Read(conn)
 			if err != nil {
+				if errors.Is(err, protocol.ErrInvalidFrame) {
+					_ = wire.SendWithTimeout(ipc.JSON(protocol.Error, protocol.ErrorMessage{Code: "invalid_request", Message: err.Error()}), time.Second)
+				}
 				return
 			}
 			switch frame.Kind {
@@ -813,6 +838,9 @@ func (s *server) servePreview(conn *net.UnixConn, wire *ipc.Session, current tas
 					}
 				}
 			case protocol.Detach:
+				return
+			default:
+				_ = wire.SendWithTimeout(ipc.JSON(protocol.Error, protocol.ErrorMessage{Code: "invalid_request", Message: "unexpected preview client frame"}), time.Second)
 				return
 			}
 		}

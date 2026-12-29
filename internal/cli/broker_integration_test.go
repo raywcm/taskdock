@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -14,12 +15,20 @@ import (
 	"testing"
 	"time"
 
+	"github.com/raywcm/taskdock/internal/ipc"
+	"github.com/raywcm/taskdock/internal/protocol"
 	"github.com/raywcm/taskdock/internal/service"
 	"github.com/raywcm/taskdock/internal/store"
 	"github.com/raywcm/taskdock/internal/task"
 )
 
 func TestMain(m *testing.M) {
+	if len(os.Args) == 2 && os.Args[1] == "__tick" {
+		for i := 1; ; i++ {
+			fmt.Printf("line-%d\n", i)
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
 	if len(os.Args) == 5 && os.Args[1] == "--state-dir" && os.Args[3] == "__broker" {
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 		err := NewRoot().ExecuteContext(ctx)
@@ -191,5 +200,106 @@ func TestConcurrentGroupedAutoNamesStayUnique(t *testing.T) {
 	}
 	if len(names) != 2 || !names["g1/session1"] || !names["g1/session2"] {
 		t.Fatalf("unexpected concurrent grouped names: %v", names)
+	}
+}
+
+func TestSendInputClearsAlertAndMalformedFrameReturnsError(t *testing.T) {
+	base := isolateCLI(t)
+	state := filepath.Join(base, "state")
+	manager, err := service.New(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stopAndDeleteAll(t, manager)
+	ctx := context.Background()
+	record, err := manager.Create(ctx, "alert-clear", []string{"/bin/sh", "-c", "printf '\\a'; read line; sleep 30"}, "/tmp", task.Size{Rows: 24, Cols: 80}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		obs := manager.Observe(ctx, record)
+		if obs.Runtime != nil && obs.Runtime.AlertAt != nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for unread alert")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	root := NewRoot()
+	root.SetIn(strings.NewReader("ack"))
+	root.SetOut(&bytes.Buffer{})
+	root.SetErr(&bytes.Buffer{})
+	root.SetArgs([]string{"--state-dir", state, "send-input", "--enter", string(record.Spec.ID)})
+	if err := root.ExecuteContext(ctx); err != nil {
+		t.Fatalf("send-input failed: %v", err)
+	}
+	obs := manager.Observe(ctx, record)
+	if obs.Runtime == nil || obs.Runtime.AlertAt != nil {
+		t.Fatalf("expected send-input to clear unread alert, got %+v", obs.Runtime)
+	}
+
+	// Malformed framing must return a structured invalid_request Error frame.
+	sockPath, err := ipc.SocketPath(manager.Store.Root(), record.Spec.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := net.DialTimeout("unix", sockPath, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := conn.Write([]byte{'X', 'X', protocol.Version, byte(protocol.Hello), 0, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	frame, err := protocol.Read(conn)
+	if err != nil {
+		t.Fatalf("expected structured Error frame on malformed header, got %v", err)
+	}
+	if frame.Kind != protocol.Error {
+		t.Fatalf("expected Error frame, got kind=%d", frame.Kind)
+	}
+	var remote *ipc.RemoteError
+	if err := ipc.FrameError(frame); !errors.As(err, &remote) || remote.Code != "invalid_request" {
+		t.Fatalf("expected invalid_request error, got %v", err)
+	}
+}
+
+func TestWaitShortIdleDoesNotFalseTriggerOnContinuousOutput(t *testing.T) {
+	base := isolateCLI(t)
+	state := filepath.Join(base, "state")
+	manager, err := service.New(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stopAndDeleteAll(t, manager)
+	ctx := context.Background()
+	record, err := manager.Create(ctx, "busy-idle", []string{os.Args[0], "__tick"}, "/tmp", task.Size{Rows: 24, Cols: 80}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		obs := manager.Observe(ctx, record)
+		if obs.Runtime != nil && obs.Runtime.LastOutputAt != nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for initial ticker output")
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	var out bytes.Buffer
+	root := NewRoot()
+	root.SetOut(&out)
+	root.SetErr(&bytes.Buffer{})
+	root.SetArgs([]string{"--state-dir", state, "wait", "--idle", "0.08", "--timeout", "0.45s", "--json", string(record.Spec.ID)})
+	err = root.ExecuteContext(ctx)
+	var exitErr *ExitError
+	if !errors.As(err, &exitErr) || exitErr.Code != 124 {
+		t.Fatalf("expected timeout exit 124 on continuous output with --idle 0.08, got err=%v out=%s", err, out.String())
 	}
 }

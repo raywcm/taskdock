@@ -2,6 +2,7 @@ package broker
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"sync"
 	"testing"
@@ -872,6 +873,130 @@ func TestResyncNotifiesHealthyPeersOfNewDeltaEpoch(t *testing.T) {
 	}
 	if gotEpoch == 0 || gotEpoch != h.deltaEpoch {
 		t.Fatalf("healthy peer did not receive updated DeltaEpoch: got=%d want=%d", gotEpoch, h.deltaEpoch)
+	}
+	h.Close()
+}
+
+func TestResyncEmitsOrderedResyncNoticeAndPreservesDeltaResume(t *testing.T) {
+	var h Hub
+	h.SetShadow(
+		func([]byte) {},
+		func(int) []byte { return []byte("INITIAL-SNAP") },
+		func(int) []byte { return []byte("RESYNC-SNAP-PAYLOAD") },
+	)
+	h.SetDeltaHooks(
+		func() bool { return false },
+		func() []byte { return nil },
+	)
+	sub, err := h.AttachModeWithOptions(protocol.AttachShared, true, AttachOptions{
+		Snapshot:        true,
+		BurstLimitBytes: 64 * 1024,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kind, data := sub.TakeFrame(); kind != protocol.Output || string(data) != "INITIAL-SNAP" {
+		t.Fatalf("unexpected initial frame: kind=%d data=%q", kind, data)
+	}
+	// Overflow the 64 KiB buffer to trigger resync.
+	for range 4 {
+		h.Publish(bytes.Repeat([]byte("Z"), OutputChunkSize))
+	}
+	// First frame after resync MUST be the inline role notice with new epoch, exact seq, and snapshot byte count.
+	kind, data := sub.TakeFrame()
+	if kind != protocol.Notice {
+		t.Fatalf("expected inline protocol.Notice before resync snapshot, got kind=%d", kind)
+	}
+	var notice protocol.NoticeMessage
+	if err := json.Unmarshal(data, &notice); err != nil {
+		t.Fatalf("decode resync notice: %v", err)
+	}
+	if notice.Type != "role" || !notice.Resync {
+		t.Fatalf("expected resync role notice, got %+v", notice)
+	}
+	if notice.DeltaEpoch == 0 || notice.DeltaEpoch != h.deltaEpoch {
+		t.Fatalf("resync notice DeltaEpoch=%d want %d", notice.DeltaEpoch, h.deltaEpoch)
+	}
+	if notice.Seq != h.totalSeq {
+		t.Fatalf("resync notice Seq=%d want %d", notice.Seq, h.totalSeq)
+	}
+	if notice.SnapshotBytes != uint64(len("RESYNC-SNAP-PAYLOAD")) {
+		t.Fatalf("resync notice SnapshotBytes=%d want %d", notice.SnapshotBytes, len("RESYNC-SNAP-PAYLOAD"))
+	}
+
+	// Next frame is the resync snapshot itself, which client absorbs via skip without incrementing seq.
+	clientSeq := notice.Seq
+	clientEpoch := notice.DeltaEpoch
+	skip := notice.SnapshotBytes
+	kind, snapData := sub.TakeFrame()
+	if kind != protocol.Output || string(snapData) != "RESYNC-SNAP-PAYLOAD" {
+		t.Fatalf("expected resync snapshot frame, got kind=%d data=%q", kind, snapData)
+	}
+	skip -= uint64(len(snapData))
+	if skip != 0 {
+		t.Fatalf("expected skip=0 after snapshot, got %d", skip)
+	}
+
+	// Immediately publishing while burstBytes is still full enters burst coalescing;
+	// after the 100ms settle timer, another inline resync notice + snapshot advances
+	// the baseline cleanly and drains burstBytes so subsequent live bytes flow raw.
+	h.Publish([]byte("COALESCED-BURST"))
+	deadline := time.After(time.Second)
+	for {
+		select {
+		case <-sub.OutputReady:
+			k, d := sub.TakeFrame()
+			if k == protocol.Notice {
+				var n protocol.NoticeMessage
+				if err := json.Unmarshal(d, &n); err != nil {
+					t.Fatalf("decode settled resync notice: %v", err)
+				}
+				if !n.Resync || n.DeltaEpoch != h.deltaEpoch || n.Seq != h.totalSeq {
+					t.Fatalf("unexpected settled resync notice: %+v (want epoch=%d seq=%d)", n, h.deltaEpoch, h.totalSeq)
+				}
+				clientSeq = n.Seq
+				clientEpoch = n.DeltaEpoch
+				skip = n.SnapshotBytes
+				continue
+			}
+			if k == protocol.Output {
+				skip -= uint64(len(d))
+				if skip != 0 {
+					t.Fatalf("expected skip=0 after settled snapshot, got %d", skip)
+				}
+				goto settled
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for settled resync after burst")
+		}
+	}
+settled:
+	// Live output after settled resync increments clientSeq in exact lockstep with h.totalSeq.
+	h.Publish([]byte("LIVE-AFTER"))
+	kind, liveData := sub.TakeFrame()
+	if kind != protocol.Output || string(liveData) != "LIVE-AFTER" {
+		t.Fatalf("expected LIVE-AFTER output, got kind=%d data=%q", kind, liveData)
+	}
+	clientSeq += uint64(len(liveData))
+	h.Detach(sub)
+
+	// Re-attaching after more output resumes incrementally with ONLY the post-detach bytes.
+	h.Publish([]byte("POST-DETACH"))
+	reattached, err := h.AttachModeWithOptions(protocol.AttachShared, true, AttachOptions{
+		Snapshot:        true,
+		HasCursor:       true,
+		SinceSeq:        clientSeq,
+		DeltaEpoch:      clientEpoch,
+		BurstLimitBytes: 64 * 1024,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reattached.Delta || reattached.Snapshot {
+		t.Fatalf("expected incremental delta resume after resync, got delta=%v snap=%v", reattached.Delta, reattached.Snapshot)
+	}
+	if got := string(reattached.TakeOutput()); !bytes.Contains([]byte(got), []byte("POST-DETACH")) || bytes.Contains([]byte(got), []byte("LIVE-AFTER")) {
+		t.Fatalf("unexpected delta payload after resync: %q", got)
 	}
 	h.Close()
 }

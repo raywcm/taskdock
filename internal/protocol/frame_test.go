@@ -3,6 +3,8 @@ package protocol
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
+	"io"
 	"sync"
 	"testing"
 )
@@ -38,16 +40,19 @@ func TestRejectMalformedFrames(t *testing.T) {
 	}
 	for name, raw := range cases {
 		t.Run(name, func(t *testing.T) {
-			if _, err := Read(bytes.NewReader(raw)); err == nil {
-				t.Fatal("accepted malformed frame")
+			if _, err := Read(bytes.NewReader(raw)); !errors.Is(err, ErrInvalidFrame) {
+				t.Fatalf("expected ErrInvalidFrame for %s, got %v", name, err)
 			}
 		})
+	}
+	if _, err := Read(bytes.NewReader(nil)); !errors.Is(err, io.EOF) || errors.Is(err, ErrInvalidFrame) {
+		t.Fatalf("expected plain io.EOF on clean empty stream, got %v", err)
 	}
 	var header [8]byte
 	copy(header[:], []byte{'M', 'T', Version, byte(Hello)})
 	binary.BigEndian.PutUint32(header[4:], MaxControlPayload+1)
-	if _, err := Read(bytes.NewReader(header[:])); err == nil {
-		t.Fatal("accepted oversized control frame")
+	if _, err := Read(bytes.NewReader(header[:])); !errors.Is(err, ErrInvalidFrame) {
+		t.Fatalf("expected ErrInvalidFrame for oversized control frame, got %v", err)
 	}
 }
 

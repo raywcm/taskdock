@@ -124,3 +124,24 @@ func TestLegacySocketDiscovery(t *testing.T) {
 		t.Fatalf("preferred namespace lost priority: %q %v", got, err)
 	}
 }
+
+func TestDecodeAndFrameErrorRejectNullAndEmpty(t *testing.T) {
+	var preview protocol.PreviewMessage
+	if err := Decode([]byte("null"), &preview); err == nil {
+		t.Fatal("Decode accepted JSON null")
+	}
+	if err := Decode([]byte("   "), &preview); err == nil {
+		t.Fatal("Decode accepted empty payload")
+	}
+	for name, payload := range map[string][]byte{
+		"null":         []byte("null"),
+		"empty-object": []byte("{}"),
+		"missing-code": []byte(`{"message":"boom"}`),
+		"missing-msg":  []byte(`{"code":"busy"}`),
+	} {
+		err := FrameError(protocol.Frame{Kind: protocol.Error, Payload: payload})
+		if err == nil || err.Error() == "" || err.Error() == ": " {
+			t.Fatalf("%s: expected non-empty error, got %q", name, err)
+		}
+	}
+}

@@ -2,6 +2,7 @@
 package broker
 
 import (
+	"encoding/json"
 	"errors"
 	"sync"
 	"sync/atomic"
@@ -126,7 +127,6 @@ type Subscription struct {
 	activeFrameID   uint64
 	needsResync     bool
 	resyncCompact   bool
-	resynced        bool
 	resyncPending   atomic.Bool
 	resyncEnabled   bool
 	burstCapEnabled bool
@@ -167,14 +167,20 @@ func (s *Subscription) signalOutput() {
 	}
 }
 
-// TakeOutput drains the next chunk, if available. Taking ownership of the
-// entire chunk lets the producer continue appending without sharing its bytes.
+// TakeOutput drains the next output chunk, skipping ordered inline notices.
+// Taking ownership of the entire chunk lets the producer continue appending
+// without sharing its bytes.
 func (s *Subscription) TakeOutput() []byte {
-	_, data := s.TakeFrame()
-	return data
+	for {
+		kind, data := s.TakeFrame()
+		if len(data) == 0 || kind != protocol.Notice {
+			return data
+		}
+	}
 }
 
-// TakeFrame drains the next ordered frame (protocol.Output or protocol.Expand).
+// TakeFrame drains the next ordered frame (protocol.Output, protocol.Expand, or
+// an inline resync protocol.Notice).
 func (s *Subscription) TakeFrame() (protocol.Kind, []byte) {
 	if s.hub != nil && s.resyncPending.Load() {
 		s.hub.mu.Lock()
@@ -187,7 +193,6 @@ func (s *Subscription) TakeFrame() (protocol.Kind, []byte) {
 			}
 			s.needsResync = false
 			s.resyncCompact = false
-			s.resynced = true
 			s.resyncPending.Store(false)
 			if !s.preview {
 				s.hub.deltaEpoch++
@@ -196,16 +201,39 @@ func (s *Subscription) TakeFrame() (protocol.Kind, []byte) {
 			s.queue = nil
 			s.queuedBytes = 0
 			s.replayBytes = 0
+			var snap []byte
 			if s.hub.resyncSnap != nil {
-				if snap := s.hub.resyncSnap(limit); len(snap) > 0 {
-					s.nextFrameID++
-					s.queue = appendQueue(s.queue, protocol.Output, snap, true, s.nextFrameID)
-					s.queuedBytes = len(snap)
-					s.replayBytes = len(snap)
-					if s.burstCapEnabled && !s.coalescing {
-						s.burstBytes = min(s.resyncLimit, s.burstBytes+len(snap))
-						s.burstLastAt = time.Now()
-					}
+				snap = s.hub.resyncSnap(limit)
+			}
+			s.nextFrameID++
+			frameID := s.nextFrameID
+			if s.modern && !s.preview {
+				if payload, err := json.Marshal(protocol.NoticeMessage{
+					Type:          "role",
+					SizeOwner:     s.hub.owner == s,
+					Writers:       s.hub.writersLocked(),
+					DeltaEpoch:    s.hub.deltaEpoch,
+					Resync:        true,
+					Seq:           s.hub.totalSeq,
+					SnapshotBytes: uint64(len(snap)),
+				}); err == nil {
+					s.queue = append(s.queue, outputItem{
+						kind:    protocol.Notice,
+						data:    payload,
+						replay:  true,
+						frameID: frameID,
+					})
+					s.queuedBytes += len(payload)
+					s.replayBytes += len(payload)
+				}
+			}
+			if len(snap) > 0 {
+				s.queue = appendQueue(s.queue, protocol.Output, snap, true, frameID)
+				s.queuedBytes += len(snap)
+				s.replayBytes += len(snap)
+				if s.burstCapEnabled && !s.coalescing {
+					s.burstBytes = min(s.resyncLimit, s.burstBytes+len(snap))
+					s.burstLastAt = time.Now()
 				}
 			}
 		}
@@ -215,7 +243,7 @@ func (s *Subscription) TakeFrame() (protocol.Kind, []byte) {
 		}
 		s.outputMu.Unlock()
 		if notifyPeers {
-			s.hub.notifyRoles()
+			s.hub.notifyRolesExcept(s)
 		}
 		s.hub.mu.Unlock()
 		return kind, data
@@ -223,6 +251,18 @@ func (s *Subscription) TakeFrame() (protocol.Kind, []byte) {
 	s.outputMu.Lock()
 	defer s.outputMu.Unlock()
 	return s.popLocked()
+}
+
+func (s *Subscription) hasPendingResyncLocked() bool {
+	if s.needsResync || s.coalescing {
+		return true
+	}
+	for _, item := range s.queue {
+		if item.kind == protocol.Notice {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Subscription) popLocked() (protocol.Kind, []byte) {
@@ -959,18 +999,23 @@ func (h *Hub) disconnect(s *Subscription, code, message string) {
 	}
 }
 func (h *Hub) notifyRoles() {
+	h.notifyRolesExcept(nil)
+}
+
+func (h *Hub) notifyRolesExcept(skip *Subscription) {
 	writers := h.writersLocked()
 	for s := range h.members {
-		if s.modern {
-			notice := protocol.NoticeMessage{Type: "role", SizeOwner: h.owner == s, Writers: writers}
-			s.outputMu.Lock()
-			resynced := s.resynced
-			s.outputMu.Unlock()
-			if !resynced {
-				notice.DeltaEpoch = h.deltaEpoch
-			}
-			h.notice(s, notice)
+		if s == skip || !s.modern {
+			continue
 		}
+		notice := protocol.NoticeMessage{Type: "role", SizeOwner: h.owner == s, Writers: writers}
+		s.outputMu.Lock()
+		pendingResync := s.hasPendingResyncLocked()
+		s.outputMu.Unlock()
+		if !pendingResync {
+			notice.DeltaEpoch = h.deltaEpoch
+		}
+		h.notice(s, notice)
 	}
 }
 
@@ -991,9 +1036,9 @@ func (h *Hub) notice(s *Subscription, notice protocol.NoticeMessage) {
 		default:
 			role := protocol.NoticeMessage{Type: "role", SizeOwner: h.owner == s, Writers: h.writersLocked()}
 			s.outputMu.Lock()
-			resynced := s.resynced
+			pendingResync := s.hasPendingResyncLocked()
 			s.outputMu.Unlock()
-			if !resynced {
+			if !pendingResync {
 				role.DeltaEpoch = h.deltaEpoch
 			}
 			s.notices <- role

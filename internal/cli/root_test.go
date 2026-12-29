@@ -250,6 +250,9 @@ func TestNormalizeCreateArgsSingleArgAfterDash(t *testing.T) {
 	if got := normalizeCreateArgs([]string{"make", "test"}); len(got) != 2 || got[0] != "make" || got[1] != "test" {
 		t.Fatalf("multi-arg command changed: %v", got)
 	}
+	if got := normalizeCreateArgs([]string{"/bin/bash"}); len(got) != 1 || got[0] != "/bin/bash" {
+		t.Fatalf("single executable path changed: %v", got)
+	}
 }
 
 func TestNewSingleArgAfterDashRunsThroughShell(t *testing.T) {

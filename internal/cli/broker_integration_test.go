@@ -100,7 +100,7 @@ func TestBrokerReadinessPipeNotInheritedByTask(t *testing.T) {
 	base := isolateCLI(t)
 	state := filepath.Join(base, "state")
 	out, err := runTestCLI(t, "--state-dir", state, "new", "-d", "-s", "fdcheck", "--", "/bin/sh", "-c",
-		`if : >&3 2>/dev/null; then echo FD3_OPEN; else echo FD3_CLOSED; fi; echo READY; sleep 30`)
+		`if ( : >&3 ) 2>/dev/null; then echo FD3_OPEN; else echo FD3_CLOSED; fi; echo READY; sleep 30`)
 	if err != nil {
 		t.Fatalf("new failed: %v (output %q)", err, out)
 	}

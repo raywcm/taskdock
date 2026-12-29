@@ -57,8 +57,9 @@ type State struct {
 	Selected     task.ID
 	Tasks        []task.Record
 	TmuxSessions []service.TmuxSession
-	Collapsed    map[task.ID]bool
-	SeenAlerts   map[task.ID]time.Time
+	Collapsed        map[task.ID]bool
+	CollapsedChanges map[task.ID]bool
+	SeenAlerts       map[task.ID]time.Time
 	AlertsSeeded bool
 	Background   color.Color
 	Width        int
@@ -117,6 +118,16 @@ type groupOption struct {
 	current bool
 }
 
+type slotMover interface {
+	MoveSlot(ctx context.Context, targetID task.ID, groupName string, direction int) error
+}
+
+type slotMove struct {
+	id        task.ID
+	group     string
+	direction int
+}
+
 type model struct {
 	allPlugins                           []config.Plugin
 	shortIDs                             map[task.ID]string
@@ -125,6 +136,8 @@ type model struct {
 	tasks                                []task.Record
 	tmuxSessions                         []service.TmuxSession
 	collapsed                            map[task.ID]bool
+	collapsedChanges                     map[task.ID]bool
+	pendingMoves                         []slotMove
 	includeTmux                          bool
 	spinFrame                            int
 	spinGen                              uint64
@@ -479,16 +492,17 @@ func (m model) snapshotTmuxSessions() []service.TmuxSession {
 }
 func (m model) stateFor(tab string, selected task.ID) State {
 	return State{
-		Tab:          tab,
-		Selected:     selected,
-		Tasks:        m.snapshotTasks(),
-		TmuxSessions: m.snapshotTmuxSessions(),
-		Collapsed:    mapsClone(m.collapsed),
-		SeenAlerts:   alertsClone(m.seenAlerts),
-		AlertsSeeded: m.alertsSeeded,
-		Background:   m.background,
-		Width:        m.width,
-		Height:       m.height,
+		Tab:              tab,
+		Selected:         selected,
+		Tasks:            m.snapshotTasks(),
+		TmuxSessions:     m.snapshotTmuxSessions(),
+		Collapsed:        mapsClone(m.collapsed),
+		CollapsedChanges: mapsClone(m.collapsedChanges),
+		SeenAlerts:       alertsClone(m.seenAlerts),
+		AlertsSeeded:     m.alertsSeeded,
+		Background:       m.background,
+		Width:            m.width,
+		Height:           m.height,
 	}
 }
 func (m model) state() State {
@@ -616,19 +630,22 @@ func (m model) taskIDs() []task.ID {
 	return ids
 }
 
-func (m *model) swapSelected(direction int) bool {
+func (m *model) swapSelected(direction int) (slotMove, bool) {
 	if !m.isTaskTab(m.tab) || (direction != -1 && direction != 1) {
-		return false
+		return slotMove{}, false
 	}
 	e, ok := m.currentEntry()
 	if !ok {
-		return false
+		return slotMove{}, false
 	}
 	if e.kind == entryGroup {
-		return m.swapTopLevelSlot(direction, e.label, -1, e.id)
+		if m.swapTopLevelSlot(direction, e.label, -1, e.id) {
+			return slotMove{group: e.label, direction: direction}, true
+		}
+		return slotMove{}, false
 	}
 	if e.kind != entryTask || isTmuxRecord(e.record) {
-		return false
+		return slotMove{}, false
 	}
 	r := e.record
 	idx := -1
@@ -639,7 +656,7 @@ func (m *model) swapSelected(direction int) bool {
 		}
 	}
 	if idx < 0 {
-		return false
+		return slotMove{}, false
 	}
 	// If inside a group, swap only with the adjacent visible task in the same group.
 	if group, _, grouped := splitSessionGroup(r.Spec.Name); grouped {
@@ -653,18 +670,21 @@ func (m *model) swapSelected(direction int) bool {
 			next += direction
 		}
 		if next < 0 || next >= len(m.tasks) {
-			return false
+			return slotMove{}, false
 		}
 		tasks := slices.Clone(m.tasks)
 		tasks[idx], tasks[next] = tasks[next], tasks[idx]
 		m.tasks = tasks
 		m.cursors[tabRunning] = refreshedEntryCursor(m.sessionEntries(), r.Spec.ID, m.cursors[tabRunning])
-		return true
+		return slotMove{id: r.Spec.ID, direction: direction}, true
 	}
 
 	// Ungrouped task: reorder across visual top-level slots (single tasks and group blocks)
 	// so Shift+Up/Down never leaves the cursor out of bounds or silently no-ops.
-	return m.swapTopLevelSlot(direction, "", idx, r.Spec.ID)
+	if m.swapTopLevelSlot(direction, "", idx, r.Spec.ID) {
+		return slotMove{id: r.Spec.ID, direction: direction}, true
+	}
+	return slotMove{}, false
 }
 
 func (m *model) swapTopLevelSlot(direction int, groupName string, taskIdx int, selectedID task.ID) bool {
@@ -674,11 +694,13 @@ func (m *model) swapTopLevelSlot(direction int, groupName string, taskIdx int, s
 	}
 	groupSlot := make(map[string]int)
 	var slots []slot
+	var visPos []int
 	mySlot := -1
 	for i := range m.tasks {
 		if !m.visibleRunning(m.tasks[i]) {
 			continue
 		}
+		visPos = append(visPos, i)
 		if g, _, ok := splitSessionGroup(m.tasks[i].Spec.Name); ok {
 			if si, exists := groupSlot[g]; exists {
 				slots[si].indices = append(slots[si].indices, i)
@@ -702,16 +724,15 @@ func (m *model) swapTopLevelSlot(direction int, groupName string, taskIdx int, s
 		return false
 	}
 	slots[mySlot], slots[targetSlot] = slots[targetSlot], slots[mySlot]
-	reordered := make([]task.Record, 0, len(m.tasks))
+	reorderedVisible := make([]task.Record, 0, len(visPos))
 	for _, sl := range slots {
 		for _, ti := range sl.indices {
-			reordered = append(reordered, m.tasks[ti])
+			reorderedVisible = append(reorderedVisible, m.tasks[ti])
 		}
 	}
-	for i := range m.tasks {
-		if !m.visibleRunning(m.tasks[i]) {
-			reordered = append(reordered, m.tasks[i])
-		}
+	reordered := slices.Clone(m.tasks)
+	for k, pos := range visPos {
+		reordered[pos] = reorderedVisible[k]
 	}
 	m.tasks = reordered
 	m.cursors[tabRunning] = refreshedEntryCursor(m.sessionEntries(), selectedID, m.cursors[tabRunning])
@@ -724,6 +745,9 @@ func (m *model) startSaveOrder() tea.Cmd {
 	m.orderDirty = false
 	m.saveDone = done
 	ids := m.taskIDs()
+	moves := m.pendingMoves
+	m.pendingMoves = nil
+	mover, hasMover := m.catalog.(slotMover)
 	baseCtx := m.ctx
 	if baseCtx == nil {
 		baseCtx = context.Background()
@@ -733,6 +757,14 @@ func (m *model) startSaveOrder() tea.Cmd {
 		defer close(done)
 		ctx, cancel := context.WithTimeout(saveCtx, 5*time.Second)
 		defer cancel()
+		if hasMover && len(moves) > 0 {
+			for _, mv := range moves {
+				if err := mover.MoveSlot(ctx, mv.id, mv.group, mv.direction); err != nil {
+					return orderSaved{err: err}
+				}
+			}
+			return orderSaved{}
+		}
 		return orderSaved{err: m.catalog.SaveOrder(ctx, ids)}
 	}
 }
@@ -1045,13 +1077,17 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			m.moveInFlight = false
 			m.orderDirty = false
+			m.pendingMoves = nil
 			m.err = msg.err
 			return m, m.startLoad()
 		}
-		if m.orderDirty {
+		if m.orderDirty || len(m.pendingMoves) > 0 {
 			return m, m.startSaveOrder()
 		}
 		m.moveInFlight = false
+		if _, hasMover := m.catalog.(slotMover); hasMover {
+			return m, m.startLoad()
+		}
 		return m, nil
 	case stopFinished:
 		delete(m.stopping, msg.id)
@@ -1327,9 +1363,11 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if k == "shift+up" {
 					direction = -1
 				}
-				if !m.swapSelected(direction) {
+				mv, moved := m.swapSelected(direction)
+				if !moved {
 					return m, nil
 				}
+				m.pendingMoves = append(m.pendingMoves, mv)
 				m.initial = ""
 				m.orderGen++
 				m.err = nil
@@ -1612,6 +1650,10 @@ func cycle[T comparable](value T, options []T, step int) T {
 	return options[(index+step+len(options))%len(options)]
 }
 func (m *model) setCollapsed(id task.ID, collapsed bool) {
+	if m.collapsedChanges == nil {
+		m.collapsedChanges = make(map[task.ID]bool)
+	}
+	m.collapsedChanges[id] = collapsed
 	if collapsed {
 		if m.collapsed == nil {
 			m.collapsed = make(map[task.ID]bool)
@@ -1822,9 +1864,7 @@ func (m model) moveTargetToGroup(group string) (tea.Model, tea.Cmd) {
 	newName := sub
 	if group != "" {
 		newName = group + "/" + sub
-		if m.collapsed != nil {
-			delete(m.collapsed, task.ID(groupIDPrefix+group))
-		}
+		m.setCollapsed(task.ID(groupIDPrefix+group), false)
 	}
 	if newName == m.targetName {
 		m.mode = ""

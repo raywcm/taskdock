@@ -1,6 +1,11 @@
 package tui
 
-import tea "charm.land/bubbletea/v2"
+import (
+	"strings"
+
+	tea "charm.land/bubbletea/v2"
+	"github.com/raywcm/taskdock/internal/task"
+)
 
 type checkedName struct {
 	kind, name, suggested string
@@ -10,6 +15,11 @@ type checkedName struct {
 func (m model) submitName(kind, name string) (tea.Model, tea.Cmd) {
 	m.nameKind = kind
 	if kind == "new" {
+		if g, _, ok := splitSessionGroup(name); ok {
+			m.setCollapsed(task.ID(groupIDPrefix+g), false)
+		} else if trimmed := strings.TrimSuffix(name, "/"); trimmed != name && strings.TrimSpace(trimmed) != "" {
+			m.setCollapsed(task.ID(groupIDPrefix+trimmed), false)
+		}
 		m.selected = Selection{Kind: "new", Name: name, Dir: m.newDir, State: m.state()}
 		return m.quit()
 	}
@@ -25,6 +35,10 @@ func (m model) submitName(kind, name string) (tea.Model, tea.Cmd) {
 		}
 		return m, func() tea.Msg { return changed{m.catalog.RenameTmuxSession(m.ctx, target, name)} }
 	}
+	if g, _, ok := splitSessionGroup(name); ok {
+		m.setCollapsed(task.ID(groupIDPrefix+g), false)
+	}
+	m.initial = id
 	return m, func() tea.Msg { return changed{m.catalog.Rename(m.ctx, string(id), name)} }
 }
 

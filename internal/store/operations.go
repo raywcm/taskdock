@@ -29,9 +29,21 @@ func (s *JSON) Path(id task.ID, name string) (string, error) {
 // Lock serializes catalog mutations across CLI processes. Network calls must not
 // run while this lock is held, except the bounded launch readiness transaction.
 func (s *JSON) Lock(ctx context.Context) (func(), error) {
-	return lock(ctx, filepath.Join(s.root, "catalog.lock"), true)
+	if err := s.verifyRoot(); err != nil {
+		return nil, err
+	}
+	release, err := lock(ctx, filepath.Join(s.root, "catalog.lock"), true)
+	if err != nil {
+		return nil, err
+	}
+	// Under catalog.lock no other writer can hold an in-flight root .pending-* file.
+	cleanupStalePending(s.root)
+	return release, nil
 }
 func (s *JSON) BrokerLock(id task.ID) (func(), error) {
+	if err := s.verifyRoot(); err != nil {
+		return nil, err
+	}
 	dir, err := s.taskDir(id)
 	if err != nil {
 		return nil, err
@@ -39,7 +51,12 @@ func (s *JSON) BrokerLock(id task.ID) (func(), error) {
 	if err := checkPrivateDir(dir); err != nil {
 		return nil, err
 	}
-	return lock(context.Background(), filepath.Join(dir, "broker.lock"), false)
+	release, err := lock(context.Background(), filepath.Join(dir, "broker.lock"), false)
+	if err != nil {
+		return nil, err
+	}
+	cleanupStalePending(dir)
+	return release, nil
 }
 
 // RetireOrphan requires the catalog lock. It records the loss of a broker
@@ -102,6 +119,9 @@ func lock(ctx context.Context, name string, wait bool) (func(), error) {
 	if int(stat.Uid) != os.Getuid() || stat.Mode&0077 != 0 || stat.Mode&unix.S_IFMT != unix.S_IFREG {
 		f.Close()
 		return nil, errors.New("unsafe lock file")
+	}
+	if stat.Mode&0600 != 0600 {
+		_ = unix.Fchmod(fd, 0600)
 	}
 	for {
 		err = unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB)

@@ -93,9 +93,15 @@ func (s Spec) ValidateStored() error {
 		return errors.New("command is required")
 	}
 	for _, arg := range s.Command {
-		if !utf8.ValidString(arg) || strings.ContainsRune(arg, 0) {
+		if strings.ContainsRune(arg, 0) {
 			return errors.New("command contains NUL")
 		}
+		if !utf8.ValidString(arg) {
+			return errors.New("command contains invalid UTF-8")
+		}
+	}
+	if !utf8.ValidString(s.Dir) {
+		return errors.New("working directory contains invalid UTF-8")
 	}
 	if !filepath.IsAbs(s.Dir) || strings.ContainsRune(s.Dir, 0) {
 		return errors.New("working directory must be absolute")

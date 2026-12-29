@@ -46,6 +46,9 @@ func (m *Manager) Move(ctx context.Context, id task.ID, direction int) error {
 func (m *Manager) SaveOrder(ctx context.Context, ids []task.ID) error {
 	return m.Store.SaveOrder(ctx, ids)
 }
+func (m *Manager) MoveSlot(ctx context.Context, targetID task.ID, groupName string, direction int) error {
+	return m.Store.MoveSlot(ctx, targetID, groupName, direction)
+}
 func (m *Manager) UpdateSettings(ctx context.Context, edit config.SettingsEdit) (config.Settings, error) {
 	return m.Store.UpdateSettings(ctx, edit)
 }

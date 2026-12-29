@@ -443,11 +443,10 @@ func (m *model) scrollPreview(delta int) {
 	m.previewOffset = next
 }
 
-func (m model) scrollbarGlyph(row, visible, total, start int) string {
+func (m model) scrollbarChar(row, visible, total, start int) string {
 	if total <= visible || visible <= 0 {
 		return ""
 	}
-	p := m.palette()
 	thumbH := max(1, visible*visible/total)
 	if thumbH >= visible {
 		thumbH = max(1, visible-1)
@@ -462,9 +461,21 @@ func (m model) scrollbarGlyph(row, visible, total, start int) string {
 		thumbTop = maxThumbTop
 	}
 	if row >= thumbTop && row < thumbTop+thumbH {
-		return p.accent.Render("┃")
+		return "┃"
 	}
-	return p.muted.Render("│")
+	return "│"
+}
+
+func (m model) scrollbarGlyph(row, visible, total, start int) string {
+	ch := m.scrollbarChar(row, visible, total, start)
+	if ch == "" {
+		return ""
+	}
+	p := m.palette()
+	if ch == "┃" {
+		return p.accent.Render(ch)
+	}
+	return p.muted.Render(ch)
 }
 
 func (m model) sessionsWithPreview(width int) []string {
@@ -485,9 +496,16 @@ func (m model) sessionsWithPreview(width int) []string {
 	start := max(0, cursor-listHeight+1)
 	drawn := 0
 	for i := start; i < min(len(entries), start+listHeight); i++ {
-		rowLine := p.card(m.entryText(entries[i], c), rowWidth, i == cursor)
+		selected := i == cursor
+		var rowLine string
 		if hasScroll {
-			rowLine = fit(rowLine, rowWidth) + " " + m.scrollbarGlyph(drawn, listHeight, len(entries), start)
+			if selected {
+				rowLine = p.selection.Render(fit("› "+m.entryText(entries[i], c), rowWidth) + " " + m.scrollbarChar(drawn, listHeight, len(entries), start))
+			} else {
+				rowLine = fit(p.card(m.entryText(entries[i], c), rowWidth, false), rowWidth) + " " + m.scrollbarGlyph(drawn, listHeight, len(entries), start)
+			}
+		} else {
+			rowLine = p.card(m.entryText(entries[i], c), rowWidth, selected)
 		}
 		lines = append(lines, rowLine)
 		drawn++
@@ -551,11 +569,14 @@ func (m model) previewDivider(width, previewHeight int) string {
 			icon += " ◇"
 		}
 		left := fmt.Sprintf("%s %s (%d)", icon, safe(e.label), e.childCount)
-		right := ""
-		if offset := m.effectivePreviewOffset(previewHeight); offset > 0 {
-			right = fmt.Sprintf("↑%d", offset)
+		var rightParts []string
+		if e.childCount > maxGroupPreviewSubs {
+			rightParts = append(rightParts, fmt.Sprintf("%d/%d (+%d)", maxGroupPreviewSubs, e.childCount, e.childCount-maxGroupPreviewSubs))
 		}
-		return renderPreviewBar(width, left, right, p)
+		if offset := m.effectivePreviewOffset(previewHeight); offset > 0 {
+			rightParts = append(rightParts, fmt.Sprintf("↑%d", offset))
+		}
+		return renderPreviewBar(width, left, strings.Join(rightParts, " · "), p)
 	}
 	r := e.record
 	title := safe(sessionDisplayName(r, r.Spec.Name))

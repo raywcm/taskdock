@@ -22,15 +22,19 @@ func StateDir(override string) (string, error) {
 		return filepath.Clean(override), nil
 	}
 	base := os.Getenv("XDG_STATE_HOME")
-	if base == "" {
+	if base != "" {
+		if !filepath.IsAbs(base) {
+			return "", fmt.Errorf("XDG_STATE_HOME must be absolute")
+		}
+	} else {
 		home, err := os.UserHomeDir()
 		if err != nil {
 			return "", err
 		}
+		if !filepath.IsAbs(home) {
+			return "", fmt.Errorf("HOME must be absolute")
+		}
 		base = filepath.Join(home, ".local", "state")
-	}
-	if !filepath.IsAbs(base) {
-		return "", fmt.Errorf("XDG_STATE_HOME must be absolute")
 	}
 	preferred := filepath.Join(base, "taskdock")
 	if _, err := os.Lstat(preferred); err == nil {

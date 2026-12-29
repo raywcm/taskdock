@@ -52,13 +52,15 @@ func (m model) palette() palette {
 	mode := terminal.ResolveColorMode(settings.ColorMode, m.background)
 	accent := terminal.TerminalAccent(mode)
 	bg := lipgloss.Color("#2b3644")
+	selFg := lipgloss.Color("#93c5fd") // high-contrast light blue on dark selection bg (>6:1)
 	if mode == "light" {
 		bg = lipgloss.Color("#e9eef3")
+		selFg = accent
 	}
 	return palette{
 		accent:    lipgloss.NewStyle().Foreground(accent),
 		muted:     lipgloss.NewStyle().Faint(true),
-		selection: lipgloss.NewStyle().Foreground(accent).Background(bg).Bold(true),
+		selection: lipgloss.NewStyle().Foreground(selFg).Background(bg).Bold(true),
 		colorMode: mode,
 	}
 }
@@ -703,9 +705,16 @@ func (m model) View() tea.View {
 			drawn = 1
 		} else {
 			for i := start; i < min(len(entries), start+visible); i++ {
-				rowLine := p.card(m.entryText(entries[i], c), rowWidth, i == cursor)
+				selected := i == cursor
+				var rowLine string
 				if hasScroll {
-					rowLine = fit(rowLine, rowWidth) + " " + m.scrollbarGlyph(drawn, visible, len(entries), start)
+					if selected {
+						rowLine = p.selection.Render(fit("› "+m.entryText(entries[i], c), rowWidth) + " " + m.scrollbarChar(drawn, visible, len(entries), start))
+					} else {
+						rowLine = fit(p.card(m.entryText(entries[i], c), rowWidth, false), rowWidth) + " " + m.scrollbarGlyph(drawn, visible, len(entries), start)
+					}
+				} else {
+					rowLine = p.card(m.entryText(entries[i], c), rowWidth, selected)
 				}
 				lines = append(lines, rowLine)
 				drawn++

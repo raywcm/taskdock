@@ -12,12 +12,17 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"syscall"
 
 	"github.com/raywcm/taskdock/internal/task"
 )
 
-type JSON struct{ root string }
+type JSON struct {
+	root    string
+	rootDev uint64
+	rootIno uint64
+}
 
 func Open(root string) (*JSON, error) {
 	if !filepath.IsAbs(root) {
@@ -33,13 +38,49 @@ func Open(root string) (*JSON, error) {
 	if err != nil {
 		return nil, err
 	}
-	root = canonical
-	return &JSON{root: root}, nil
+	info, err := os.Lstat(canonical)
+	if err != nil {
+		return nil, err
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return nil, fmt.Errorf("cannot inspect state directory: %s", canonical)
+	}
+	return &JSON{root: canonical, rootDev: uint64(stat.Dev), rootIno: uint64(stat.Ino)}, nil
+}
+
+func (s *JSON) verifyRoot() error {
+	info, err := os.Lstat(s.root)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("state directory must not be a symlink: %s", s.root)
+	}
+	if !info.IsDir() || info.Mode().Perm() != 0700 {
+		return fmt.Errorf("directory must be private (0700) and not a symlink: %s", s.root)
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || int(stat.Uid) != os.Getuid() {
+		return fmt.Errorf("directory belongs to another user: %s", s.root)
+	}
+	if s.rootIno != 0 && (uint64(stat.Dev) != s.rootDev || uint64(stat.Ino) != s.rootIno) {
+		return fmt.Errorf("state directory was replaced: %s", s.root)
+	}
+	return nil
 }
 
 func privateDir(dir string) error {
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return err
+	created := false
+	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return err
+		}
+		created = true
+	}
+	if created {
+		// Override restrictive umask (e.g. 0777/0200) on newly created state dirs.
+		_ = os.Chmod(dir, 0700)
 	}
 	return checkPrivateDir(dir)
 }
@@ -48,13 +89,35 @@ func checkPrivateDir(dir string) error {
 	if err != nil {
 		return err
 	}
-	if !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("directory must be private (0700) and not a symlink: %s", dir)
+	}
+	if !info.IsDir() || info.Mode().Perm() != 0700 {
 		return fmt.Errorf("directory must be private (0700) and not a symlink: %s", dir)
 	}
 	if stat, ok := info.Sys().(*syscall.Stat_t); !ok || int(stat.Uid) != os.Getuid() {
 		return fmt.Errorf("directory belongs to another user: %s", dir)
 	}
 	return nil
+}
+
+func cleanupStalePending(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, ".pending-") {
+			continue
+		}
+		full := filepath.Join(dir, name)
+		info, err := os.Lstat(full)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		_ = os.Remove(full)
+	}
 }
 
 func (s *JSON) taskDir(id task.ID) (string, error) {
@@ -70,6 +133,9 @@ func (s *JSON) Create(ctx context.Context, spec task.Spec) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if err := s.verifyRoot(); err != nil {
+		return err
+	}
 	if err := spec.Validate(); err != nil {
 		return err
 	}
@@ -80,13 +146,16 @@ func (s *JSON) Create(ctx context.Context, spec task.Spec) error {
 	if err := os.Mkdir(dir, 0700); err != nil {
 		return err
 	}
+	_ = os.Chmod(dir, 0700)
 	if err := writeJSON(filepath.Join(dir, "spec.json"), spec); err != nil {
 		// Remove only an empty reservation. A directory-sync error can occur
 		// after spec.json was published, in which case the record must stay.
 		_ = os.Remove(dir)
 		return err
 	}
-	_ = os.WriteFile(filepath.Join(dir, "name"), []byte(spec.Name+"\n"), 0600)
+	if err := os.WriteFile(filepath.Join(dir, "name"), []byte(spec.Name+"\n"), 0600); err == nil {
+		_ = os.Chmod(filepath.Join(dir, "name"), 0600)
+	}
 	return nil
 }
 
@@ -131,6 +200,9 @@ func (s *JSON) Load(ctx context.Context, id task.ID) (task.Record, error) {
 			return record, nil
 		}
 		return record, &MetadataError{Path: runtimePath, Err: err}
+	}
+	if err := s.verifyRoot(); err != nil {
+		return record, err
 	}
 	if err := runtime.Validate(); err != nil {
 		return record, &MetadataError{Path: runtimePath, Err: err}
@@ -207,6 +279,9 @@ func (s *JSON) SaveRuntime(ctx context.Context, runtime task.Runtime) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if err := s.verifyRoot(); err != nil {
+		return err
+	}
 	if err := runtime.Validate(); err != nil {
 		return err
 	}
@@ -229,8 +304,20 @@ func readJSON(name string, value any) error {
 	if err != nil {
 		return err
 	}
-	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() > 1<<20 {
-		return fmt.Errorf("invalid metadata file: %s", name)
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("metadata file must not be a symlink: %s", name)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("metadata file is not a regular file: %s", name)
+	}
+	if info.Mode().Perm()&0077 != 0 {
+		return fmt.Errorf("metadata file must be private (0600): %s", name)
+	}
+	if stat, ok := info.Sys().(*syscall.Stat_t); !ok || int(stat.Uid) != os.Getuid() {
+		return fmt.Errorf("metadata file belongs to another user: %s", name)
+	}
+	if info.Size() > 1<<20 {
+		return fmt.Errorf("metadata file exceeds 1 MiB: %s", name)
 	}
 	data, err := os.ReadFile(name)
 	if err != nil {
@@ -243,6 +330,9 @@ func readJSON(name string, value any) error {
 // fsync. If directory sync fails after rename, report the ambiguous durability
 // result; do not silently claim success or roll back the already visible file.
 func writeJSON(name string, value any) error {
+	if err := checkPrivateDir(filepath.Dir(name)); err != nil {
+		return err
+	}
 	data, err := json.MarshalIndent(value, "", "  ")
 	if err != nil {
 		return err
@@ -258,6 +348,9 @@ func writeJSON(name string, value any) error {
 	tmp := f.Name()
 	defer os.Remove(tmp)
 	defer f.Close()
+	if err := f.Chmod(0600); err != nil {
+		return err
+	}
 	if _, err := f.Write(data); err != nil {
 		return err
 	}

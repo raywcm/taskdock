@@ -67,3 +67,53 @@ func (s *JSON) SaveUIState(ctx context.Context, collapsed map[task.ID]bool) erro
 		Collapsed: ids,
 	})
 }
+
+// MergeUIState applies only the caller's explicit collapse/expand deltas onto
+// the latest ui.json under the catalog lock so concurrent TUI instances do not
+// clobber each other's collapsed groups. Optional keep(id) prunes dead entries.
+func (s *JSON) MergeUIState(ctx context.Context, changes map[task.ID]bool, keep func(task.ID) bool) error {
+	if len(changes) == 0 && keep == nil {
+		return nil
+	}
+	release, err := s.Lock(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	current, err := s.LoadUIState()
+	if err != nil {
+		current = UIState{Version: 1}
+	}
+	merged := current.CollapsedMap()
+	if merged == nil {
+		merged = make(map[task.ID]bool, len(changes))
+	}
+	for id, v := range changes {
+		if strings.TrimSpace(string(id)) == "" {
+			continue
+		}
+		if v {
+			merged[id] = true
+		} else {
+			delete(merged, id)
+		}
+	}
+	ids := make([]string, 0, len(merged))
+	for id, v := range merged {
+		if !v {
+			continue
+		}
+		if keep != nil && !changes[id] && !keep(id) {
+			continue
+		}
+		ids = append(ids, string(id))
+	}
+	slices.Sort(ids)
+	return writeJSON(filepath.Join(s.root, "ui.json"), UIState{
+		Version:   1,
+		Collapsed: ids,
+	})
+}

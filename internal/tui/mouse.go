@@ -306,9 +306,7 @@ func (m model) handleMouseClick(click tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 					members := m.groupMembers(cur)
 					if member, hit := m.groupMemberAtPreview(width, previewContent, click.X, click.Y-(dividerY+1), members); hit {
 						// Expand group if collapsed and jump cursor directly to the clicked member!
-						if m.collapsed != nil {
-							delete(m.collapsed, cur.id)
-						}
+						m.setCollapsed(cur.id, false)
 						for i, ent := range m.sessionEntries() {
 							if ent.id == member.id {
 								m.initial = ""

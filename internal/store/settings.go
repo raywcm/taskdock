@@ -34,7 +34,12 @@ func ReadSettings(root string) (config.Settings, error) {
 	}
 	return settings, settings.Validate()
 }
-func (s *JSON) Settings() (config.Settings, error) { return ReadSettings(s.root) }
+func (s *JSON) Settings() (config.Settings, error) {
+	if err := s.verifyRoot(); err != nil {
+		return config.Settings{}, err
+	}
+	return ReadSettings(s.root)
+}
 
 // Keep additional fields from compatible clients when editing a preferences file.
 // Only writes need both the typed settings and the original JSON object.
@@ -78,9 +83,8 @@ func (s *JSON) UpdateSettings(ctx context.Context, edit config.SettingsEdit) (co
 	if err != nil {
 		return config.Settings{}, err
 	}
-	if err := doc.Settings.Validate(); err != nil {
-		return config.Settings{}, err
-	}
+	// Apply the caller's edit before validating so `tdock settings set <key> <val>`
+	// can repair a corrupt field while preserving unknown JSON keys.
 	next, err := edit(doc.Settings)
 	if err != nil {
 		return config.Settings{}, err
@@ -89,7 +93,7 @@ func (s *JSON) UpdateSettings(ctx context.Context, edit config.SettingsEdit) (co
 		return config.Settings{}, err
 	}
 	if err := next.Validate(); err != nil {
-		return config.Settings{}, err
+		return config.Settings{}, fmt.Errorf("%w (fix the invalid field or run `tdock settings reset`)", err)
 	}
 	doc.Settings = next
 	if err := writeJSON(filepath.Join(s.root, "settings.json"), doc); err != nil {
@@ -111,5 +115,9 @@ func (s *JSON) SaveSettings(ctx context.Context, settings config.Settings) error
 	if err := settings.Validate(); err != nil {
 		return err
 	}
-	return writeJSON(filepath.Join(s.root, "settings.json"), settings)
+	path := filepath.Join(s.root, "settings.json")
+	if info, lerr := os.Lstat(path); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing to replace symlink metadata file: %s", path)
+	}
+	return writeJSON(path, settings)
 }

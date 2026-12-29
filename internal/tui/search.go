@@ -69,12 +69,12 @@ func (m model) updateSearch(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.lastTaskTab = m.tab
 			// Uncollapse parent group or tmux session if hidden so cursor lands cleanly.
 			if e.kind == entryTask {
-				if g, _, ok := splitSessionGroup(e.record.Spec.Name); ok && m.collapsed != nil {
-					delete(m.collapsed, task.ID(groupIDPrefix+g))
+				if g, _, ok := splitSessionGroup(e.record.Spec.Name); ok {
+					m.setCollapsed(task.ID(groupIDPrefix+g), false)
 				}
 			} else if e.kind == entryTmuxWindow {
-				if sess, _, ok := strings.Cut(e.tmuxTarget, ":"); ok && m.collapsed != nil {
-					delete(m.collapsed, task.ID(tmuxIDPrefix+sess))
+				if sess, _, ok := strings.Cut(e.tmuxTarget, ":"); ok {
+					m.setCollapsed(task.ID(tmuxIDPrefix+sess), false)
 				}
 			}
 			for i, entry := range m.sessionEntries() {

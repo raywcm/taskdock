@@ -144,6 +144,30 @@ func setEnv(env []string, key, value string) []string {
 	return append(out, prefix+value)
 }
 
+// Treat paths as bytes in both shells, including multibyte names. Keep the
+// common case free of per-byte work and avoid spawning a process per prompt.
+const osc7Shim = `__tdock_cwd() {
+  local LC_ALL=C dir="$PWD" out="" c i byte
+  case "$dir" in
+    *[!a-zA-Z0-9._~/-]*)
+      for ((i = 0; i < ${#dir}; i++)); do
+        c="${dir:$i:1}"
+        case "$c" in
+          [a-zA-Z0-9._~/-]) ;;
+          *)
+            printf -v byte '%d' "'$c"
+            printf -v c '%%%02X' "$((byte & 255))"
+            ;;
+        esac
+        out="${out}${c}"
+      done
+      ;;
+    *) out="$dir" ;;
+  esac
+  printf '\033]7;file://%s%s\007' "$1" "$out"
+}
+`
+
 // prepareShellPrompt injects a non-intrusive "[<name>] " prompt prefix for
 // plain interactive bash and zsh sessions while preserving the user's normal
 // shell startup files. Set TDOCK_NO_PROMPT=1 to disable.
@@ -164,7 +188,7 @@ func prepareShellPrompt(opts broker.SpawnOptions, env []string) ([]string, []str
 		rcPath := filepath.Join(opts.ShellInitDir, "bashrc")
 		const bashShim = `if [ -r /etc/bash.bashrc ]; then . /etc/bash.bashrc; fi
 if [ -r "$HOME/.bashrc" ]; then . "$HOME/.bashrc"; fi
-__tdock_escape() {
+` + osc7Shim + `__tdock_escape() {
   local s="$1" out="" c i
   for ((i = 0; i < ${#s}; i++)); do
     c="${s:i:1}"
@@ -187,7 +211,7 @@ __tdock_prompt() {
   fi
   __TDOCK_PREFIX="[$e] "
   PS1="${__TDOCK_PREFIX}${PS1}"
-  printf '\033]7;file://%s%s\007' "${HOSTNAME:-localhost}" "$PWD"
+  __tdock_cwd "${HOSTNAME:-localhost}"
 }
 if [ -z "${TDOCK_NO_PROMPT:-}" ]; then
   if [ -n "${PROMPT_COMMAND:-}" ]; then
@@ -228,7 +252,7 @@ else
   unset ZDOTDIR
 fi
 [ -r "${ZDOTDIR:-$HOME}/.zshrc" ] && source "${ZDOTDIR:-$HOME}/.zshrc"
-__tdock_escape() {
+` + osc7Shim + `__tdock_escape() {
   local s="$1" out="" c i sub=0
   [[ -o promptsubst ]] && sub=1
   for ((i = 1; i <= ${#s}; i++)); do
@@ -258,7 +282,7 @@ __tdock_precmd() {
   fi
   __TDOCK_PREFIX="[$e] "
   PROMPT="${__TDOCK_PREFIX}${PROMPT}"
-  printf '\033]7;file://%s%s\007' "${HOST:-localhost}" "$PWD"
+  __tdock_cwd "${HOST:-localhost}"
 }
 if [ -z "${TDOCK_NO_PROMPT:-}" ]; then
   autoload -Uz add-zsh-hook

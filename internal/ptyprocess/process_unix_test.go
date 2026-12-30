@@ -6,7 +6,10 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"net/url"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"syscall"
 	"testing"
@@ -68,6 +71,40 @@ func TestPrepareShellPromptWrapsInteractiveBashAndZsh(t *testing.T) {
 	}
 	if v, _ := envLookup(zshEnv, "TDOCK_ORIG_ZDOTDIR"); v != "/custom/zsh" {
 		t.Fatalf("expected TDOCK_ORIG_ZDOTDIR=/custom/zsh, got %q", v)
+	}
+}
+
+func TestShellPromptEncodesOSC7Directory(t *testing.T) {
+	for _, tc := range []struct{ shell, init, hook string }{
+		{"bash", "bashrc", "__tdock_prompt"},
+		{"zsh", ".zshrc", "__tdock_precmd"},
+	} {
+		t.Run(tc.shell, func(t *testing.T) {
+			shell, err := exec.LookPath(tc.shell)
+			if err != nil {
+				t.Skipf("%s is unavailable", tc.shell)
+			}
+			home := t.TempDir()
+			initDir := filepath.Join(home, "init")
+			dir := filepath.Join(home, "d#hash?query%20pct café ")
+			if err := os.Mkdir(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			_, env := prepareShellPrompt(broker.SpawnOptions{
+				Spec:         task.Spec{Command: []string{shell}},
+				ShellInitDir: initDir,
+			}, []string{"HOME=" + home, "TDOCK_NAME=demo", "HOST=host", "HOSTNAME=host"})
+			cmd := exec.Command(shell, "-c", `. "$1"; `+tc.hook, tc.shell, filepath.Join(initDir, tc.init))
+			cmd.Dir, cmd.Env = dir, env
+			output, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("run prompt: %v: %s", err, output)
+			}
+			want := "\x1b]7;file://host" + (&url.URL{Path: dir}).EscapedPath() + "\a"
+			if string(output) != want {
+				t.Fatalf("OSC 7 output = %q, want %q", output, want)
+			}
+		})
 	}
 }
 

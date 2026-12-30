@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"net/url"
 	"strings"
 	"testing"
 )
@@ -49,6 +50,31 @@ func TestAlertScannerExtractsOSC7Dir(t *testing.T) {
 	alerted, cwd, _, _ = s.scanEvents([]byte("\x1b]7;file://localhost/tmp/work\x1b\\"))
 	if alerted || cwd != "/tmp/work" {
 		t.Fatalf("expected ST-terminated OSC 7 cwd, got alerted=%v cwd=%q", alerted, cwd)
+	}
+}
+
+func TestAlertScannerEncodedDirectory(t *testing.T) {
+	var s alertScanner
+	path := "/tmp/" + strings.Repeat("月", 60) + "/" + strings.Repeat("中", 60)
+	escaped := (&url.URL{Path: path}).EscapedPath()
+	const prefix = "7;file://host"
+	// The path fits the old buffer until the prompt percent-encodes it.
+	split := len(escaped) / 2
+	s.scanEvents([]byte("\x1b]" + prefix + escaped[:split]))
+	alerted, cwd, _, _ := s.scanEvents([]byte(escaped[split:] + "\a"))
+	if alerted || cwd != path {
+		t.Fatalf("lost encoded directory: alerted=%v cwd=%q", alerted, cwd)
+	}
+
+	// Discard an oversized report in full and resume with the next one.
+	oversized := "/" + strings.Repeat("x", len(s.oscBuf)-len(prefix))
+	_, cwd, _, _ = s.scanEvents([]byte("\x1b]" + prefix + oversized + "\a"))
+	if cwd != "" {
+		t.Fatalf("accepted partial directory with %d bytes", len(cwd))
+	}
+	_, cwd, _, _ = s.scanEvents([]byte("\x1b]" + prefix + "/ok\a"))
+	if cwd != "/ok" {
+		t.Fatalf("failed to resume after oversized directory: %q", cwd)
 	}
 }
 

@@ -9,6 +9,8 @@ import (
 	"unicode/utf8"
 )
 
+const oscPayloadLimit = 1024
+
 // alertScanner detects terminal attention signals and OSC 7 working-directory
 // reports in raw PTY output while ignoring BEL bytes (\x07) that merely
 // terminate ordinary OSC sequences (such as OSC 0/2 window title updates).
@@ -26,7 +28,7 @@ type alertScanner struct {
 	utf8Rem     uint8 // remaining UTF-8 continuation bytes so 0x9c inside UTF-8 is not treated as C1 ST
 	oscLen      int
 	oscOverflow bool
-	oscBuf      [1024]byte
+	oscBuf      [3 * oscPayloadLimit]byte
 }
 
 func (a *alertScanner) scan(p []byte) bool {
@@ -112,7 +114,10 @@ func (a *alertScanner) scanEvents(p []byte) (alerted bool, cwd string, title str
 			case 0x1b:
 				a.state = 3
 			default:
-				if a.oscLen < len(a.oscBuf) {
+				// Each path byte can expand to %XX. Only OSC 7 needs that
+				// extra room. Keep the existing limit for titles and alerts.
+				if a.oscLen < oscPayloadLimit ||
+					(a.oscLen < len(a.oscBuf) && bytes.HasPrefix(a.oscBuf[:], []byte("7;"))) {
 					a.oscBuf[a.oscLen] = b
 					a.oscLen++
 				} else {
